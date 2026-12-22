@@ -51,6 +51,11 @@ for i in $(seq 1 30); do
 done
 echo "Hacko running on http://127.0.0.1:3000"
 
+if [ "${HACKO_DB:-}" = "mysql" ] && command -v mysql > /dev/null 2>&1; then
+  echo "MySQL tables in ${HACKO_MYSQL_DATABASE:-hacko}:"
+  mysql -h "${HACKO_MYSQL_HOST:-127.0.0.1}" -P "${HACKO_MYSQL_PORT:-3306}" -u "${HACKO_MYSQL_USER:-hacko}" -p"${HACKO_MYSQL_PASSWORD:-}" "${HACKO_MYSQL_DATABASE:-hacko}" -e "SHOW TABLES;" || echo "Could not list tables yet."
+fi
+
 if [ ! -x ./cloudflared ]; then
   curl -sL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
   chmod +x cloudflared
