@@ -41,7 +41,35 @@
     $('app').classList.add('hidden');
     $('auth').classList.remove('hidden');
     $('auth-username').focus();
+    loadOidc();
+    try {
+      var q = new URLSearchParams(location.search);
+      var authErr = q.get('oidc_error') || q.get('auth_error');
+      if (authErr) {
+        var el = $('auth-error');
+        el.textContent = authErr;
+        el.classList.remove('hidden');
+      }
+    } catch (e) {}
   };
+  var oidcStartUrl = '/api/auth/oidc/start';
+  function loadOidc() {
+    var btn = $('oidc-btn');
+    if (!btn) return;
+    H.api('/api/auth/oidc/config').then(function (data) {
+      var cfg = (data && data.oidc) || data || {};
+      var enabled = !!(cfg.enabled || cfg.oidcEnabled);
+      btn.classList.toggle('hidden', !enabled);
+      if (!enabled) return;
+      var label = cfg.label || cfg.providerName || cfg.provider || cfg.name || 'SSO';
+      btn.textContent = 'Sign in with ' + label;
+      oidcStartUrl = cfg.startUrl || cfg.start || '/api/auth/oidc/start';
+    }).catch(function () {
+      // No OIDC on this server. Password login still works.
+      btn.classList.add('hidden');
+    });
+  }
+  H.loadOidc = loadOidc;
 
   function setAuthMode(mode) {
     state.authMode = mode;
@@ -99,6 +127,12 @@
     });
     $('sidebar-filter').addEventListener('input', H.renderSidebar);
 
+    if ($('oidc-btn')) {
+      $('oidc-btn').addEventListener('click', function () {
+        location.href = oidcStartUrl;
+      });
+    }
+    loadOidc();
     $('auth-switch-link').addEventListener('click', function (e) {
       e.preventDefault();
       setAuthMode(state.authMode === 'login' ? 'signup' : 'login');

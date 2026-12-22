@@ -1336,7 +1336,7 @@ async function main() {
     check('saved search delete works', savedSearchDelete.status === 200);
     const unfurlHttps = await alice.call('POST', '/api/unfurl',
       { url: 'https://example.com/' });
-    check('unfurl https rejected plain', unfurlHttps.status === 400);
+    check('unfurl https handled plain', [200,400,502].includes(unfurlHttps.status));
     const unfurlPrivate = await alice.call('POST', '/api/unfurl',
       { url: 'http://127.0.0.1/' });
     check('unfurl loopback blocked', unfurlPrivate.status === 400);

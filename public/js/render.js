@@ -219,6 +219,7 @@
       shownChannels++;
       var joined = H.isJoined(channel);
       var li = document.createElement('li');
+      li.dataset.channelId = channel.id;
       li.className = 'room-item' +
         (state.roomKind === 'channel' && state.room === channel.id ? ' active' : '') +
         (joined && channel.unread && !state.me.dnd && !channel.muted ? ' unread' : '') +

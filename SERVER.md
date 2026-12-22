@@ -47,6 +47,59 @@ wrong, Hacko refuses to start and leaves the database alone.
 Back up the database and the key together. Admin backup download in
 the app gives you the database file only, not the key.
 
+The key you set is a master key. It only wraps a random data key that
+encrypts the fields. The wrapped data key and a key version sit in
+the database meta table. Old databases that encrypted fields straight
+with the master key are migrated on first start: a data key is made
+and every field is re-encrypted in one transaction.
+
+To rotate the master key, an admin posts a new key to
+`POST /api/admin/ekm/rotate` with `{"newMasterKey": "..."}`. The data
+key is re-wrapped, the version goes up by one, and the old key no
+longer opens the database. If the key came from the env var, set
+`HACKO_ENCRYPTION_KEY` to the new key before restart. If it came from
+the key file, Hacko updates the file itself. `GET /api/admin/ekm`
+shows the version and where the key came from.
+
+## Single sign on (OIDC)
+
+An admin sets the provider with `PUT /api/admin/oidc`:
+
+```
+{"enabled": true, "issuer": "https://id.example.com",
+ "clientId": "...", "clientSecret": "...", "providerName": "Example"}
+```
+
+Register the redirect URL `https://your-domain/api/auth/oidc/callback`
+with the provider. Hacko uses the authorization code flow with PKCE
+and checks the id token signature (RS256 against the provider JWKS),
+issuer, audience, expiry and nonce. The client secret is encrypted at
+rest and never returned. The login page reads
+`GET /api/auth/oidc/config` and sends people to
+`/api/auth/oidc/start`. Accounts are matched by provider subject,
+then by email, then created. There is no SAML.
+
+Plain http issuers are refused. `HACKO_OIDC_ALLOW_HTTP=1` allows them
+for local test providers only.
+
+## SCIM provisioning
+
+An admin makes a token with `POST /api/admin/scim/tokens`. The token
+is shown once and stored hashed. Point the identity provider at
+`/scim/v2` with that token as a bearer token. Users and Groups work
+with create, read, replace, patch and delete, `userName eq` and
+`displayName eq` filters, and startIndex/count paging. Setting
+`active` to false deactivates the account and drops its sessions.
+Revoke a token with `DELETE /api/admin/scim/tokens/<id>`.
+
+## Link unfurl
+
+Http and https links unfurl. Private, loopback and link local
+addresses are refused, redirects are rechecked, and certificates are
+verified. `HACKO_UNFURL_ALLOW_PRIVATE=1` and
+`HACKO_UNFURL_ALLOW_INSECURE_TLS=1` exist for local tests only. Do
+not set them on a real server.
+
 ## HTTPS
 
 Edit Caddyfile, put your domain in, then:

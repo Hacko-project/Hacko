@@ -819,6 +819,13 @@ static bool saveDbLocked() {
   run("INSERT INTO meta(key,value) VALUES(?1,?2)", [&](Stmt& st) {
     st.bind(1, "schema"); st.bind(2, "1");
   });
+  run("INSERT INTO meta(key,value) VALUES(?1,?2)", [&](Stmt& st) {
+    st.bind(1, "wrapped_data_key"); st.bind(2, g_wrappedDataKey);
+  });
+  run("INSERT INTO meta(key,value) VALUES(?1,?2)", [&](Stmt& st) {
+    st.bind(1, "key_version");
+    st.bind(2, std::to_string(g_keyVersion));
+  });
   for (auto& u : g_db.users) {
     std::string lower = u.username;
     for (auto& c : lower) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -1472,21 +1479,46 @@ static bool loadDb() {
   chmod(g_dbPath.c_str(), 0600);
   chmod((g_dbPath + "-wal").c_str(), 0600);
   chmod((g_dbPath + "-shm").c_str(), 0600);
-  // Wrong key check before touching any data.
+  // Envelope keys. Read meta before touching any data. A wrapped data
+  // key means the master key only unwraps it. No wrapped key but a
+  // verifier means an old database encrypted straight with the master
+  // key: load it, then migrate to a fresh data key below. Neither means
+  // a fresh database: make a data key now.
+  std::map<std::string, std::string> meta;
   {
-    Stmt st("SELECT value FROM meta WHERE key=?1");
-    if (st.ok()) {
-      st.bind(1, "verifier");
-      if (st.stepRow()) {
-        std::string plain;
-        if (!decryptField(st.text(0), plain) || plain != "hacko-ok") {
-          std::cerr << "[hacko] wrong encryption key for " << g_dbPath
-                    << ". Refusing to start, database left untouched.\n";
-          sqlite3_close(g_sqlite); g_sqlite = nullptr;
-          return false;
-        }
-      }
-    }
+    Stmt st("SELECT key,value FROM meta");
+    while (st.ok() && st.stepRow()) meta[st.text(0)] = st.text(1);
+  }
+  bool migrateDirectKey = false;
+  auto refuseWrongKey = [&]() {
+    std::cerr << "[hacko] wrong encryption key for " << g_dbPath
+              << ". Refusing to start, database left untouched.\n";
+    sqlite3_close(g_sqlite); g_sqlite = nullptr;
+    return false;
+  };
+  if (!meta["wrapped_data_key"].empty()) {
+    std::string dataKey;
+    if (!decryptFieldWith(g_masterKey, meta["wrapped_data_key"], dataKey) ||
+        dataKey.size() != 32)
+      return refuseWrongKey();
+    g_encKey = dataKey;
+    g_wrappedDataKey = meta["wrapped_data_key"];
+    g_keyVersion = std::atoll(meta["key_version"].c_str());
+    if (g_keyVersion < 1) g_keyVersion = 1;
+    std::string plain;
+    if (!meta["verifier"].empty() &&
+        (!decryptField(meta["verifier"], plain) || plain != "hacko-ok"))
+      return refuseWrongKey();
+  } else if (!meta["verifier"].empty()) {
+    g_encKey = g_masterKey;
+    std::string plain;
+    if (!decryptField(meta["verifier"], plain) || plain != "hacko-ok")
+      return refuseWrongKey();
+    migrateDirectKey = true;
+  } else {
+    g_encKey = randomBytes(32);
+    g_keyVersion = 1;
+    g_wrappedDataKey = encryptFieldWith(g_masterKey, g_encKey);
   }
   long long userCount = 0;
   {
@@ -1494,6 +1526,12 @@ static bool loadDb() {
     if (st.ok() && st.stepRow()) userCount = st.integer(0);
   }
   if (userCount == 0) {
+    if (migrateDirectKey) {
+      // Meta only, no data to migrate. Start on a fresh data key.
+      g_encKey = randomBytes(32);
+      g_keyVersion = 1;
+      g_wrappedDataKey = encryptFieldWith(g_masterKey, g_encKey);
+    }
     // One-time import from a legacy JSON file: DATA_FILE itself when it
     // ends in .json, or data-cpp.json next to the database.
     std::vector<std::string> candidates;
@@ -1532,6 +1570,62 @@ static bool loadDb() {
               << g_dbPath << ". Refusing to start, database left untouched.\n";
     sqlite3_close(g_sqlite); g_sqlite = nullptr;
     return false;
+  }
+  if (migrateDirectKey) {
+    // Move to envelope keys: new random data key, every encrypted field
+    // re-encrypted by the save below in one transaction. Two stored
+    // values are pre-encrypted strings, so unwrap them with the old key
+    // first: TOTP secrets and the OIDC client secret.
+    std::map<std::string, std::string> totpPlain;
+    for (auto& u : g_db.users) {
+      if (u.totpSecretEnc.empty()) continue;
+      std::string plain;
+      if (decryptField(u.totpSecretEnc, plain)) totpPlain[u.id] = plain;
+    }
+    std::map<std::string, std::string> oidcSecretPlain;
+    for (auto& extra : g_db.extras) {
+      if (extra.kind != "oidc_config") continue;
+      Json data;
+      JsonParser parser(extra.dataJson);
+      if (!parser.parse(data) || data.type != Json::Obj) continue;
+      std::string enc = data.getStr("clientSecretEnc");
+      std::string plain;
+      if (!enc.empty() && decryptField(enc, plain))
+        oidcSecretPlain[extra.id] = plain;
+    }
+    g_encKey = randomBytes(32);
+    g_keyVersion = 1;
+    g_wrappedDataKey = encryptFieldWith(g_masterKey, g_encKey);
+    for (auto& u : g_db.users) {
+      auto it = totpPlain.find(u.id);
+      if (it != totpPlain.end()) u.totpSecretEnc = encryptField(it->second);
+    }
+    for (auto& extra : g_db.extras) {
+      auto it = oidcSecretPlain.find(extra.id);
+      if (it == oidcSecretPlain.end()) continue;
+      Json data;
+      JsonParser parser(extra.dataJson);
+      if (!parser.parse(data) || data.type != Json::Obj) continue;
+      data.set("clientSecretEnc", Json::string(encryptField(it->second)));
+      extra.dataJson = jsonStringify(data);
+    }
+    for (auto& h : g_db.loginHistory) {
+      for (auto& u : g_db.users) {
+        if (u.id != h.userId) continue;
+        std::string lower = u.username;
+        for (auto& c : lower)
+          if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        h.usernameIdx = usernameIndex(lower);
+      }
+    }
+    std::lock_guard<std::mutex> lock(g_dbMutex);
+    if (!saveDbLocked()) {
+      std::cerr << "[hacko] could not migrate database to envelope keys. "
+                   "Refusing to start.\n";
+      sqlite3_close(g_sqlite); g_sqlite = nullptr;
+      return false;
+    }
+    std::cerr << "[hacko] migrated database to envelope keys, key version 1\n";
   }
   return true;
 }

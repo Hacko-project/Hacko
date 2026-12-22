@@ -74,3 +74,16 @@ body.sx-small-text .msg-text { font-size: 13px; }
   .sx-form-grid { grid-template-columns: 1fr; }
   .sx-grid { grid-template-columns: 1fr 1fr; }
 }
+.auth-card .btn-secondary { width: 100%; padding: 13px; margin-top: 10px; font-size: 16px; }
+.sx-section-head { list-style: none; }
+.sx-section-toggle { background: transparent; border: none; color: var(--panel-muted); font-size: 11px; font-weight: bold; letter-spacing: 1.2px; text-transform: uppercase; padding: 10px 8px 4px; display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; }
+.sx-section-toggle:hover { color: var(--text); }
+.sx-section-head.collapsed .chevron { transform: rotate(-90deg); }
+.sx-section-head.drag-over, .room-item.drag-over { outline: 2px dashed var(--border-strong); outline-offset: -2px; }
+.room-item[draggable="true"] { cursor: grab; }
+.room-item.dragging { opacity: 0.5; }
+.call-tile.speaking { outline: 3px solid #ffffff; outline-offset: -3px; }
+.sx-speaking-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #888888; margin-right: 7px; flex-shrink: 0; }
+.sx-speaking .sx-speaking-dot { background: #ffffff; box-shadow: 0 0 0 2px #555555; }
+.sx-huddle-chat { max-height: 220px; overflow-y: auto; }
+.sx-check-item input:disabled { opacity: 0.5; }

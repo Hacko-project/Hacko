@@ -81,7 +81,8 @@ function loadKey() {
     '. Back it up, without it the database cannot be read.');
   return key;
 }
-const ENC_KEY = loadKey();
+let ENC_KEY = loadKey();
+const KEY_FROM_ENV = !!process.env.HACKO_ENCRYPTION_KEY;
 function enc(ctx, value) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', ENC_KEY, iv);
@@ -91,11 +92,11 @@ function enc(ctx, value) {
   return 'v1:' + iv.toString('hex') + ':' + cipher.getAuthTag().toString('hex') +
     ':' + body.toString('hex');
 }
-function dec(ctx, value) {
+function dec(ctx, value, key) {
   const parts = String(value || '').split(':');
   if (parts.length !== 4 || parts[0] !== 'v1') throw new Error('bad value');
   const decipher = crypto.createDecipheriv(
-    'aes-256-gcm', ENC_KEY, Buffer.from(parts[1], 'hex'));
+    'aes-256-gcm', key || ENC_KEY, Buffer.from(parts[1], 'hex'));
   decipher.setAAD(Buffer.from(ctx));
   decipher.setAuthTag(Buffer.from(parts[2], 'hex'));
   return Buffer.concat([
@@ -233,6 +234,21 @@ try { fs.chmodSync(DB_FILE, 0o600); } catch (e) {}
   if (row) {
     let ok = false;
     try { ok = dec('kv.key_check', row.v) === 'hacko-key-check'; } catch (e) {}
+    if (!ok && !KEY_FROM_ENV) {
+      // A key rotation writes DB_FILE.key.next before re-encrypting, so a
+      // crash mid-rotation can be recovered by adopting that key here.
+      try {
+        const next = parseKey(fs.readFileSync(DB_FILE + '.key.next', 'utf8'));
+        if (next && dec('kv.key_check', row.v, next) === 'hacko-key-check') {
+          ENC_KEY = next;
+          fs.renameSync(DB_FILE + '.key.next', DB_FILE + '.key');
+          fs.chmodSync(DB_FILE + '.key', 0o600);
+          ok = true;
+          console.error('Hacko: adopted rotated key from ' +
+            DB_FILE + '.key.next.');
+        }
+      } catch (e) {}
+    }
     if (!ok) fatal('wrong encryption key for this database.');
   } else {
     sql.prepare('INSERT INTO kv (k, v) VALUES (?, ?)')
@@ -681,8 +697,10 @@ function saveDb() {
       try { sql.exec('ROLLBACK'); } catch (err) {}
       throw e;
     }
+    return true;
   } catch (e) {
     console.error('Hacko: could not save the database.');
+    return false;
   }
 }
 saveDb();
@@ -796,7 +814,7 @@ function decorateMessage(msg, viewer) {
       };
     }
   }
-  return {
+  const out = {
     id: msg.id, room: msg.room, authorId: msg.authorId,
     author: msg.webhookName || (author ? (author.displayName || author.username) : 'unknown'),
     text: msg.deleted ? '' : msg.text, ts: msg.ts,
@@ -810,6 +828,26 @@ function decorateMessage(msg, viewer) {
     quoteId: msg.quoteId || null, quote,
     saved: viewer ? (viewer.savedMessageIds || []).includes(msg.id) : false
   };
+  if (!msg.deleted) {
+    const items = checklistItems(msg.text);
+    if (items.length) {
+      if (viewer) {
+        const overrides = checklistStateFor(viewer.id, msg.id).items || {};
+        for (const item of items) {
+          if (String(item.index) in overrides) {
+            item.checked = !!overrides[String(item.index)];
+            item.done = item.checked;
+          }
+        }
+      }
+      out.checklist = items;
+    }
+  }
+  if (viewer) {
+    const collapsed = collapsedFor(viewer.id);
+    if (msg.id in collapsed) out.collapsed = !!collapsed[msg.id];
+  }
+  return out;
 }
 function broadcast(event, data, onlyUsers) {
   const payload = 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n';
@@ -1019,6 +1057,7 @@ function stateFor(user) {
       db.users.filter(u => u.id !== user.id)
         .map(u => [u.id, unreadCount(user, dmRoomId(user.id, u.id))])),
     saved: (user.savedMessageIds || []).slice(),
+    collapsed: collapsedFor(user.id),
     reminders: db.reminders.filter(r => r.userId === user.id && !r.done)
       .map(reminderJson),
     scheduled: db.scheduled.filter(s => s.userId === user.id).map(scheduledJson)
@@ -1540,9 +1579,8 @@ function extraWriteBlock(user, item, isDelete, patchData) {
     if (channelPrivileged(user, item.room)) return null;
     if (item.ownerId === user.id) {
       if (isDelete) return null;
-      if (patchData && 'status' in patchData &&
-          patchData.status !== item.data.status)
-        return [403, 'Only a mod, admin or the channel creator can decide that.'];
+      if (patchData && patchData.status === 'approved')
+        return [403, 'Only mods can approve join requests.'];
       return null;
     }
     return [403, 'No access to that request.'];
@@ -1586,7 +1624,7 @@ function visibleExtras(user, kind, room, targetId) {
     .filter(e => extraVisible(user, e) &&
       (targetId === undefined || e.targetId === targetId))
     .sort((a, b) => a.created - b.created)
-    .slice(0, 500)
+    .slice(0, 2000)
     .map(extraJson);
 }
 function bearerAuth(req) {
@@ -1603,6 +1641,221 @@ function bearerAuth(req) {
   if (typeof scopes === 'string') scopes = scopes.split(/[\s,]+/);
   if (!Array.isArray(scopes)) scopes = [];
   return { user, item, scopes: scopes.map(s => String(s).toLowerCase()) };
+}
+
+// Channel tasks, events and bookmarks live in the extras_kv store under
+// task:, event: and chanbookmark: keys, the same rows the /api/tasks and
+// /api/calendar-events lists read.
+function extraKvList(prefix) {
+  return listExtras(prefix).map(e => e.value)
+    .filter(v => v && typeof v === 'object');
+}
+function taskJson(t) {
+  return Object.assign({}, t, {
+    channelId: t.channelId || t.room || '',
+    room: t.room || t.channelId || '',
+    assigneeId: t.assigneeId || '',
+    done: !!t.done, completed: !!t.done,
+    createdBy: t.createdBy || t.ownerId || ''
+  });
+}
+function eventJson(e) {
+  const rsvps = e.rsvps || {};
+  const going = Object.keys(rsvps)
+    .filter(id => rsvps[id] === 'yes' || rsvps[id] === 'going');
+  return Object.assign({}, e, {
+    channelId: e.channelId || e.room || '',
+    room: e.room || e.channelId || '',
+    createdBy: e.createdBy || e.ownerId || '',
+    rsvps, going, attendees: going.slice()
+  });
+}
+function channelBookmarkJson(b) {
+  return Object.assign({}, b, {
+    channelId: b.channelId || b.room || '',
+    room: b.room || b.channelId || '',
+    createdBy: b.createdBy || b.ownerId || ''
+  });
+}
+// Checklist lines in a message: "- [ ] step" and "- [x] step".
+function checklistItems(text) {
+  const items = [];
+  String(text || '').split('\n').forEach((line, lineIndex) => {
+    const match = line.match(/^(\s*[-*]\s*)\[( |x|X)\]\s?(.*)$/);
+    if (!match) return;
+    const checked = match[2].toLowerCase() === 'x';
+    items.push({
+      index: items.length, line: lineIndex,
+      text: match[3], checked, done: checked
+    });
+  });
+  return items;
+}
+function checklistStateFor(userId, messageId) {
+  const value = getExtra('checkliststate:' + userId + ':' + messageId, null);
+  return value && typeof value === 'object' ? value : { items: {} };
+}
+function collapsedFor(userId) {
+  const value = getExtra('collapsed:' + userId, {});
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value : {};
+}
+// SCIM provisioning and OIDC config. The SCIM token hash and the OIDC
+// client secret live in extras_kv, so both are encrypted at rest and
+// neither is ever sent back out.
+function scimUserData(userId) {
+  const value = getExtra('scimuser:' + userId, null);
+  if (typeof value === 'string') return { externalId: value };
+  return value && typeof value === 'object' ? value : {};
+}
+function scimGroups() {
+  return extraKvList('scimgroup:');
+}
+function scimGroupJson(group) {
+  const out = {
+    schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'],
+    id: group.id, displayName: group.displayName || '',
+    members: (group.members || [])
+      .map(id => findUser(id)).filter(Boolean)
+      .map(u => ({
+        value: u.id, display: u.username,
+        $ref: '/scim/v2/Users/' + u.id
+      })),
+    meta: {
+      resourceType: 'Group',
+      created: new Date(group.created || Date.now()).toISOString(),
+      lastModified: new Date(group.updated || group.created ||
+        Date.now()).toISOString(),
+      location: '/scim/v2/Groups/' + group.id
+    }
+  };
+  if (group.externalId) out.externalId = group.externalId;
+  return out;
+}
+// Mirror a SCIM group into a user_group extra for group mentions.
+function syncScimUserGroup(group) {
+  if (!Array.isArray(db.slackExtras)) db.slackExtras = [];
+  const handle = String(group.displayName || '').trim().toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+  const existing = db.slackExtras.find(e =>
+    e.kind === 'user_group' && e.data && e.data.scimGroupId === group.id);
+  const data = {
+    name: group.displayName || '', handle,
+    memberIds: (group.members || []).slice(),
+    members: (group.members || []).slice(),
+    scimGroupId: group.id
+  };
+  if (existing) {
+    existing.data = data;
+    existing.updated = Date.now();
+  } else {
+    const admin = db.users.find(u => !u.bot && isAdmin(u));
+    db.slackExtras.push({
+      id: makeId('x'), kind: 'user_group',
+      ownerId: admin ? admin.id : 'u_hacko', room: '',
+      targetId: null, data, created: Date.now(), updated: Date.now()
+    });
+  }
+}
+function scimUserJson(u) {
+  const data = scimUserData(u.id);
+  const out = {
+    schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'],
+    id: u.id, userName: data.userName || u.username,
+    displayName: u.displayName || u.username,
+    name: { formatted: u.displayName || u.username },
+    active: !u.banned,
+    emails: u.email
+      ? [{ value: u.email, type: 'work', primary: true }] : [],
+    groups: scimGroups()
+      .filter(g => (g.members || []).includes(u.id))
+      .map(g => ({
+        value: g.id, display: g.displayName || '',
+        $ref: '/scim/v2/Groups/' + g.id
+      })),
+    meta: {
+      resourceType: 'User',
+      created: new Date(u.created || Date.now()).toISOString(),
+      lastModified: new Date(Math.max(u.created || 0, u.lastSeen || 0) ||
+        Date.now()).toISOString(),
+      location: '/scim/v2/Users/' + u.id
+    }
+  };
+  if (data.externalId) out.externalId = data.externalId;
+  return out;
+}
+function sanitizeSsoUsername(raw) {
+  let out = String(raw || '').trim().toLowerCase()
+    .replace(/[^a-z0-9_.-]+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '');
+  if (out.length > 24) out = out.slice(0, 24).replace(/[-.]+$/, '');
+  return out;
+}
+function validUsernameValue(username) {
+  return /^[a-z0-9_.-]{2,24}$/.test(username) &&
+    !['hacko', 'admin', 'system', 'root', 'support'].includes(username);
+}
+function oidcConfig() {
+  const cfg = getExtra('oidc:config', null);
+  return cfg && typeof cfg === 'object' ? cfg : null;
+}
+function oidcConfigJson(cfg) {
+  if (!cfg) return null;
+  return {
+    label: cfg.label || cfg.providerName || '',
+    providerName: cfg.providerName || cfg.label || '',
+    issuer: cfg.issuer || '', clientId: cfg.clientId || '',
+    clientSecretSet: !!cfg.clientSecret,
+    hasClientSecret: !!cfg.clientSecret,
+    startUrl: '/api/auth/oidc/start',
+    callbackPath: '/api/auth/oidc/callback',
+    secretSet: !!cfg.clientSecret, hasSecret: !!cfg.clientSecret,
+    scopes: cfg.scopes || 'openid profile email',
+    redirectUri: cfg.redirectUri || '',
+    enabled: !!cfg.enabled,
+    updatedAt: cfg.updatedAt || 0, updatedBy: cfg.updatedBy || ''
+  };
+}
+// Re-encrypt the whole database under a fresh key. The new key is written
+// to DB_FILE.key.next first; startup adopts it if a crash lands between
+// the re-encrypt and the rename over DB_FILE.key.
+function rotateEncryptionKey(suppliedKey) {
+  if (KEY_FROM_ENV && !suppliedKey)
+    return [400, 'The key comes from HACKO_ENCRYPTION_KEY. Supply the ' +
+      'new key, then update that variable before restarting.'];
+  const nextFile = DB_FILE + '.key.next';
+  const newKey = suppliedKey || crypto.randomBytes(32);
+  if (!KEY_FROM_ENV) {
+    try {
+      fs.writeFileSync(nextFile, newKey.toString('hex') + '\n',
+        { mode: 0o600 });
+      fs.chmodSync(nextFile, 0o600);
+    } catch (e) {
+      return [500, 'Could not write the new key file.'];
+    }
+  }
+  const oldKey = ENC_KEY;
+  ENC_KEY = newKey;
+  if (!saveDb()) {
+    ENC_KEY = oldKey;
+    try { fs.unlinkSync(nextFile); } catch (e) {}
+    saveDb();
+    return [500, 'Re-encrypting failed. The old key is still in use.'];
+  }
+  try {
+    sql.prepare('INSERT INTO kv (k, v) VALUES (?, ?) ' +
+      'ON CONFLICT(k) DO UPDATE SET v = excluded.v')
+      .run('key_check', enc('kv.key_check', 'hacko-key-check'));
+    if (!KEY_FROM_ENV) {
+      fs.renameSync(nextFile, DB_FILE + '.key');
+      fs.chmodSync(DB_FILE + '.key', 0o600);
+    }
+  } catch (e) {
+    // Database is on the new key and key.next holds it; startup recovery
+    // adopts it, so this is still a successful rotation.
+    console.error('Hacko: key rotated, key file rename pending recovery.');
+  }
+  return null;
 }
 
 // Posting permission and broadcast mention rules from channel extras.
@@ -2084,6 +2337,17 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
       sendError(res, blocked[0], blocked[1]);
       return true;
     }
+    const owned = (db.slackExtras || [])
+      .filter(e => e.ownerId === user.id);
+    if (owned.length >= 2000) {
+      sendError(res, 400, 'Too many items.');
+      return true;
+    }
+    if (EXTRA_SCOPE[kind] === 'private' &&
+        owned.filter(e => e.kind === kind).length >= 200) {
+      sendError(res, 400, 'Too many items of that kind.');
+      return true;
+    }
     if (kind === 'join_request') {
       const dupe = extraItems('join_request', room).some(e =>
         e.ownerId === user.id &&
@@ -2167,25 +2431,29 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
       return true;
     }
     const body = await readBody(req);
-    let patch;
-    if (body.data && typeof body.data === 'object' &&
-        !Array.isArray(body.data)) {
-      patch = body.data;
-    } else if (body.data !== undefined) {
-      sendError(res, 400, 'Data must be an object.');
+    if ((body.room !== undefined && typeof body.room !== 'string') ||
+        (body.targetId !== undefined &&
+         typeof body.targetId !== 'string')) {
+      sendError(res, 400, 'Item is not valid.');
       return true;
-    } else {
-      patch = Object.assign({}, body);
-      delete patch.kind; delete patch.room; delete patch.id;
     }
-    patch = cleanExtraData(patch, 0);
-    delete patch.token;
-    const blocked = extraWriteBlock(user, item, false, patch);
+    let patch = null;
+    if (body.data !== undefined) {
+      if (!body.data || typeof body.data !== 'object' ||
+          Array.isArray(body.data)) {
+        sendError(res, 400, 'Data must be an object.');
+        return true;
+      }
+      patch = cleanExtraData(body.data, 0);
+      delete patch.token;
+    }
+    const nextData = patch === null ? item.data : patch;
+    const blocked = extraWriteBlock(user, item, false, nextData);
     if (blocked) {
       sendError(res, blocked[0], blocked[1]);
       return true;
     }
-    const merged = Object.assign({}, item.data, patch);
+    const merged = Object.assign({}, nextData);
     if (item.data.tokenHash) merged.tokenHash = item.data.tokenHash;
     if (!validExtraData(merged, 1) ||
         JSON.stringify(merged).length > EXTRA_MAX_DATA) {
@@ -2207,7 +2475,8 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
       item.room = body.room;
     }
     if (typeof body.targetId === 'string') {
-      if (body.targetId.length > 80) {
+      if (body.targetId.length > 80 ||
+          /[^a-zA-Z0-9_.:-]/.test(body.targetId)) {
         sendError(res, 400, 'Target is not valid.');
         return true;
       }
@@ -2216,7 +2485,7 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
     item.data = merged;
     item.updated = Date.now();
     let joinedChannel = null;
-    if (item.kind === 'join_request' && patch.status === 'approved') {
+    if (item.kind === 'join_request' && merged.status === 'approved') {
       const channel = findChannel(item.room);
       const requester = findUser(item.ownerId);
       if (channel && requester) {
@@ -2678,12 +2947,662 @@ async function handleWebhookPost(req, res, webhookId) {
   return sendJson(res, 201, { message: decorated });
 }
 
+// SCIM 2.0 Users provisioning. Bearer token set by an admin through
+// /api/admin/scim/token; only its hash is stored.
+function scimError(res, status, detail, scimType) {
+  const body = {
+    schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'],
+    status: String(status), detail
+  };
+  if (scimType) body.scimType = scimType;
+  return sendJson(res, status, body,
+    { 'Content-Type': 'application/scim+json; charset=utf-8' });
+}
+function scimSend(res, status, body) {
+  return sendJson(res, status, body,
+    { 'Content-Type': 'application/scim+json; charset=utf-8' });
+}
+// OIDC sign in: discovery, authorization code flow with PKCE, RS256 id
+// token verification against the provider JWKS. Config is set by an
+// admin; the client secret stays encrypted at rest in extras_kv.
+function oidcRedirectUri(req, cfg) {
+  if (cfg.redirectUri) return cfg.redirectUri;
+  const proto = String(req.headers['x-forwarded-proto'] || 'http')
+    .split(',')[0].trim() || 'http';
+  const host = req.headers.host || 'localhost';
+  return proto + '://' + host + '/api/auth/oidc/callback';
+}
+function oidcFail(res, message) {
+  res.writeHead(302, Object.assign({
+    Location: '/?oidc_error=' + encodeURIComponent(message),
+    'Cache-Control': 'no-store'
+  }, SECURITY_HEADERS));
+  return res.end();
+}
+function oidcEndpointOk(value, issuer) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:') return true;
+    const issuerUrl = new URL(issuer);
+    return url.protocol === 'http:' &&
+      ['localhost', '127.0.0.1'].includes(issuerUrl.hostname) &&
+      ['localhost', '127.0.0.1'].includes(url.hostname);
+  } catch (e) { return false; }
+}
+async function oidcDiscover(cfg) {
+  const issuer = String(cfg.issuer || '').replace(/\/+$/, '');
+  const res = await fetch(issuer + '/.well-known/openid-configuration', {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!res.ok) throw new Error('discovery failed');
+  const doc = await res.json();
+  if (String(doc.issuer || '').replace(/\/+$/, '') !== issuer)
+    throw new Error('issuer mismatch');
+  for (const key of ['authorization_endpoint', 'token_endpoint',
+    'jwks_uri']) {
+    if (!doc[key] || !oidcEndpointOk(doc[key], issuer))
+      throw new Error('bad endpoint');
+  }
+  return doc;
+}
+function b64UrlJson(part) {
+  return JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+}
+async function handleOidcPublic(req, res, url) {
+  const route = url.pathname;
+  const cfg = oidcConfig() || {};
+  const enabled = !!(cfg.enabled && cfg.issuer && cfg.clientId);
+  if (route === '/api/auth/oidc/config' ||
+      route === '/api/auth/sso/config' || route === '/api/oidc/config') {
+    return sendJson(res, 200, {
+      enabled, configured: !!oidcConfig(),
+      providerName: cfg.label || cfg.providerName || 'SSO',
+      label: cfg.label || cfg.providerName || 'SSO',
+      startUrl: enabled ? '/api/auth/oidc/start' : '',
+      loginSupported: true
+    });
+  }
+  if (req.method !== 'GET')
+    return sendError(res, 405, 'Method not allowed.');
+  const ip = req.socket.remoteAddress || '';
+  if (!rateAllow('oidc-ip:' + ip, 60, 600))
+    return sendError(res, 429, 'Too many attempts. Try again later.');
+  if (!enabled) return oidcFail(res, 'SSO is not enabled.');
+  let discovery;
+  try {
+    discovery = await oidcDiscover(cfg);
+  } catch (e) {
+    audit('oidc_discovery_failed', 'ip=' + ip);
+    return oidcFail(res, 'Sign in failed at the provider.');
+  }
+  if (route === '/api/auth/oidc/start') {
+    const state = crypto.randomBytes(24).toString('hex');
+    const nonce = crypto.randomBytes(24).toString('hex');
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const challenge = crypto.createHash('sha256')
+      .update(verifier).digest('base64url');
+    const redirectUri = oidcRedirectUri(req, cfg);
+    const scope = String(cfg.scopes || 'openid email profile');
+    const params = new URLSearchParams({
+      response_type: 'code', client_id: cfg.clientId,
+      redirect_uri: redirectUri,
+      scope: scope.includes('openid') ? scope : 'openid ' + scope,
+      state, nonce, code_challenge: challenge,
+      code_challenge_method: 'S256'
+    });
+    const cookie = (name, value) => name + '=' + value +
+      '; Path=/api/auth/oidc; SameSite=Lax; HttpOnly; Max-Age=600';
+    audit('oidc_start', 'ip=' + ip);
+    res.writeHead(302, Object.assign({
+      Location: discovery.authorization_endpoint +
+        (discovery.authorization_endpoint.includes('?') ? '&' : '?') +
+        params.toString(),
+      'Cache-Control': 'no-store',
+      'Set-Cookie': [
+        cookie('hacko_oidc_state', state),
+        cookie('hacko_oidc_nonce', nonce),
+        cookie('hacko_oidc_verifier', verifier),
+        cookie('hacko_oidc_redirect',
+          Buffer.from(redirectUri).toString('base64url'))
+      ]
+    }, SECURITY_HEADERS));
+    return res.end();
+  }
+  if (route !== '/api/auth/oidc/callback')
+    return sendError(res, 404, 'Not found.');
+  const cookies = parseCookies(req);
+  const code = url.searchParams.get('code') || '';
+  const state = url.searchParams.get('state') || '';
+  if (url.searchParams.get('error'))
+    return oidcFail(res, 'Sign in was cancelled or refused.');
+  const stateOk = state && cookies.hacko_oidc_state &&
+    state.length === cookies.hacko_oidc_state.length &&
+    crypto.timingSafeEqual(Buffer.from(state),
+      Buffer.from(cookies.hacko_oidc_state));
+  if (!code || code.length > 2048 || !stateOk ||
+      !cookies.hacko_oidc_nonce || !cookies.hacko_oidc_verifier) {
+    audit('oidc_state_mismatch', 'ip=' + ip);
+    return oidcFail(res, 'Sign in failed. Try again.');
+  }
+  let redirectUri = oidcRedirectUri(req, cfg);
+  try {
+    const saved = Buffer.from(cookies.hacko_oidc_redirect || '',
+      'base64url').toString('utf8');
+    if (saved) redirectUri = saved;
+  } catch (e) {}
+  const form = new URLSearchParams({
+    grant_type: 'authorization_code', code,
+    redirect_uri: redirectUri,
+    code_verifier: cookies.hacko_oidc_verifier
+  });
+  const headers = {
+    Accept: 'application/json',
+    'Content-Type': 'application/x-www-form-urlencoded'
+  };
+  if (cfg.clientSecret) {
+    headers.Authorization = 'Basic ' + Buffer.from(
+      encodeURIComponent(cfg.clientId) + ':' +
+      encodeURIComponent(cfg.clientSecret)).toString('base64');
+  } else {
+    form.set('client_id', cfg.clientId);
+  }
+  let claims;
+  try {
+    const tokenRes = await fetch(discovery.token_endpoint, {
+      method: 'POST', headers, body: form.toString(),
+      redirect: 'manual', signal: AbortSignal.timeout(10000)
+    });
+    if (!tokenRes.ok) throw new Error('token failed');
+    const tokenDoc = await tokenRes.json();
+    const idToken = String(tokenDoc.id_token || '');
+    const parts = idToken.split('.');
+    if (parts.length !== 3 || idToken.length > 16384)
+      throw new Error('bad id token');
+    const header = b64UrlJson(parts[0]);
+    if (header.alg !== 'RS256') throw new Error('bad alg');
+    const jwksRes = await fetch(discovery.jwks_uri, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!jwksRes.ok) throw new Error('jwks failed');
+    const jwks = await jwksRes.json();
+    const jwk = (jwks.keys || []).find(k =>
+      k.kty === 'RSA' && (!header.kid || k.kid === header.kid));
+    if (!jwk) throw new Error('provider key was not found');
+    const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+    const verified = crypto.verify('RSA-SHA256',
+      Buffer.from(parts[0] + '.' + parts[1]),
+      key, Buffer.from(parts[2], 'base64url'));
+    if (!verified) throw new Error('bad signature');
+    claims = b64UrlJson(parts[1]);
+  } catch (e) {
+    audit('oidc_verify_failed', 'ip=' + ip);
+    return oidcFail(res, 'Sign in failed at the provider.');
+  }
+  const issuer = String(cfg.issuer || '').replace(/\/+$/, '');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const audOk = claims.aud === cfg.clientId ||
+    (Array.isArray(claims.aud) && claims.aud.includes(cfg.clientId));
+  if (String(claims.iss || '').replace(/\/+$/, '') !== issuer || !audOk ||
+      !claims.sub || !claims.exp || claims.exp <= nowSec ||
+      claims.nonce !== cookies.hacko_oidc_nonce) {
+    audit('oidc_verify_failed', 'ip=' + ip);
+    return oidcFail(res, 'Sign in failed. Try again.');
+  }
+  const email = validEmail(String(claims.email || '').trim())
+    ? String(claims.email || '').trim() : '';
+  const emailUnverified = claims.email_verified === false;
+  let displayName = String(claims.name || '').trim();
+  if (displayName.length > 40 || !validText(displayName, 40))
+    displayName = '';
+  const identityKey = 'oidcidentity:' +
+    sha256Hex(issuer + '|' + claims.sub);
+  let user = null;
+  const identity = getExtra(identityKey, null);
+  if (identity && identity.userId) user = findUser(identity.userId);
+  if (!user && email && !emailUnverified)
+    user = db.users.find(u => !u.bot && u.email &&
+      u.email.toLowerCase() === email.toLowerCase());
+  if (user && user.bot) user = null;
+  if (user && user.banned)
+    return oidcFail(res, 'This account is deactivated.');
+  let createdUser = false;
+  if (!user) {
+    let base = sanitizeSsoUsername(claims.preferred_username);
+    if (!validUsernameValue(base) && email)
+      base = sanitizeSsoUsername(email.slice(0, email.indexOf('@')));
+    if (!validUsernameValue(base)) base = sanitizeSsoUsername(displayName);
+    if (!validUsernameValue(base)) base = 'user';
+    let username = base;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (!db.users.some(u => u.username === username)) break;
+      const suffix = attempt === 0
+        ? String(2 + (Date.now() % 97))
+        : crypto.randomBytes(2).toString('hex');
+      username = base.slice(0, 24 - suffix.length) + suffix;
+    }
+    const salt = crypto.randomBytes(16).toString('hex');
+    const isFirst = !db.users.some(u => !u.bot);
+    user = {
+      id: makeId('u'), username,
+      displayName: displayName || username,
+      status: '', salt,
+      passHash: hashPassword(
+        crypto.randomBytes(32).toString('hex'), salt),
+      bot: false, admin: isFirst, role: isFirst ? 'admin' : 'member',
+      bio: '', timezone: '', dnd: false, statusEmoji: '', avatarColor: '',
+      lastSeen: Date.now(), savedMessageIds: [], created: Date.now(),
+      email, pronouns: '', links: [], presence: 'online',
+      banned: false, timeoutUntil: 0, totpSecret: '', totpEnabled: false
+    };
+    db.users.push(user);
+    createdUser = true;
+  }
+  if (!user.email && email) user.email = email;
+  if (displayName && user.displayName === user.username)
+    user.displayName = displayName;
+  user.lastSeen = Date.now();
+  setExtra(identityKey, {
+    userId: user.id, iss: issuer, sub: String(claims.sub), email
+  });
+  recordLogin(user, ip, true, req.headers['user-agent']);
+  const sessionCookies = startSession(req, user);
+  audit(createdUser ? 'oidc_signup' : 'oidc_login',
+    'ip=' + ip + ' user=' + user.username);
+  if (createdUser) broadcast('user_joined', { user: publicUser(user) });
+  const clear = (name) => name +
+    '=; Path=/api/auth/oidc; SameSite=Lax; HttpOnly; Max-Age=0';
+  res.writeHead(302, Object.assign({
+    Location: '/', 'Cache-Control': 'no-store',
+    'Set-Cookie': sessionCookies.concat([
+      clear('hacko_oidc_state'), clear('hacko_oidc_nonce'),
+      clear('hacko_oidc_verifier'), clear('hacko_oidc_redirect')
+    ])
+  }, SECURITY_HEADERS));
+  return res.end();
+}
+
+async function handleScim(req, res, url, scimPath) {
+  const method = req.method;
+  const parts = scimPath.split('/').filter(Boolean);
+  const ip = req.socket.remoteAddress || '';
+  if (!rateAllow('scim-ip:' + ip, 300, 60))
+    return scimError(res, 429, 'Slow down a bit.');
+  const stored = getExtra('scim:token', null);
+  const authz = req.headers.authorization || '';
+  const given = authz.match(/^Bearer\s+(.+)$/i);
+  let tokenOk = false;
+  if (stored && stored.tokenHash && given) {
+    const hash = Buffer.from(sha256Hex(given[1].trim()), 'hex');
+    const expected = Buffer.from(stored.tokenHash, 'hex');
+    tokenOk = hash.length === expected.length &&
+      crypto.timingSafeEqual(hash, expected);
+  }
+  if (!tokenOk) {
+    audit('scim_bad_token', 'ip=' + ip);
+    return scimError(res, 401, 'A valid SCIM bearer token is required.');
+  }
+  const userSchema = 'urn:ietf:params:scim:schemas:core:2.0:User';
+  if (parts.length === 1 && parts[0] === 'ServiceProviderConfig' &&
+      method === 'GET') {
+    return scimSend(res, 200, {
+      schemas: ['urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig'],
+      patch: { supported: true },
+      bulk: { supported: false, maxOperations: 0, maxPayloadSize: 0 },
+      filter: { supported: true, maxResults: 200 },
+      changePassword: { supported: true },
+      sort: { supported: false },
+      etag: { supported: false },
+      authenticationSchemes: [{
+        type: 'oauthbearertoken', name: 'OAuth Bearer Token',
+        description: 'Bearer token set by a Hacko admin'
+      }]
+    });
+  }
+  if (parts.length === 1 &&
+      (parts[0] === 'ResourceTypes' || parts[0] === 'Schemas') &&
+      method === 'GET') {
+    const resources = parts[0] === 'ResourceTypes' ? [{
+      schemas: ['urn:ietf:params:scim:schemas:core:2.0:ResourceType'],
+      id: 'User', name: 'User', endpoint: '/Users', schema: userSchema,
+      meta: { resourceType: 'ResourceType', location: '/scim/v2/ResourceTypes/User' }
+    }] : [{
+      schemas: ['urn:ietf:params:scim:schemas:core:2.0:Schema'],
+      id: userSchema, name: 'User',
+      description: 'Hacko user',
+      attributes: [
+        { name: 'userName', type: 'string', required: true },
+        { name: 'displayName', type: 'string', required: false },
+        { name: 'emails', type: 'complex', multiValued: true, required: false },
+        { name: 'active', type: 'boolean', required: false },
+        { name: 'password', type: 'string', required: false,
+          mutability: 'writeOnly', returned: 'never' }
+      ],
+      meta: { resourceType: 'Schema', location: '/scim/v2/Schemas/' + userSchema }
+    }];
+    return scimSend(res, 200, {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:ListResponse'],
+      totalResults: resources.length, startIndex: 1,
+      itemsPerPage: resources.length, Resources: resources
+    });
+  }
+  if (parts[0] === 'Groups') {
+    const memberIdsFrom = (value) => {
+      if (!Array.isArray(value)) return null;
+      const ids = [];
+      for (const entry of value) {
+        const id = typeof entry === 'string' ? entry
+          : (entry && entry.value);
+        if (!id || typeof id !== 'string') return null;
+        const member = db.users.find(u => u.id === id && !u.bot);
+        if (!member) return null;
+        if (!ids.includes(id)) ids.push(id);
+      }
+      return ids;
+    };
+    if (parts.length === 1 && method === 'GET') {
+      let groups = scimGroups();
+      const filter = url.searchParams.get('filter') || '';
+      const match = filter.match(/displayName\s+eq\s+"([^"]*)"/i);
+      if (match)
+        groups = groups.filter(g =>
+          (g.displayName || '').toLowerCase() ===
+            match[1].trim().toLowerCase());
+      else if (filter)
+        return scimError(res, 400,
+          'Only a displayName eq filter is supported.', 'invalidFilter');
+      const total = groups.length;
+      const startIndex = Math.max(1,
+        Math.floor(Number(url.searchParams.get('startIndex') || 1)) || 1);
+      const count = Math.max(0, Math.min(200,
+        Math.floor(Number(url.searchParams.get('count') || 100)) || 100));
+      const page = groups.slice(startIndex - 1, startIndex - 1 + count);
+      return scimSend(res, 200, {
+        schemas: ['urn:ietf:params:scim:api:messages:2.0:ListResponse'],
+        totalResults: total, startIndex, itemsPerPage: page.length,
+        Resources: page.map(scimGroupJson)
+      });
+    }
+    if (parts.length === 1 && method === 'POST') {
+      const body = await readBody(req);
+      const displayName = String(body.displayName || '').trim();
+      if (!displayName || displayName.length > 120 ||
+          !validText(displayName, 120))
+        return scimError(res, 400, 'displayName is not valid.',
+          'invalidValue');
+      const members = body.members === undefined ? []
+        : memberIdsFrom(body.members);
+      if (!members)
+        return scimError(res, 400, 'members are not valid.', 'invalidValue');
+      const group = {
+        id: makeId('g'), displayName,
+        externalId: String(body.externalId || '').slice(0, 200),
+        members, created: Date.now(), updated: Date.now()
+      };
+      setExtra('scimgroup:' + group.id, group);
+      syncScimUserGroup(group);
+      saveDb();
+      audit('scim_group_created', 'group=' + displayName);
+      return scimSend(res, 201, scimGroupJson(group));
+    }
+    const group = scimGroups().find(g => g.id === parts[1]);
+    if (parts.length !== 2 || !group)
+      return scimError(res, 404, 'Group not found.');
+    if (method === 'GET') return scimSend(res, 200, scimGroupJson(group));
+    if (method === 'DELETE') {
+      setExtra('scimgroup:' + group.id, null);
+      db.slackExtras = (db.slackExtras || []).filter(e =>
+        !(e.kind === 'user_group' && e.data &&
+          e.data.scimGroupId === group.id));
+      saveDb();
+      audit('scim_group_deleted', 'group=' + (group.displayName || ''));
+      res.writeHead(204, SECURITY_HEADERS);
+      return res.end();
+    }
+    if (method === 'PUT' || method === 'PATCH') {
+      const body = await readBody(req);
+      const applyGroup = (fields) => {
+        if (fields.displayName !== undefined) {
+          const displayName = String(fields.displayName || '').trim();
+          if (!displayName || displayName.length > 120) return false;
+          group.displayName = displayName;
+        }
+        if (fields.externalId !== undefined)
+          group.externalId = String(fields.externalId).slice(0, 200);
+        if (fields.members !== undefined) {
+          const members = memberIdsFrom(fields.members);
+          if (!members) return false;
+          group.members = members;
+        }
+        return true;
+      };
+      let ok = true;
+      if (Array.isArray(body.Operations)) {
+        for (const op of body.Operations) {
+          if (!op) continue;
+          const kind = String(op.op || '').toLowerCase();
+          if (kind === 'remove' && op.path &&
+              String(op.path).startsWith('members')) {
+            const ids = memberIdsFrom(Array.isArray(op.value)
+              ? op.value : [op.value]) || [];
+            group.members = (group.members || [])
+              .filter(id => !ids.includes(id));
+          } else if (kind === 'add' && op.path === 'members') {
+            const ids = memberIdsFrom(op.value);
+            if (!ids) ok = false;
+            else group.members = [...new Set(
+              (group.members || []).concat(ids))];
+          } else if (['replace', 'add'].includes(kind)) {
+            if (!op.path && op.value && typeof op.value === 'object') {
+              if (!applyGroup(op.value)) ok = false;
+            } else if (op.path) {
+              const fields = {};
+              fields[String(op.path).split('.').pop()] = op.value;
+              if (!applyGroup(fields)) ok = false;
+            }
+          }
+        }
+      } else if (!applyGroup(body)) {
+        ok = false;
+      }
+      if (!ok)
+        return scimError(res, 400, 'Group fields are not valid.',
+          'invalidValue');
+      group.updated = Date.now();
+      setExtra('scimgroup:' + group.id, group);
+      syncScimUserGroup(group);
+      saveDb();
+      audit('scim_group_updated', 'group=' + (group.displayName || ''));
+      return scimSend(res, 200, scimGroupJson(group));
+    }
+    return scimError(res, 405, 'Method not allowed.');
+  }
+  if (parts[0] !== 'Users' || parts.length > 2)
+    return scimError(res, 404, 'Not found.');
+  const setActive = (target, active) => {
+    target.banned = !active;
+    if (!active) {
+      for (const hash of Object.keys(db.sessions)) {
+        if (db.sessions[hash].userId === target.id)
+          delete db.sessions[hash];
+      }
+    }
+  };
+  const applyFields = (target, fields) => {
+    const nameField = fields.name && typeof fields.name === 'object'
+      ? (fields.name.formatted ||
+         [fields.name.givenName, fields.name.familyName]
+           .filter(Boolean).join(' '))
+      : undefined;
+    if (fields.displayName !== undefined || nameField !== undefined) {
+      const displayName = String(
+        fields.displayName !== undefined ? fields.displayName
+          : nameField || '').trim();
+      if (!displayName || displayName.length > 40) return false;
+      target.displayName = displayName;
+    }
+    const email = fields.email !== undefined ? fields.email
+      : (Array.isArray(fields.emails) && fields.emails[0]
+        ? fields.emails[0].value : undefined);
+    if (email !== undefined) {
+      const clean = String(email || '').trim();
+      if (!validEmail(clean)) return false;
+      target.email = clean;
+    }
+    if (fields.active !== undefined) setActive(target, !!fields.active);
+    if (fields.password !== undefined) {
+      const password = String(fields.password || '');
+      if (password.length < 4) return false;
+      target.salt = crypto.randomBytes(16).toString('hex');
+      target.passHash = hashPassword(password, target.salt);
+    }
+    if (fields.externalId !== undefined) {
+      const data = scimUserData(target.id);
+      data.externalId = String(fields.externalId).slice(0, 200);
+      setExtra('scimuser:' + target.id, data);
+    }
+    return true;
+  };
+  if (parts.length === 1 && method === 'GET') {
+    let users = db.users.filter(u => !u.bot);
+    const filter = url.searchParams.get('filter') || '';
+    const match = filter.match(/userName\s+eq\s+"([^"]*)"/i) ||
+      filter.match(/userName\s+eq\s+(\S+)/i);
+    if (match) {
+      const wanted = match[1].trim().toLowerCase();
+      users = users.filter(u => u.username === wanted ||
+        (scimUserData(u.id).userName || '').toLowerCase() === wanted);
+    } else if (filter) {
+      return scimError(res, 400, 'Only a userName eq filter is supported.',
+        'invalidFilter');
+    }
+    const total = users.length;
+    const startIndex = Math.max(1,
+      Math.floor(Number(url.searchParams.get('startIndex') || 1)) || 1);
+    const count = Math.max(0, Math.min(200,
+      Math.floor(Number(url.searchParams.get('count') || 100)) || 100));
+    const page = users.slice(startIndex - 1, startIndex - 1 + count);
+    return scimSend(res, 200, {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:ListResponse'],
+      totalResults: total, startIndex,
+      itemsPerPage: page.length,
+      Resources: page.map(scimUserJson)
+    });
+  }
+  if (parts.length === 1 && method === 'POST') {
+    const body = await readBody(req);
+    const rawUserName = String(body.userName || '').trim();
+    if (!rawUserName || rawUserName.length > 120 ||
+        !validText(rawUserName, 120))
+      return scimError(res, 400, 'userName is not valid.', 'invalidValue');
+    let candidate = sanitizeSsoUsername(rawUserName.includes('@')
+      ? rawUserName.slice(0, rawUserName.indexOf('@')) : rawUserName);
+    if (!validUsernameValue(candidate)) candidate = 'user';
+    let username = candidate;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (!db.users.some(u => u.username === username)) break;
+      const suffix = String(attempt + 2);
+      const stem = candidate.slice(0, 24 - suffix.length);
+      username = stem + suffix;
+    }
+    const password = body.password !== undefined
+      ? String(body.password || '')
+      : crypto.randomBytes(32).toString('hex');
+    if (password.length < 4)
+      return scimError(res, 400, 'password is too short.', 'invalidValue');
+    const salt = crypto.randomBytes(16).toString('hex');
+    const user = {
+      id: makeId('u'), username,
+      displayName: String(body.displayName || '').trim() || username,
+      status: '', salt, passHash: hashPassword(password, salt),
+      bot: false, admin: false, role: 'member',
+      bio: '', timezone: '', dnd: false, statusEmoji: '', avatarColor: '',
+      lastSeen: 0, savedMessageIds: [], created: Date.now(),
+      email: '', pronouns: '', links: [], presence: 'offline',
+      banned: false, timeoutUntil: 0, totpSecret: '', totpEnabled: false
+    };
+    if (user.displayName.length > 40)
+      return scimError(res, 400, 'displayName is not valid.', 'invalidValue');
+    if (!user.email && rawUserName.includes('@') &&
+        validEmail(rawUserName))
+      user.email = rawUserName;
+    db.users.push(user);
+    setExtra('scimuser:' + user.id, { userName: rawUserName });
+    if (!applyFields(user, body)) {
+      db.users = db.users.filter(u => u.id !== user.id);
+      return scimError(res, 400, 'User fields are not valid.', 'invalidValue');
+    }
+    saveDb();
+    audit('scim_user_created', 'user=' + username);
+    broadcast('user_joined', { user: publicUser(user) });
+    return scimSend(res, 201, scimUserJson(user));
+  }
+  const target = db.users.find(u => u.id === parts[1] && !u.bot);
+  if (!target) return scimError(res, 404, 'User not found.');
+  if (method === 'GET') return scimSend(res, 200, scimUserJson(target));
+  if (method === 'DELETE') {
+    setActive(target, false);
+    saveDb();
+    audit('scim_user_deactivated', 'user=' + target.username);
+    broadcast('user_updated', { user: publicUser(target) });
+    res.writeHead(204, SECURITY_HEADERS);
+    return res.end();
+  }
+  if (method === 'PUT' || method === 'PATCH') {
+    const body = await readBody(req);
+    const fields = {};
+    if (Array.isArray(body.Operations)) {
+      for (const op of body.Operations) {
+        if (!op || !['replace', 'add'].includes(
+          String(op.op || '').toLowerCase())) continue;
+        if (!op.path && op.value && typeof op.value === 'object')
+          Object.assign(fields, op.value);
+        else if (op.path)
+          fields[String(op.path).split('.').pop()] = op.value;
+      }
+    } else {
+      Object.assign(fields, body);
+    }
+    if (fields.userName !== undefined) {
+      const rawUserName = String(fields.userName || '').trim();
+      if (!rawUserName || rawUserName.length > 120 ||
+          !validText(rawUserName, 120))
+        return scimError(res, 400, 'userName is not valid.', 'invalidValue');
+      const username = sanitizeSsoUsername(rawUserName.includes('@')
+        ? rawUserName.slice(0, rawUserName.indexOf('@')) : rawUserName);
+      if (!validUsernameValue(username))
+        return scimError(res, 400, 'userName is not valid.', 'invalidValue');
+      if (username !== target.username &&
+          db.users.some(u => u.username === username))
+        return scimError(res, 409, 'That userName is taken.', 'uniqueness');
+      target.username = username;
+      const data = scimUserData(target.id);
+      data.userName = rawUserName;
+      setExtra('scimuser:' + target.id, data);
+    }
+    if (!applyFields(target, fields))
+      return scimError(res, 400, 'User fields are not valid.', 'invalidValue');
+    saveDb();
+    audit('scim_user_updated', 'user=' + target.username);
+    broadcast('user_updated', { user: publicUser(target) });
+    return scimSend(res, 200, scimUserJson(target));
+  }
+  return scimError(res, 405, 'Method not allowed.');
+}
+
 async function handleApi(req, res, url) {
   const method = req.method;
   const route = url.pathname;
   const parts = route.split('/').filter(Boolean);
   const ip = req.socket.remoteAddress || '';
 
+  if (route.startsWith('/api/scim/v2/') || route === '/api/scim/v2')
+    return handleScim(req, res, url,
+      route.slice('/api/scim/v2'.length) || '/');
+  if (route.startsWith('/api/auth/oidc/') ||
+      route === '/api/auth/sso/config' || route === '/api/oidc/config')
+    return handleOidcPublic(req, res, url);
   if (route === '/api/health' && method === 'GET') {
     return sendJson(res, 200, {
       ok: true, name: workspaceSettings().name,
@@ -2804,6 +3723,492 @@ async function handleApi(req, res, url) {
 
   if (await handleSlackRoutes(req, res, url, user, method, route, parts))
     return;
+
+  if ((route === '/api/activity' || route === '/api/activity/reactions' ||
+       route === '/api/activity/mentions' ||
+       route === '/api/activity/threads') && method === 'GET') {
+    let type = String(url.searchParams.get('type') || 'all').toLowerCase();
+    if (route === '/api/activity/reactions') type = 'reactions';
+    if (route === '/api/activity/mentions') type = 'mentions';
+    if (route === '/api/activity/threads') type = 'threads';
+    if (!['all', 'reactions', 'mentions', 'threads'].includes(type))
+      return sendError(res, 400, 'Activity type is not valid.');
+    const limit = Math.max(1, Math.min(200,
+      Math.floor(Number(url.searchParams.get('limit') || 50)) || 50));
+    const roomName = (room) => {
+      const channel = findChannel(room);
+      if (channel) return '#' + channel.name;
+      const parts = dmParts(room);
+      if (parts) {
+        const other = findUser(parts[0] === user.id ? parts[1] : parts[0]);
+        if (other) return other.displayName || other.username;
+      }
+      return room;
+    };
+    const reactionItems = [];
+    const mentionItems = [];
+    const threadItems = [];
+    const needle = '@' + user.username;
+    for (const m of db.messages) {
+      if (m.deleted || !canAccessRoom(user, m.room)) continue;
+      if ((type === 'all' || type === 'reactions') &&
+          m.authorId === user.id &&
+          Object.keys(m.reactions || {}).length) {
+        for (const [emoji, voters] of Object.entries(m.reactions || {})) {
+          const reactors = voters.filter(id => id !== user.id)
+            .map(id => findUser(id)).filter(Boolean);
+          if (!reactors.length) continue;
+          reactionItems.push({
+            type: 'reaction', emoji,
+            userId: reactors[0].id,
+            username: reactors[0].username,
+            displayName: reactors[0].displayName || reactors[0].username,
+            userIds: reactors.map(u => u.id),
+            users: reactors.map(u => ({
+              id: u.id, username: u.username,
+              displayName: u.displayName || u.username
+            })),
+            message: decorateMessage(m, user), messageId: m.id,
+            room: m.room, roomName: roomName(m.room), ts: m.ts
+          });
+        }
+      }
+      if ((type === 'all' || type === 'mentions') &&
+          m.authorId !== user.id &&
+          m.text.toLowerCase().includes(needle)) {
+        mentionItems.push({
+          type: 'mention', message: decorateMessage(m, user),
+          messageId: m.id, room: m.room,
+          roomName: roomName(m.room), ts: m.ts
+        });
+      }
+    }
+    if (type === 'all' || type === 'threads') {
+      const followed = getExtra('threadfollow:' + user.id, []);
+      for (const m of db.messages) {
+        if (m.deleted || m.parentId || !canAccessRoom(user, m.room))
+          continue;
+        const replies = db.messages
+          .filter(r => r.parentId === m.id && !r.deleted);
+        if (!replies.length) continue;
+        if (m.authorId !== user.id &&
+            !replies.some(r => r.authorId === user.id) &&
+            !followed.includes(m.id)) continue;
+        const lastReplyAt = Math.max(...replies.map(r => r.ts));
+        threadItems.push({
+          type: 'thread', message: decorateMessage(m, user),
+          messageId: m.id, room: m.room, roomName: roomName(m.room),
+          replyCount: replies.length, lastReplyAt, ts: lastReplyAt
+        });
+      }
+    }
+    const finish = (items) => items
+      .sort((a, b) => b.ts - a.ts).slice(0, limit);
+    const reactions = finish(reactionItems);
+    const mentions = finish(mentionItems);
+    const threads = finish(threadItems);
+    const items = type === 'reactions' ? reactions
+      : type === 'mentions' ? mentions
+      : type === 'threads' ? threads
+      : finish(reactionItems.concat(mentionItems, threadItems));
+    return sendJson(res, 200, {
+      type, reactions, mentions, threads, items,
+      messages: items.map(item => item.message)
+    });
+  }
+  if (route === '/api/checklists' && method === 'GET') {
+    const items = listExtras('checkliststate:' + user.id + ':')
+      .map(({ key, value }) => {
+        const stored = (value && value.items) || {};
+        const checkedIndexes = Object.keys(stored)
+          .filter(k => stored[k]).map(Number).sort((a, b) => a - b);
+        return {
+          messageId: key.slice(('checkliststate:' + user.id + ':').length),
+          room: (value && value.room) || '',
+          items: stored, checkedIndexes,
+          updated: (value && value.updated) || 0
+        };
+      });
+    return sendJson(res, 200, { items, checklists: items });
+  }
+  if (route === '/api/collapsed' && method === 'GET') {
+    const map = collapsedFor(user.id);
+    const items = Object.entries(map)
+      .filter(([key]) => key.startsWith('m_'))
+      .map(([messageId, collapsed]) => {
+        const msg = db.messages.find(m => m.id === messageId);
+        return {
+          messageId, room: msg ? msg.room : '',
+          collapsed: !!collapsed, updated: 0
+        };
+      });
+    return sendJson(res, 200, {
+      items,
+      collapsed: items.filter(i => i.collapsed).map(i => i.messageId)
+    });
+  }
+  if (route.startsWith('/api/sidebar')) {
+    const sectionsOut = () => {
+      const sections = (db.slackExtras || [])
+        .filter(e => e.kind === 'sidebar_section' && e.ownerId === user.id)
+        .map(e => ({
+          id: e.id, name: (e.data && e.data.name) || '',
+          order: Number(e.data && e.data.order) || 0,
+          collapsed: !!(e.data && e.data.collapsed),
+          channelIds: [], channels: []
+        }));
+      const assignments = {};
+      for (const e of db.slackExtras || []) {
+        if (e.kind !== 'section_channel' || e.ownerId !== user.id)
+          continue;
+        const sectionId = e.data && e.data.sectionId;
+        const channelId = (e.data && e.data.channelId) || e.targetId;
+        const section = sections.find(x => x.id === sectionId);
+        if (!section || !channelId) continue;
+        if (!section.channelIds.includes(channelId)) {
+          section.channelIds.push(channelId);
+          section.channels.push(channelId);
+        }
+        assignments[channelId] = sectionId;
+      }
+      sections.sort((a, b) => a.order - b.order ||
+        (a.id < b.id ? -1 : 1));
+      return { ok: true, sections, assignments };
+    };
+    if (route === '/api/sidebar' && method === 'GET')
+      return sendJson(res, 200, sectionsOut());
+    if (route === '/api/sidebar/sections' && method === 'POST') {
+      const body = await readBody(req);
+      const name = String(body.name || '').trim();
+      if (!name || name.length > 60 || !validText(name, 60))
+        return sendError(res, 400, 'Section name is not valid.');
+      const count = (db.slackExtras || []).filter(e =>
+        e.kind === 'sidebar_section' && e.ownerId === user.id).length;
+      if (count >= 50) return sendError(res, 400, 'Too many sections.');
+      const item = {
+        id: makeId('x'), kind: 'sidebar_section', ownerId: user.id,
+        room: '', targetId: null,
+        data: {
+          name,
+          order: body.order !== undefined ? Number(body.order) || 0 : count,
+          collapsed: !!body.collapsed
+        },
+        created: Date.now(), updated: Date.now()
+      };
+      if (!Array.isArray(db.slackExtras)) db.slackExtras = [];
+      db.slackExtras.push(item);
+      saveDb();
+      const out = sectionsOut();
+      out.section = out.sections.find(x => x.id === item.id);
+      return sendJson(res, 201, out);
+    }
+    if (parts.length === 4 && parts[1] === 'sidebar' &&
+        parts[2] === 'sections' &&
+        ['PATCH', 'PUT', 'DELETE'].includes(method)) {
+      const section = (db.slackExtras || []).find(e =>
+        e.kind === 'sidebar_section' && e.ownerId === user.id &&
+        e.id === parts[3]);
+      if (!section) return sendError(res, 404, 'Section not found.');
+      if (method === 'DELETE') {
+        db.slackExtras = db.slackExtras.filter(e =>
+          !(e.ownerId === user.id &&
+            ((e.kind === 'sidebar_section' && e.id === section.id) ||
+             (e.kind === 'section_channel' && e.data &&
+              e.data.sectionId === section.id))));
+        saveDb();
+        return sendJson(res, 200, sectionsOut());
+      }
+      const body = await readBody(req);
+      if (body.name !== undefined) {
+        const name = String(body.name || '').trim();
+        if (!name || name.length > 60 || !validText(name, 60))
+          return sendError(res, 400, 'Section name is not valid.');
+        section.data.name = name;
+      }
+      if (body.order !== undefined)
+        section.data.order = Number(body.order) || 0;
+      if (body.collapsed !== undefined)
+        section.data.collapsed = !!body.collapsed;
+      section.updated = Date.now();
+      saveDb();
+      return sendJson(res, 200, sectionsOut());
+    }
+    if (route === '/api/sidebar/reorder' && method === 'POST') {
+      const body = await readBody(req);
+      const ids = body.sectionIds || body.order;
+      if (!Array.isArray(ids))
+        return sendError(res, 400, 'sectionIds is required.');
+      ids.forEach((id, order) => {
+        const section = (db.slackExtras || []).find(e =>
+          e.kind === 'sidebar_section' && e.ownerId === user.id &&
+          e.id === id);
+        if (section) {
+          section.data.order = order;
+          section.updated = Date.now();
+        }
+      });
+      saveDb();
+      return sendJson(res, 200, sectionsOut());
+    }
+    if (route === '/api/sidebar/assign' &&
+        ['POST', 'PUT', 'DELETE'].includes(method)) {
+      const body = await readBody(req);
+      const channelId = String(body.channelId || body.room || '');
+      const sectionId = typeof body.sectionId === 'string'
+        ? body.sectionId : '';
+      if (!channelId || channelId.length > 80)
+        return sendError(res, 400, 'Channel is not valid.');
+      if (!canAccessRoom(user, channelId))
+        return sendError(res, 403, 'No access to that room.');
+      db.slackExtras = (db.slackExtras || []).filter(e =>
+        !(e.kind === 'section_channel' && e.ownerId === user.id &&
+          ((e.data && e.data.channelId) || e.targetId) === channelId));
+      if (method !== 'DELETE' && sectionId) {
+        const exists = db.slackExtras.some(e =>
+          e.kind === 'sidebar_section' && e.ownerId === user.id &&
+          e.id === sectionId);
+        if (!exists) return sendError(res, 404, 'Section not found.');
+        db.slackExtras.push({
+          id: makeId('x'), kind: 'section_channel', ownerId: user.id,
+          room: '', targetId: channelId,
+          data: { sectionId, channelId },
+          created: Date.now(), updated: Date.now()
+        });
+      }
+      saveDb();
+      return sendJson(res, 200, sectionsOut());
+    }
+    return sendError(res, 404, 'Not found.');
+  }
+  if ((route === '/api/digest' || route === '/api/summary/digest') &&
+      method === 'GET') {
+    const hours = Math.max(1, Math.min(24 * 30,
+      Math.floor(Number(url.searchParams.get('hours') || 24)) || 24));
+    const since = Number(url.searchParams.get('since')) ||
+      Date.now() - hours * 3600 * 1000;
+    const rooms = db.channels.filter(c => isJoined(user, c.id))
+      .map(c => c.id);
+    for (const other of db.users) {
+      if (other.id === user.id || other.bot) continue;
+      const dm = dmRoomId(user.id, other.id);
+      if (db.messages.some(m => m.room === dm && m.ts >= since &&
+          !m.deleted)) rooms.push(dm);
+    }
+    const needle = '@' + user.username;
+    const roomList = [];
+    const allActions = [];
+    const mentionList = [];
+    let totalUnread = 0;
+    let totalMentions = 0;
+    let totalMessages = 0;
+    for (const room of rooms) {
+      const msgs = db.messages.filter(m => m.room === room &&
+        !m.deleted && m.text && m.ts >= since)
+        .sort((a, b) => a.ts - b.ts);
+      const mentions = msgs.filter(m => m.authorId !== user.id &&
+        m.text.toLowerCase().includes(needle));
+      for (const m of mentions) {
+        if (mentionList.length < 50)
+          mentionList.push(decorateMessage(m, user));
+      }
+      const unread = unreadCount(user, room);
+      totalUnread += unread;
+      totalMentions += mentions.length;
+      totalMessages += msgs.length;
+      if (!msgs.length && !unread) continue;
+      const channel = findChannel(room);
+      let roomName = channel ? '#' + channel.name : room;
+      const parts = dmParts(room);
+      if (!channel && parts) {
+        const other = findUser(parts[0] === user.id ? parts[1] : parts[0]);
+        if (other) roomName = other.displayName || other.username;
+      }
+      const pick = (pattern) => msgs
+        .filter(m => pattern.test(m.text)).slice(-5)
+        .map(m => ({
+          text: m.text.slice(0, 300), messageId: m.id,
+          authorId: m.authorId, ts: m.ts
+        }));
+      const decisions = pick(/\b(decided|decision|agreed|going with)\b/i);
+      const questions = msgs.filter(m => m.text.includes('?'))
+        .slice(-5).map(m => ({
+          text: m.text.slice(0, 300), messageId: m.id,
+          authorId: m.authorId, ts: m.ts
+        }));
+      const actionItems = pick(
+        /\b(todo|action|please|need to|will do|follow up)\b/i);
+      for (const action of actionItems) {
+        if (allActions.length < 50) {
+          allActions.push(Object.assign({}, action, {
+            room, roomName,
+            mine: action.authorId === user.id ||
+              action.text.toLowerCase().includes(needle)
+          }));
+        }
+      }
+      roomList.push({
+        room, roomName, unread, mentions: mentions.length,
+        messageCount: msgs.length,
+        summary: msgs.slice(-5).map(m => m.text.slice(0, 300)),
+        decisions, questions, actionItems
+      });
+    }
+    allActions.sort((a, b) => (b.mine - a.mine) || (b.ts - a.ts));
+    return sendJson(res, 200, {
+      since, hours,
+      totals: {
+        unread: totalUnread, mentions: totalMentions,
+        messages: totalMessages, actionItems: allActions.length
+      },
+      rooms: roomList, actionItems: allActions, mentions: mentionList
+    });
+  }
+  if (route === '/api/me/collapsed' && method === 'GET') {
+    return sendJson(res, 200, { collapsed: collapsedFor(user.id) });
+  }
+  if (route === '/api/me/collapsed' &&
+      (method === 'POST' || method === 'PUT' || method === 'PATCH')) {
+    const body = await readBody(req);
+    const collapsed = collapsedFor(user.id);
+    const setOne = (section, value) => {
+      const name = String(section || '').trim();
+      if (!name || name.length > 80 || /[^\w .-]/.test(name)) return false;
+      collapsed[name] = !!value;
+      return true;
+    };
+    let ok = true;
+    if (body.messageId !== undefined) {
+      if (!setOne(body.messageId,
+        body.collapsed !== undefined ? body.collapsed : true)) ok = false;
+    } else if (body.collapsed && typeof body.collapsed === 'object' &&
+        !Array.isArray(body.collapsed)) {
+      for (const [section, value] of Object.entries(body.collapsed))
+        if (!setOne(section, value)) ok = false;
+    } else if (Array.isArray(body.sections)) {
+      for (const section of body.sections)
+        if (!setOne(section, body.value !== undefined
+          ? body.value : true)) ok = false;
+    } else if (body.section !== undefined) {
+      const value = body.collapsed !== undefined ? body.collapsed
+        : (body.value !== undefined ? body.value : true);
+      if (!setOne(body.section, value)) ok = false;
+    } else {
+      ok = false;
+    }
+    if (!ok || Object.keys(collapsed).length > 2000)
+      return sendError(res, 400, 'Collapsed sections are not valid.');
+    setExtra('collapsed:' + user.id, collapsed);
+    saveDb();
+    return sendJson(res, 200, { ok: true, collapsed });
+  }
+  if (route === '/api/storage' && method === 'GET') {
+    const mine = db.files.filter(f => f.uploaderId === user.id);
+    const usedBytes = mine.reduce((sum, f) => sum + (f.size || 0), 0);
+    const storage = {
+      usedBytes, used: usedBytes,
+      quotaBytes: STORAGE_QUOTA, limitBytes: STORAGE_QUOTA,
+      files: mine.length
+    };
+    return sendJson(res, 200, Object.assign({}, storage, { storage }));
+  }
+  if (route === '/api/emoji' && method === 'GET') {
+    const emoji = extraKvList('emoji:')
+      .sort((a, b) => (a.created || 0) - (b.created || 0))
+      .map(e => ({
+        id: e.id, name: e.name, emoji: e.emoji || '',
+        fileId: e.fileId || null,
+        url: e.url || (e.fileId ? '/api/files/' + e.fileId : ''),
+        createdBy: e.createdBy || e.ownerId || ''
+      }));
+    return sendJson(res, 200, { emoji, emojis: emoji, items: emoji });
+  }
+  if (route === '/api/emoji' && method === 'POST') {
+    const body = await readBody(req);
+    let name = String(body.name || '').trim().toLowerCase();
+    if (name.length >= 2 && name.startsWith(':') && name.endsWith(':'))
+      name = name.slice(1, -1);
+    if (!/^[a-z0-9_-]{1,32}$/.test(name))
+      return sendError(res, 400, 'Emoji name is not valid.');
+    if (extraKvList('emoji:').some(e => e.name === name))
+      return sendError(res, 409, 'That emoji already exists.');
+    const fileId = body.fileId || null;
+    let url = String(body.url || '').slice(0, 300);
+    if (fileId) {
+      const file = db.files.find(f => f.id === fileId);
+      if (!file || !fileAccess(user, file))
+        return sendError(res, 400, 'Emoji image not found.');
+      const ext = file.name.split('.').pop().toLowerCase();
+      if (!isImageExt(ext))
+        return sendError(res, 400, 'Emoji must be an image.');
+      url = '/api/files/' + file.id;
+    }
+    const emojiChar = String(body.emoji || '').slice(0, 16);
+    if (!fileId && !emojiChar && !url)
+      return sendError(res, 400, 'Emoji image not found.');
+    const item = {
+      id: makeId('x'), ownerId: user.id, createdBy: user.id,
+      name, emoji: emojiChar, url, fileId,
+      created: Date.now(), updated: Date.now()
+    };
+    setExtra('emoji:' + item.id, item);
+    saveDb();
+    return sendJson(res, 201, { emoji: item, item });
+  }
+  if (parts.length === 3 && parts[1] === 'emoji' && method === 'DELETE') {
+    const wanted = decodeURIComponent(parts[2]).toLowerCase()
+      .replace(/^:|:$/g, '');
+    const item = extraKvList('emoji:')
+      .find(e => e.name === wanted || e.id === parts[2]);
+    if (!item) return sendError(res, 404, 'Emoji not found.');
+    if (item.createdBy !== user.id && item.ownerId !== user.id &&
+        !isAdmin(user))
+      return sendError(res, 403, 'Only the creator or an admin can do that.');
+    setExtra('emoji:' + item.id, null);
+    saveDb();
+    return sendJson(res, 200, { ok: true });
+  }
+  if (parts.length >= 3 && parts[1] === 'events' && parts[2] &&
+      ((parts.length === 4 && parts[3] === 'rsvp' && method === 'POST') ||
+       (parts.length === 3 && method === 'DELETE') ||
+       (parts.length === 3 && method === 'GET'))) {
+    const event = getExtra('event:' + parts[2], null);
+    if (!event) return sendError(res, 404, 'Event not found.');
+    const room = event.room || event.channelId || '';
+    const channel = room ? findChannel(room) : null;
+    if (method === 'GET') {
+      if (channel && !isJoined(user, room))
+        return sendError(res, 403, 'Only members can see that event.');
+      const out = eventJson(event);
+      return sendJson(res, 200, { event: out, item: out });
+    }
+    if (method === 'DELETE') {
+      if (event.createdBy !== user.id && event.ownerId !== user.id &&
+          !isMod(user))
+        return sendError(res, 403, 'Only the creator or a mod can do that.');
+      setExtra('event:' + event.id, null);
+      saveDb();
+      return sendJson(res, 200, { ok: true });
+    }
+    const body = await readBody(req);
+    let status = '';
+    if (['going', 'maybe', 'no'].includes(String(body.status || '')))
+      status = String(body.status);
+    else if (typeof body.going === 'boolean')
+      status = body.going ? 'yes' : 'no';
+    else if (['yes', 'no', 'maybe'].includes(String(body.going || '')))
+      status = String(body.going);
+    if (!status) return sendError(res, 400, 'RSVP is not valid.');
+    if (channel && !isJoined(user, room))
+      return sendError(res, 403, 'Only members can RSVP.');
+    event.rsvps = event.rsvps || {};
+    event.rsvps[user.id] = status;
+    event.updated = Date.now();
+    setExtra('event:' + event.id, event);
+    saveDb();
+    const out = eventJson(event);
+    return sendJson(res, 200, { event: out, item: out });
+  }
+
 
   if (route === '/api/logout' && method === 'POST') {
     delete db.sessions[auth.hash];
@@ -3145,6 +4550,154 @@ async function handleApi(req, res, url) {
           .map(m => decorateMessage(m, user))
       });
     }
+    if (sub === 'canvas' && method === 'GET') {
+      if (!isJoined(user, channel.id))
+        return sendError(res, 403, 'Only members can see that canvas.');
+      const stored = getExtra('canvas:' + channel.id, null) || {};
+      const text = typeof stored.text === 'string' ? stored.text
+        : (typeof stored.data === 'string' ? stored.data : '');
+      const canvas = {
+        channelId: channel.id, room: channel.id, text,
+        data: stored.data !== undefined ? stored.data : text,
+        editorId: stored.editorId || stored.updatedBy || '',
+        updatedBy: stored.updatedBy || stored.editorId || null,
+        updated: stored.updated || stored.updatedAt || 0,
+        updatedAt: stored.updatedAt || stored.updated || 0
+      };
+      return sendJson(res, 200, Object.assign({}, canvas, { canvas }));
+    }
+    if (sub === 'canvas' && (method === 'PUT' || method === 'POST')) {
+      const body = await readBody(req);
+      if (!isJoined(user, channel.id))
+        return sendError(res, 403, 'Only members can edit that canvas.');
+      const text = body.text !== undefined ? String(body.text || '')
+        : (typeof body.data === 'string' ? body.data : '');
+      if (text.length > 20000 || !validText(text, 20000))
+        return sendError(res, 400, 'Canvas text is not valid.');
+      const data = body.data !== undefined ? body.data : text;
+      if (JSON.stringify(data || null).length > 60000)
+        return sendError(res, 413, 'Canvas is too large.');
+      const canvas = {
+        channelId: channel.id, room: channel.id, text, data,
+        editorId: user.id, updatedBy: user.id,
+        updated: Date.now(), updatedAt: Date.now()
+      };
+      setExtra('canvas:' + channel.id, canvas);
+      saveDb();
+      broadcastToRoom('canvas_updated', { canvas }, channel.id);
+      return sendJson(res, 200, Object.assign({}, canvas, { canvas }));
+    }
+    if (sub === 'tasks' && method === 'GET') {
+      if (!isJoined(user, channel.id))
+        return sendError(res, 403, 'Only members can see those tasks.');
+      const tasks = extraKvList('task:')
+        .filter(t => (t.room || t.channelId) === channel.id)
+        .sort((a, b) => (a.created || 0) - (b.created || 0))
+        .map(taskJson);
+      return sendJson(res, 200, { tasks, items: tasks });
+    }
+    if (sub === 'tasks' && method === 'POST') {
+      const body = await readBody(req);
+      const title = String(body.title || '').trim();
+      if (!title || title.length > 200 || !validText(title, 200))
+        return sendError(res, 400, 'Task title is not valid.');
+      if (!isJoined(user, channel.id))
+        return sendError(res, 403, 'Only members can add tasks.');
+      const assigneeId = String(body.assigneeId || '');
+      if (assigneeId && !findUser(assigneeId))
+        return sendError(res, 400, 'Assignee not found.');
+      const task = {
+        id: makeId('t'), ownerId: user.id, createdBy: user.id,
+        room: channel.id, channelId: channel.id, title,
+        assigneeId, done: false,
+        dueAt: Number(body.dueAt || 0),
+        notes: String(body.notes || '').slice(0, 1000),
+        created: Date.now(), updated: Date.now()
+      };
+      setExtra('task:' + task.id, task);
+      saveDb();
+      const out = taskJson(task);
+      return sendJson(res, 201, { task: out, item: out });
+    }
+    if (sub === 'events' && method === 'GET') {
+      if (!isJoined(user, channel.id))
+        return sendError(res, 403, 'Only members can see those events.');
+      const events = extraKvList('event:')
+        .filter(e => (e.room || e.channelId) === channel.id)
+        .sort((a, b) => (a.startsAt || 0) - (b.startsAt || 0))
+        .map(eventJson);
+      return sendJson(res, 200, { events, items: events });
+    }
+    if (sub === 'events' && method === 'POST') {
+      const body = await readBody(req);
+      const title = String(body.title || '').trim();
+      const description = String(body.description || '').trim();
+      const startsAt = Number(body.startsAt || body.at || body.when || 0);
+      if (!title || title.length > 200 || !validText(title, 200) ||
+          description.length > 500 || !validText(description, 500) ||
+          !Number.isFinite(startsAt) || startsAt <= 0)
+        return sendError(res, 400, 'Event is not valid.');
+      if (!isJoined(user, channel.id))
+        return sendError(res, 403, 'Only members can add events.');
+      const event = {
+        id: makeId('ev'), ownerId: user.id, createdBy: user.id,
+        room: channel.id, channelId: channel.id, title, description,
+        startsAt, endsAt: Number(body.endsAt || 0), rsvps: {},
+        created: Date.now(), updated: Date.now()
+      };
+      setExtra('event:' + event.id, event);
+      saveDb();
+      const out = eventJson(event);
+      return sendJson(res, 201, { event: out, item: out });
+    }
+    if (sub === 'bookmarks' && method === 'GET') {
+      if (!isJoined(user, channel.id))
+        return sendError(res, 403, 'Only members can see those bookmarks.');
+      const bookmarks = extraKvList('chanbookmark:')
+        .filter(b => (b.room || b.channelId) === channel.id)
+        .sort((a, b) => (a.created || 0) - (b.created || 0))
+        .map(channelBookmarkJson);
+      return sendJson(res, 200, { bookmarks, items: bookmarks });
+    }
+    if (sub === 'bookmarks' && method === 'POST') {
+      const body = await readBody(req);
+      const label = String(body.label || '').trim();
+      const url = String(body.url || '').trim();
+      if (!label || label.length > 120 || !validText(label, 120) ||
+          url.length > 500 || !validText(url, 500) ||
+          !/^https?:\/\//.test(url))
+        return sendError(res, 400, 'Bookmark is not valid.');
+      if (!isJoined(user, channel.id))
+        return sendError(res, 403, 'Only members can add bookmarks.');
+      const bookmark = {
+        id: makeId('bm'), ownerId: user.id, createdBy: user.id,
+        room: channel.id, channelId: channel.id, label, url,
+        created: Date.now(), updated: Date.now()
+      };
+      setExtra('chanbookmark:' + bookmark.id, bookmark);
+      saveDb();
+      const out = channelBookmarkJson(bookmark);
+      return sendJson(res, 201, { bookmark: out, item: out });
+    }
+    if (sub === 'bookmarks' && method === 'DELETE') {
+      const body = await readBody(req);
+      if (!isJoined(user, channel.id))
+        return sendError(res, 403, 'Only members can do that.');
+      const wanted = String(body.id || url.searchParams.get('id') || '');
+      const wantedUrl = String(body.url || '');
+      const bookmark = extraKvList('chanbookmark:').find(b =>
+        (b.room || b.channelId) === channel.id &&
+        (b.id === wanted || (wantedUrl && b.url === wantedUrl) ||
+         b.url === wanted));
+      if (!bookmark)
+        return sendError(res, 404, 'Bookmark not found.');
+      if (bookmark.createdBy !== user.id &&
+          bookmark.ownerId !== user.id && !isMod(user))
+        return sendError(res, 403, 'Only the creator or a mod can do that.');
+      setExtra('chanbookmark:' + bookmark.id, null);
+      saveDb();
+      return sendJson(res, 200, { ok: true });
+    }
     return sendError(res, 404, 'Channel not found.');
   }
   if (parts.length === 3 && parts[1] === 'webhooks' && method === 'DELETE') {
@@ -3418,7 +4971,7 @@ async function handleApi(req, res, url) {
   if (parts.length >= 3 && parts[1] === 'messages') {
     const msg = db.messages.find(m => m.id === parts[2]);
     const sub = parts[3] || '';
-    if (!msg || parts.length > 4 || !canAccessRoom(user, msg.room))
+    if (!msg || parts.length > 5 || !canAccessRoom(user, msg.room))
       return sendError(res, 404, 'Message not found.');
     if (sub === 'around' && method === 'GET') {
       const limit = Math.max(1, Math.min(100,
@@ -3447,6 +5000,94 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, {
         ok: true, room: msg.room, unread: unreadCount(user, msg.room)
       });
+    }
+    if (sub === 'poll' && parts[4] === 'close' && method === 'POST') {
+      if (msg.deleted || msg.type !== 'poll' || !msg.poll)
+        return sendError(res, 404, 'Poll not found.');
+      if (msg.authorId !== user.id && !isMod(user))
+        return sendError(res, 403,
+          'Only the poll creator or a mod can close it.');
+      msg.poll.closed = true;
+      saveDb();
+      const decorated = decorateMessage(msg, user);
+      broadcastToRoom('message_update', { message: decorated }, msg.room);
+      return sendJson(res, 200, { message: decorated });
+    }
+    if ((sub === 'checklist' || sub === 'collapsed') &&
+        parts.length === 4 &&
+        ['GET', 'POST', 'PUT', 'PATCH'].includes(method)) {
+      if (msg.deleted) return sendError(res, 404, 'Message not found.');
+      const stateOut = () => {
+        if (sub === 'collapsed') {
+          const collapsed = collapsedFor(user.id);
+          return {
+            ok: true, messageId: msg.id, room: msg.room,
+            collapsed: !!collapsed[msg.id]
+          };
+        }
+        const state = checklistStateFor(user.id, msg.id);
+        const items = state.items || {};
+        const checkedIndexes = Object.keys(items)
+          .filter(k => items[k]).map(Number).sort((a, b) => a - b);
+        const decorated = decorateMessage(msg, user);
+        return {
+          ok: true, messageId: msg.id, room: msg.room,
+          items, checkedIndexes, checked: checkedIndexes,
+          checklist: decorated.checklist || [],
+          message: decorated, updated: state.updated || 0
+        };
+      };
+      if (method === 'GET') return sendJson(res, 200, stateOut());
+      const body = await readBody(req);
+      if (sub === 'collapsed') {
+        if (typeof body.collapsed !== 'boolean')
+          return sendError(res, 400, 'collapsed is required.');
+        const collapsed = collapsedFor(user.id);
+        collapsed[msg.id] = body.collapsed;
+        setExtra('collapsed:' + user.id, collapsed);
+        saveDb();
+        return sendJson(res, 200, stateOut());
+      }
+      const state = checklistStateFor(user.id, msg.id);
+      const items = Object.assign({}, state.items || {});
+      const validIndex = (index) =>
+        Number.isInteger(index) && index >= 0 && index <= 500;
+      if (body.items && typeof body.items === 'object' &&
+          !Array.isArray(body.items)) {
+        for (const [key, value] of Object.entries(body.items)) {
+          const index = Number(key);
+          if (!validIndex(index) || String(index) !== key ||
+              typeof value !== 'boolean')
+            return sendError(res, 400, 'Checklist items are not valid.');
+          items[key] = value;
+        }
+      } else if (Array.isArray(body.checked) ||
+          Array.isArray(body.checkedIndexes)) {
+        const list = Array.isArray(body.checked)
+          ? body.checked : body.checkedIndexes;
+        for (const key of Object.keys(items)) items[key] = false;
+        for (const entry of list) {
+          const index = Number(entry);
+          if (!validIndex(index))
+            return sendError(res, 400, 'Checklist items are not valid.');
+          items[String(index)] = true;
+        }
+      } else if (body.index !== undefined ||
+          body.itemIndex !== undefined) {
+        const index = Number(body.index !== undefined
+          ? body.index : body.itemIndex);
+        const checked = body.checked !== undefined ? body.checked
+          : body.done;
+        if (!validIndex(index) || typeof checked !== 'boolean')
+          return sendError(res, 400, 'Checklist item is not valid.');
+        items[String(index)] = checked;
+      } else {
+        return sendError(res, 400, 'Checklist item is not valid.');
+      }
+      setExtra('checkliststate:' + user.id + ':' + msg.id,
+        { items, room: msg.room, updated: Date.now() });
+      saveDb();
+      return sendJson(res, 200, stateOut());
     }
     if (sub === 'forward' && method === 'POST') {
       const body = await readBody(req);
@@ -3700,7 +5341,8 @@ async function handleApi(req, res, url) {
   // would add nothing. Everything here persists in SQLite.
   const itemList = (prefix) => listExtras(prefix).map(e => e.value)
     .filter(v => v && typeof v === 'object');
-  async function crud(name, prefix, ownOnly, build, listFilter) {
+  async function crud(name, prefix, ownOnly, build, listFilter, shape) {
+    const shaped = (item) => shape ? shape(item) : item;
     const isList = route === '/api/' + name;
     const isItem = parts.length === 3 && parts[1] === name;
     if (!isList && !isItem) return false;
@@ -3708,9 +5350,31 @@ async function handleApi(req, res, url) {
       isAdmin(user)) && (!listFilter || listFilter(item));
     if (isList && method === 'GET') {
       const items = itemList(prefix).filter(visible)
-        .sort((a, b) => (a.created || 0) - (b.created || 0));
+        .sort((a, b) => (a.created || 0) - (b.created || 0)).map(shaped);
       sendJson(res, 200, { items, [name.replace(/-([a-z])/g,
         (m, c) => c.toUpperCase())]: items });
+      return true;
+    }
+    if (isList && method === 'DELETE') {
+      // The panels delete from the list route with an id, or with the
+      // fields they rendered (keyword, q, name and response).
+      const body = await readBody(req);
+      const fields = Object.entries(body || {})
+        .filter(([k, v]) => k !== 'id' &&
+          ['string', 'number', 'boolean'].includes(typeof v));
+      const item = itemList(prefix).filter(visible).find(candidate =>
+        (body.id && candidate.id === body.id) ||
+        (!body.id && fields.length &&
+         fields.every(([k, v]) => String(candidate[k]) === String(v))));
+      if (!item) { sendError(res, 404, 'Not found.'); return true; }
+      if (item.ownerId !== user.id && item.assigneeId !== user.id &&
+          !isAdmin(user)) {
+        sendError(res, 403, 'Only the owner or an admin can do that.');
+        return true;
+      }
+      setExtra(prefix + item.id, null);
+      saveDb();
+      sendJson(res, 200, { ok: true });
       return true;
     }
     if (isList && method === 'POST') {
@@ -3722,7 +5386,7 @@ async function handleApi(req, res, url) {
         created: Date.now(), updated: Date.now() }, fields);
       setExtra(prefix + item.id, item);
       saveDb();
-      sendJson(res, 201, { item });
+      sendJson(res, 201, { item: shaped(item) });
       return true;
     }
     if (isItem) {
@@ -3730,7 +5394,9 @@ async function handleApi(req, res, url) {
       if (!item || !visible(item)) {
         sendError(res, 404, 'Not found.'); return true;
       }
-      if (method === 'GET') { sendJson(res, 200, { item }); return true; }
+      if (method === 'GET') {
+        sendJson(res, 200, { item: shaped(item) }); return true;
+      }
       if (item.ownerId !== user.id && item.assigneeId !== user.id &&
           !isAdmin(user)) {
         sendError(res, 403, 'Only the owner or an admin can do that.');
@@ -3750,7 +5416,7 @@ async function handleApi(req, res, url) {
         Object.assign(item, fields, { updated: Date.now() });
         setExtra(prefix + item.id, item);
         saveDb();
-        sendJson(res, 200, { item });
+        sendJson(res, 200, { item: shaped(item) });
         return true;
       }
     }
@@ -4002,6 +5668,16 @@ async function handleApi(req, res, url) {
     saveDb();
     return sendJson(res, 200, { draft });
   }
+  if (route === '/api/drafts' && method === 'DELETE') {
+    const body = await readBody(req);
+    const room = String(body.room || url.searchParams.get('room') || '');
+    for (const draft of extraKvList('draft:')) {
+      if (draft.ownerId === user.id && draft.room === room)
+        setExtra('draft:' + draft.id, null);
+    }
+    saveDb();
+    return sendJson(res, 200, { ok: true });
+  }
   if (parts.length === 3 && parts[1] === 'drafts' &&
       (method === 'PATCH' || method === 'DELETE')) {
     const draft = getExtra('draft:' + parts[2], null);
@@ -4105,8 +5781,8 @@ async function handleApi(req, res, url) {
     if (!msg || msg.type !== 'poll' || !msg.poll ||
         !canAccessRoom(user, msg.room))
       return sendError(res, 404, 'Poll not found.');
-    if (msg.authorId !== user.id && !isAdmin(user))
-      return sendError(res, 403, 'Only the poll creator or an admin can do that.');
+    if (msg.authorId !== user.id && !isMod(user))
+      return sendError(res, 403, 'Only the poll creator or a mod can do that.');
     msg.poll.closed = true;
     saveDb();
     const decorated = decorateMessage(msg, user);
@@ -4272,6 +5948,197 @@ async function handleApi(req, res, url) {
       broadcast('user_updated', { user: publicUser(target) });
       return sendJson(res, 200, { user: publicUser(target, user) });
     }
+    if ((route === '/api/admin/scim/token' ||
+         route === '/api/admin/scim-token') && method === 'GET') {
+      const stored = getExtra('scim:token', null);
+      const hasToken = !!(stored && stored.tokenHash);
+      const status = {
+        configured: hasToken, hasToken, tokenSet: hasToken,
+        active: hasToken, enabled: hasToken,
+        createdAt: stored ? stored.createdAt || 0 : 0,
+        createdBy: stored ? stored.createdBy || '' : '',
+        basePath: '/scim/v2'
+      };
+      return sendJson(res, 200, Object.assign({}, status, { scim: status }));
+    }
+    if ((route === '/api/admin/scim/token' || route === '/api/admin/scim-token' ||
+       route === '/api/admin/scim/tokens') && method === 'POST') {
+      const body = await readBody(req);
+      const label = String(body.label || '').trim().slice(0, 80);
+      const token = 'hacko_scim_' +
+        crypto.randomBytes(24).toString('hex');
+      const record = {
+        id: makeId('x'), label,
+        tokenHash: sha256Hex(token),
+        createdAt: Date.now(), createdBy: user.id
+      };
+      setExtra('scim:token', record);
+      saveDb();
+      audit('scim_token_set', 'user=' + user.username);
+      return sendJson(res, 201, {
+        ok: true, configured: true, token, basePath: '/scim/v2',
+        baseUrl: '/scim/v2', id: record.id, label,
+        created: record.createdAt
+      });
+    }
+    if ((route === '/api/admin/scim/token' || route === '/api/admin/scim-token' ||
+       route === '/api/admin/scim/tokens') && method === 'DELETE') {
+      setExtra('scim:token', null);
+      saveDb();
+      audit('scim_token_revoked', 'user=' + user.username);
+      return sendJson(res, 200, { ok: true, configured: false });
+    }
+    if ((route === '/api/admin/oidc/config' || route === '/api/admin/oidc') && method === 'GET') {
+      const cfg = oidcConfig();
+      return sendJson(res, 200, {
+        configured: !!cfg, config: oidcConfigJson(cfg),
+        oidc: oidcConfigJson(cfg) || { enabled: false },
+        loginSupported: true
+      });
+    }
+    if ((route === '/api/admin/oidc/config' || route === '/api/admin/oidc') &&
+        (method === 'PUT' || method === 'POST' || method === 'PATCH')) {
+      const body = await readBody(req);
+      const existing = oidcConfig() || {};
+      const issuer = String(body.issuer !== undefined
+        ? body.issuer : existing.issuer || '').trim();
+      const clientId = String(body.clientId !== undefined
+        ? body.clientId : existing.clientId || '').trim();
+      const redirectUri = String(body.redirectUri !== undefined
+        ? body.redirectUri : existing.redirectUri || '').trim();
+      const scopes = String(body.scopes !== undefined
+        ? body.scopes : existing.scopes || 'openid profile email').trim();
+      let issuerOk = false;
+      try {
+        const parsed = new URL(issuer);
+        issuerOk = parsed.protocol === 'https:' ||
+          (parsed.protocol === 'http:' &&
+           ['localhost', '127.0.0.1'].includes(parsed.hostname));
+      } catch (e) {}
+      const wantEnabled = body.enabled !== undefined ? !!body.enabled
+        : !!existing.enabled;
+      if ((wantEnabled || issuer) && (!issuerOk || issuer.length > 300))
+        return sendError(res, 400, 'Issuer must be an https URL.');
+      if ((wantEnabled || clientId) &&
+          (!clientId || clientId.length > 200 ||
+           !validText(clientId, 200)))
+        return sendError(res, 400, 'Client ID is not valid.');
+      if (redirectUri) {
+        let redirectOk = false;
+        try {
+          const parsed = new URL(redirectUri);
+          redirectOk = ['https:', 'http:'].includes(parsed.protocol);
+        } catch (e) {}
+        if (!redirectOk || redirectUri.length > 300)
+          return sendError(res, 400, 'Redirect URI is not valid.');
+      }
+      if (!scopes || scopes.length > 200 || !validText(scopes, 200))
+        return sendError(res, 400, 'Scopes are not valid.');
+      const clientSecret = body.clientSecret !== undefined &&
+          String(body.clientSecret || '')
+        ? String(body.clientSecret).slice(0, 500)
+        : (existing.clientSecret || '');
+      const label = String(body.label !== undefined ? body.label
+        : (body.providerName !== undefined ? body.providerName
+          : existing.label || existing.providerName || ''))
+        .trim().slice(0, 60);
+      const cfg = {
+        label, providerName: label,
+        issuer, clientId, clientSecret, redirectUri, scopes,
+        enabled: wantEnabled,
+        updatedAt: Date.now(), updatedBy: user.id
+      };
+      setExtra('oidc:config', cfg);
+      saveDb();
+      audit('oidc_config_set', 'user=' + user.username +
+        ' issuer=' + issuer);
+      return sendJson(res, 200, {
+        ok: true, configured: true, config: oidcConfigJson(cfg),
+        oidc: oidcConfigJson(cfg), loginSupported: true
+      });
+    }
+    if ((route === '/api/admin/oidc/config' || route === '/api/admin/oidc') && method === 'DELETE') {
+      setExtra('oidc:config', null);
+      saveDb();
+      audit('oidc_config_cleared', 'user=' + user.username);
+      return sendJson(res, 200, { ok: true, configured: false });
+    }
+    if ((route === '/api/admin/keys' || route === '/api/admin/ekm') &&
+        method === 'GET') {
+      return sendJson(res, 200, {
+        envelope: false, algorithm: 'AES-256-GCM',
+        keyVersion: Number(getExtra('keyversion', 1)) || 1,
+        version: Number(getExtra('keyversion', 1)) || 1,
+        keySource: KEY_FROM_ENV ? 'env' : 'file',
+        rotationSupported: true
+      });
+    }
+    if (route === '/api/admin/scim' && method === 'GET') {
+      const stored = getExtra('scim:token', null);
+      return sendJson(res, 200, {
+        enabled: !!(stored && stored.tokenHash),
+        baseUrl: '/scim/v2', usersUrl: '/scim/v2/Users',
+        groupsUrl: '/scim/v2/Groups',
+        tokenCount: stored && stored.tokenHash ? 1 : 0
+      });
+    }
+    if (route === '/api/admin/scim/tokens' && method === 'GET') {
+      const stored = getExtra('scim:token', null);
+      return sendJson(res, 200, {
+        tokens: stored && stored.tokenHash ? [{
+          id: stored.id || 'scim-token', label: stored.label || '',
+          created: stored.createdAt || 0, lastUsedAt: 0
+        }] : []
+      });
+    }
+    if (parts.length === 5 && parts[1] === 'admin' &&
+        parts[2] === 'scim' && parts[3] === 'tokens' &&
+        method === 'DELETE') {
+      const stored = getExtra('scim:token', null);
+      if (!stored || (stored.id || 'scim-token') !== parts[4])
+        return sendError(res, 404, 'Token not found.');
+      setExtra('scim:token', null);
+      saveDb();
+      audit('scim_token_revoked', 'user=' + user.username);
+      return sendJson(res, 200, { ok: true });
+    }
+    if ((route === '/api/admin/keys/rotate' ||
+         route === '/api/admin/key-rotation' ||
+         route === '/api/admin/ekm/rotate') && method === 'POST') {
+      const body = await readBody(req);
+      let suppliedKey = null;
+      const rawKey = body.newMasterKey || body.newKey || body.key || '';
+      if (route === '/api/admin/ekm/rotate' && !rawKey)
+        return sendError(res, 400,
+          'New key is not valid. Use 64 hex characters or base64 for ' +
+          '32 random bytes.');
+      if (rawKey) {
+        suppliedKey = parseKey(String(rawKey));
+        if (!suppliedKey)
+          return sendError(res, 400,
+            'New key must be 32 bytes as 64 hex characters or base64.');
+      }
+      const failure = rotateEncryptionKey(suppliedKey);
+      if (failure) return sendError(res, failure[0], failure[1]);
+      setExtra('keyversion',
+        (Number(getExtra('keyversion', 1)) || 1) + 1);
+      saveDb();
+      audit('encryption_key_rotated', 'user=' + user.username);
+      return sendJson(res, 200, {
+        ok: true, rotated: true,
+        keyVersion: Number(getExtra('keyversion', 1)) || 1,
+        version: Number(getExtra('keyversion', 1)) || 1,
+        keySource: KEY_FROM_ENV ? 'env' : 'file',
+        keyFileUpdated: !KEY_FROM_ENV,
+        note: KEY_FROM_ENV
+          ? 'Set HACKO_ENCRYPTION_KEY to the new key before restart. ' +
+            'The old key no longer opens this database.'
+          : 'Key file updated. The old key no longer opens this database.',
+        warning: KEY_FROM_ENV
+          ? 'Update HACKO_ENCRYPTION_KEY to the new key before restarting.'
+          : ''
+      });
+    }
     return sendError(res, 404, 'Not found.');
   }
   if (route === '/api/invites' && method === 'GET') {
@@ -4363,14 +6230,26 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     const event = getExtra('event:' + parts[2], null);
     if (!event) return sendError(res, 404, 'Event not found.');
-    const status = String(body.status || 'going');
-    if (!['going', 'maybe', 'no'].includes(status))
-      return sendError(res, 400, 'RSVP is not valid.');
+    let status = '';
+    if (['going', 'maybe', 'no'].includes(String(body.status || '')))
+      status = String(body.status);
+    else if (typeof body.going === 'boolean')
+      status = body.going ? 'yes' : 'no';
+    else if (['yes', 'no', 'maybe'].includes(String(body.going || '')))
+      status = String(body.going);
+    else if (body.status === undefined && body.going === undefined)
+      status = 'going';
+    if (!status) return sendError(res, 400, 'RSVP is not valid.');
+    const room = event.room || event.channelId || '';
+    if (room && findChannel(room) && !isJoined(user, room))
+      return sendError(res, 403, 'Only members can RSVP.');
     event.rsvps = event.rsvps || {};
     event.rsvps[user.id] = status;
+    event.updated = Date.now();
     setExtra('event:' + event.id, event);
     saveDb();
-    return sendJson(res, 200, { item: event, event });
+    const out = eventJson(event);
+    return sendJson(res, 200, { item: out, event: out });
   }
   if (route === '/api/canvas' && method === 'GET') {
     const room = url.searchParams.get('room') || '';
@@ -4443,7 +6322,13 @@ async function handleApi(req, res, url) {
   const taskBuild = (body, old) => ({
     title: needText(body.title || (old && old.title), 200, 'Title'),
     room: body.room !== undefined ? String(body.room || '')
-      : (old ? old.room : ''),
+      : (body.channelId !== undefined ? String(body.channelId || '')
+        : (old ? (old.room || old.channelId || '') : '')),
+    channelId: body.channelId !== undefined
+      ? String(body.channelId || '')
+      : (body.room !== undefined ? String(body.room || '')
+        : (old ? (old.channelId || old.room || '') : '')),
+    createdBy: old ? (old.createdBy || old.ownerId) : user.id,
     assigneeId: body.assigneeId !== undefined
       ? (body.assigneeId || null) : (old ? old.assigneeId : null),
     done: body.done !== undefined ? !!body.done : !!(old && old.done),
@@ -4454,22 +6339,32 @@ async function handleApi(req, res, url) {
   });
   if (await crud('tasks', 'task:', false, taskBuild, (item) =>
     item.ownerId === user.id || item.assigneeId === user.id ||
-    (item.room && canAccessRoom(user, item.room)) || isAdmin(user))) return;
+    ((item.room || item.channelId) &&
+     canAccessRoom(user, item.room || item.channelId)) ||
+    isAdmin(user), taskJson)) return;
   const eventBuild = (body, old) => ({
     title: needText(body.title || (old && old.title), 200, 'Title'),
     description: body.description !== undefined
       ? String(body.description || '').slice(0, 1000)
       : (old ? old.description : ''),
     room: body.room !== undefined ? String(body.room || '')
-      : (old ? old.room : ''),
+      : (body.channelId !== undefined ? String(body.channelId || '')
+        : (old ? (old.room || old.channelId || '') : '')),
+    channelId: body.channelId !== undefined
+      ? String(body.channelId || '')
+      : (body.room !== undefined ? String(body.room || '')
+        : (old ? (old.channelId || old.room || '') : '')),
+    createdBy: old ? (old.createdBy || old.ownerId) : user.id,
     startsAt: body.startsAt !== undefined ? Number(body.startsAt || 0)
       : (old ? old.startsAt : 0),
     endsAt: body.endsAt !== undefined ? Number(body.endsAt || 0)
       : (old ? old.endsAt : 0),
     rsvps: old ? (old.rsvps || {}) : {}
   });
-  if (await crud('calendar-events', 'event:', false, eventBuild)) return;
-  if (await crud('events-list', 'event:', false, eventBuild)) return;
+  if (await crud('calendar-events', 'event:', false, eventBuild, null,
+    eventJson)) return;
+  if (await crud('events-list', 'event:', false, eventBuild, null,
+    eventJson)) return;
   if (await crud('custom-emoji', 'emoji:', false, (body, old) => {
     const name = needText(body.name || (old && old.name), 32, 'Name')
       .toLowerCase().replace(/[^a-z0-9_-]/g, '');
@@ -4482,10 +6377,12 @@ async function handleApi(req, res, url) {
       fileId: body.fileId || (old && old.fileId) || null
     };
   })) return;
-  if (await crud('saved-searches', 'savedsearch:', true, (body, old) => ({
-    name: needText(body.name || (old && old.name), 80, 'Name'),
-    q: needText(body.q || body.query || (old && old.q), 200, 'Search')
-  }))) return;
+  if (await crud('saved-searches', 'savedsearch:', true, (body, old) => {
+    const q = needText(body.q || body.query || (old && old.q), 200, 'Search');
+    return {
+      name: String(body.name || (old && old.name) || q).slice(0, 80), q
+    };
+  })) return;
   if (route === '/api/unfurl' && method === 'POST') {
     if (!rateAllow('unfurl:' + user.id, 30, 60))
       return sendError(res, 429, 'Slow down a bit.');
@@ -4656,6 +6553,10 @@ const server = http.createServer(async (req, res) => {
   try {
     if (url.pathname.startsWith('/api/')) {
       await handleApi(req, res, url);
+    } else if (url.pathname === '/scim/v2' ||
+        url.pathname.startsWith('/scim/v2/')) {
+      await handleScim(req, res, url,
+        url.pathname.slice('/scim/v2'.length) || '/');
     } else {
       serveStatic(req, res, url.pathname);
     }

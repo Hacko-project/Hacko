@@ -766,6 +766,357 @@ async function main() {
     check('bookmarks', bookmarks.data.messages.some(m => m.id === pinId));
     await call('DELETE', '/api/bookmarks/' + pinId, bobCookie);
 
+    // Parity routes: channel canvas, tasks, events, bookmarks.
+    const chanCanvasPut = await call('PUT',
+      '/api/channels/' + room + '/canvas', aliceCookie,
+      { text: 'shared note zxq' });
+    const chanCanvasGet = await call('GET',
+      '/api/channels/' + room + '/canvas', bobCookie);
+    check('channel canvas put and get', chanCanvasPut.status === 200 &&
+      chanCanvasGet.data.text === 'shared note zxq' &&
+      chanCanvasGet.data.channelId === room);
+    const chanTask = await call('POST',
+      '/api/channels/' + room + '/tasks', aliceCookie,
+      { title: 'Channel task', assigneeId: bobId });
+    const chanTasks = await call('GET',
+      '/api/channels/' + room + '/tasks', bobCookie);
+    const chanTaskDone = await call('PATCH',
+      '/api/tasks/' + chanTask.data.task.id, bobCookie, { done: true });
+    check('channel tasks list and done', chanTask.status === 201 &&
+      chanTasks.data.tasks.some(t => t.id === chanTask.data.task.id &&
+        t.channelId === room) &&
+      chanTaskDone.data.item.done === true);
+    const chanEvent = await call('POST',
+      '/api/channels/' + room + '/events', aliceCookie,
+      { title: 'Demo day', startsAt: Date.now() + 86400000 });
+    const chanEvents = await call('GET',
+      '/api/channels/' + room + '/events', bobCookie);
+    const chanRsvp = await call('POST',
+      '/api/events/' + chanEvent.data.event.id + '/rsvp', bobCookie,
+      { going: true });
+    const chanEventsAfter = await call('GET',
+      '/api/channels/' + room + '/events', aliceCookie);
+    const listedEvent = chanEventsAfter.data.events
+      .find(e => e.id === chanEvent.data.event.id);
+    check('channel events and rsvp', chanEvent.status === 201 &&
+      chanEvents.data.events.some(e => e.id === chanEvent.data.event.id) &&
+      chanRsvp.data.event.going.includes(bobId) &&
+      listedEvent && listedEvent.going.includes(bobId) &&
+      listedEvent.channelId === room);
+    const carolEvents = await call('GET',
+      '/api/channels/' + room + '/events', carolCookie);
+    check('non-member cannot see channel events', carolEvents.status === 403);
+    const chanEventDelete = await call('DELETE',
+      '/api/events/' + chanEvent.data.event.id, aliceCookie);
+    const chanEventsGone = await call('GET',
+      '/api/channels/' + room + '/events', aliceCookie);
+    check('event delete', chanEventDelete.status === 200 &&
+      !chanEventsGone.data.events.some(
+        e => e.id === chanEvent.data.event.id));
+    const chanBookmark = await call('POST',
+      '/api/channels/' + room + '/bookmarks', aliceCookie,
+      { label: 'Docs', url: 'https://example.com/docs' });
+    const chanBookmarks = await call('GET',
+      '/api/channels/' + room + '/bookmarks', bobCookie);
+    const chanBookmarkDelete = await call('DELETE',
+      '/api/channels/' + room + '/bookmarks', aliceCookie,
+      { id: chanBookmark.data.bookmark.id });
+    check('channel bookmarks', chanBookmark.status === 201 &&
+      chanBookmarks.data.bookmarks.some(
+        b => b.id === chanBookmark.data.bookmark.id) &&
+      chanBookmarkDelete.status === 200);
+
+    // Emoji and storage routes the panels call.
+    const panelEmoji = await call('POST', '/api/emoji', aliceCookie,
+      { name: 'party_wave', emoji: '👋' });
+    const panelEmojiList = await call('GET', '/api/emoji', bobCookie);
+    const panelEmojiDelete = await call('DELETE',
+      '/api/emoji/party_wave', aliceCookie);
+    check('emoji routes', panelEmoji.status === 201 &&
+      panelEmojiList.data.emoji.some(e => e.name === 'party_wave') &&
+      panelEmojiDelete.status === 200);
+    const storage = await call('GET', '/api/storage', aliceCookie);
+    check('storage route', storage.status === 200 &&
+      typeof storage.data.usedBytes === 'number' &&
+      storage.data.quotaBytes > 0);
+
+    // Extras PATCH replaces data, it does not merge (C++ parity).
+    const tpl = await call('POST', '/api/extras', aliceCookie, {
+      kind: 'message_template',
+      data: { name: 'Greeting', text: 'hello there', extra: 'drop me' }
+    });
+    const tplReplaced = await call('PATCH',
+      '/api/extras/' + tpl.data.item.id, aliceCookie,
+      { data: { name: 'Greeting v2' } });
+    check('extras patch replaces data', tpl.status === 201 &&
+      tplReplaced.data.item.data.name === 'Greeting v2' &&
+      tplReplaced.data.item.data.text === undefined &&
+      tplReplaced.data.item.data.extra === undefined);
+    const tplNoData = await call('PATCH',
+      '/api/extras/' + tpl.data.item.id, aliceCookie, { room: '' });
+    const tplTopLevel = await call('PATCH',
+      '/api/extras/' + tpl.data.item.id, aliceCookie, { name: 'Nope' });
+    check('extras patch without data keeps data',
+      tplNoData.data.item.data.name === 'Greeting v2' &&
+      tplTopLevel.data.item.data.name === 'Greeting v2');
+
+    // Activity reactions, checklist ticking, collapsed sections.
+    const actMsg = await call('POST', '/api/messages', aliceCookie,
+      { room, text: 'react to this zxq' });
+    await call('POST', '/api/messages/' + actMsg.data.message.id + '/react',
+      bobCookie, { emoji: '🎉' });
+    const activity = await call('GET', '/api/activity/reactions',
+      aliceCookie);
+    check('activity reactions', activity.status === 200 &&
+      activity.data.reactions.some(r =>
+        r.messageId === actMsg.data.message.id && r.userId === bobId));
+    const checkMsg = await call('POST', '/api/messages', aliceCookie,
+      { room, text: '- [ ] first step\n- [x] second step' });
+    const ticked = await call('POST',
+      '/api/messages/' + checkMsg.data.message.id + '/checklist',
+      bobCookie, { index: 0, checked: true });
+    const checklist = await call('GET',
+      '/api/messages/' + checkMsg.data.message.id + '/checklist',
+      bobCookie);
+    const checklistAlice = await call('GET',
+      '/api/messages/' + checkMsg.data.message.id + '/checklist',
+      aliceCookie);
+    check('checklist tick is per user', ticked.status === 200 &&
+      ticked.data.checkedIndexes.includes(0) &&
+      checklist.data.checklist[0].checked === true &&
+      checklistAlice.data.checklist[0].checked === false &&
+      checklistAlice.data.checklist[1].checked === true);
+    const sidebarSection = await call('POST', '/api/sidebar/sections',
+      aliceCookie, { name: 'Favourites' });
+    const sidebarAssign = await call('POST', '/api/sidebar/assign',
+      aliceCookie, {
+        channelId: room, sectionId: sidebarSection.data.section.id
+      });
+    const sidebar = await call('GET', '/api/sidebar', aliceCookie);
+    check('sidebar sections and assign', sidebarSection.status === 201 &&
+      sidebarAssign.status === 200 &&
+      sidebar.data.sections.some(x =>
+        x.id === sidebarSection.data.section.id &&
+        x.channelIds.includes(room)) &&
+      sidebar.data.assignments[room] === sidebarSection.data.section.id);
+    const digest = await call('GET', '/api/digest?hours=24', aliceCookie);
+    check('digest route', digest.status === 200 &&
+      digest.data.totals.messages > 0 &&
+      digest.data.rooms.some(r => r.room === room));
+    const activityAll = await call('GET', '/api/activity?type=all',
+      aliceCookie);
+    check('activity all shape', activityAll.status === 200 &&
+      Array.isArray(activityAll.data.reactions) &&
+      Array.isArray(activityAll.data.mentions) &&
+      Array.isArray(activityAll.data.threads) &&
+      activityAll.data.reactions.some(r =>
+        r.messageId === actMsg.data.message.id &&
+        r.userIds.includes(bobId)));
+    const collapsedSet = await call('POST', '/api/me/collapsed',
+      aliceCookie, { section: 'channels', collapsed: true });
+    const collapsedGet = await call('GET', '/api/me/collapsed', aliceCookie);
+    const collapsedMe = await call('GET', '/api/me', aliceCookie);
+    const collapsedMsg = await call('POST', '/api/me/collapsed',
+      aliceCookie,
+      { messageId: actMsg.data.message.id, collapsed: true });
+    const collapsedHistory = await call('GET',
+      '/api/messages?room=' + encodeURIComponent(room), aliceCookie);
+    const collapsedListed = collapsedHistory.data.messages
+      .find(m => m.id === actMsg.data.message.id);
+    check('collapsed sections saved', collapsedSet.status === 200 &&
+      collapsedGet.data.collapsed.channels === true &&
+      collapsedMe.data.collapsed.channels === true &&
+      collapsedMsg.status === 200 &&
+      collapsedListed && collapsedListed.collapsed === true);
+    const poll3 = await call('POST', '/api/polls', aliceCookie,
+      { room, question: 'Close me?', options: ['Yes', 'No'] });
+    const pollClosed = await call('POST',
+      '/api/messages/' + poll3.data.message.id + '/poll/close',
+      aliceCookie, {});
+    check('message poll close route', pollClosed.status === 200 &&
+      pollClosed.data.message.poll.closed === true);
+
+    // List-route deletes and saved searches with only a query.
+    const kwDelete = await call('DELETE', '/api/keyword-alerts',
+      aliceCookie, { keyword: 'alertwordx' });
+    const kwAfter = await call('GET', '/api/keyword-alerts', aliceCookie);
+    check('keyword alert list delete', kwDelete.status === 200 &&
+      !kwAfter.data.items.some(k => k.keyword === 'alertwordx'));
+    const qOnlySearch = await call('POST', '/api/saved-searches',
+      aliceCookie, { q: 'onlyqueryzxq' });
+    const qOnlyDelete = await call('DELETE', '/api/saved-searches',
+      aliceCookie, { q: 'onlyqueryzxq' });
+    check('saved search q only', qOnlySearch.status === 201 &&
+      qOnlyDelete.status === 200);
+    await call('POST', '/api/drafts', aliceCookie,
+      { room: 'c_general', text: 'draft to clear' });
+    const draftClear = await call('DELETE', '/api/drafts', aliceCookie,
+      { room: 'c_general' });
+    const draftsCleared = await call('GET', '/api/drafts', aliceCookie);
+    check('draft delete by room', draftClear.status === 200 &&
+      !draftsCleared.data.drafts.some(d => d.room === 'c_general'));
+
+    // SCIM provisioning with an admin-set token.
+    const scimNoToken = await fetch(BASE + '/scim/v2/Users');
+    check('scim needs a token', scimNoToken.status === 401);
+    const scimToken = await call('POST', '/api/admin/scim/token',
+      aliceCookie, {});
+    const scimHeaders = {
+      'Content-Type': 'application/scim+json',
+      Authorization: 'Bearer ' + scimToken.data.token
+    };
+    const scimCreate = await fetch(BASE + '/scim/v2/Users', {
+      method: 'POST', headers: scimHeaders,
+      body: JSON.stringify({
+        userName: 'scimuser', displayName: 'Scim User',
+        emails: [{ value: 'scim@example.com', primary: true }],
+        password: 'scimpass', active: true
+      })
+    });
+    const scimCreated = await scimCreate.json();
+    const scimList = await fetch(BASE + '/scim/v2/Users?filter=' +
+      encodeURIComponent('userName eq "scimuser"'),
+      { headers: scimHeaders });
+    const scimListed = await scimList.json();
+    const scimLogin = await call('POST', '/api/login', null,
+      { username: 'scimuser', password: 'scimpass' });
+    check('scim create, filter and login', scimToken.status === 201 &&
+      scimCreate.status === 201 && scimCreated.userName === 'scimuser' &&
+      scimListed.totalResults === 1 && scimLogin.status === 200);
+    const scimPatch = await fetch(
+      BASE + '/scim/v2/Users/' + scimCreated.id, {
+        method: 'PATCH', headers: scimHeaders,
+        body: JSON.stringify({ Operations: [
+          { op: 'replace', path: 'active', value: false }] })
+      });
+    const scimPatched = await scimPatch.json();
+    const scimLoginOff = await call('POST', '/api/login', null,
+      { username: 'scimuser', password: 'scimpass' });
+    check('scim deactivate blocks login', scimPatch.status === 200 &&
+      scimPatched.active === false && scimLoginOff.status === 403);
+    const scimGroup = await fetch(BASE + '/scim/v2/Groups', {
+      method: 'POST', headers: scimHeaders,
+      body: JSON.stringify({
+        displayName: 'Engineering',
+        members: [{ value: scimCreated.id }]
+      })
+    });
+    const scimGroupData = await scimGroup.json();
+    const scimUserAfter = await fetch(
+      BASE + '/scim/v2/Users/' + scimCreated.id, { headers: scimHeaders });
+    const scimUserAfterData = await scimUserAfter.json();
+    check('scim group with member', scimGroup.status === 201 &&
+      scimGroupData.members.length === 1 &&
+      scimUserAfterData.groups.some(g => g.value === scimGroupData.id));
+    const scimGroupDelete = await fetch(
+      BASE + '/scim/v2/Groups/' + scimGroupData.id,
+      { method: 'DELETE', headers: scimHeaders });
+    check('scim group delete', scimGroupDelete.status === 204);
+    const scimDelete = await fetch(
+      BASE + '/scim/v2/Users/' + scimCreated.id,
+      { method: 'DELETE', headers: scimHeaders });
+    const scimRevoke = await call('DELETE', '/api/admin/scim/token',
+      aliceCookie);
+    const scimAfterRevoke = await fetch(BASE + '/scim/v2/Users',
+      { headers: scimHeaders });
+    check('scim delete and token revoke', scimDelete.status === 204 &&
+      scimRevoke.status === 200 && scimAfterRevoke.status === 401);
+
+    // OIDC config storage. The secret is never sent back.
+    const oidcSet = await call('PUT', '/api/admin/oidc/config',
+      aliceCookie, {
+        issuer: 'https://id.example.com', clientId: 'hacko-client',
+        clientSecret: 'oidc-secret-zxq', enabled: true
+      });
+    const oidcGet = await call('GET', '/api/admin/oidc/config', aliceCookie);
+    const oidcPublic = await call('GET', '/api/auth/oidc/config', null);
+    check('oidc config stored without secret leak',
+      oidcSet.status === 200 &&
+      oidcGet.data.config.clientId === 'hacko-client' &&
+      oidcGet.data.config.clientSecretSet === true &&
+      !JSON.stringify(oidcGet.data).includes('oidc-secret-zxq') &&
+      oidcPublic.data.enabled === true &&
+      oidcPublic.data.loginSupported === true &&
+      oidcPublic.data.startUrl === '/api/auth/oidc/start');
+    const oidcBob = await call('GET', '/api/admin/oidc/config', bobCookie);
+    check('oidc config is admin only', oidcBob.status === 403);
+
+    // Full OIDC flow against a local mock provider.
+    const oidcCrypto = require('crypto');
+    const oidcKeys = oidcCrypto.generateKeyPairSync('rsa',
+      { modulusLength: 2048 });
+    const oidcJwk = oidcKeys.publicKey.export({ format: 'jwk' });
+    oidcJwk.kid = 'test-key';
+    oidcJwk.alg = 'RS256';
+    oidcJwk.use = 'sig';
+    let oidcNonce = '';
+    const idp = require('http').createServer((req, res) => {
+      const issuer = 'http://127.0.0.1:3471';
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/.well-known/openid-configuration') {
+        res.end(JSON.stringify({
+          issuer,
+          authorization_endpoint: issuer + '/authorize',
+          token_endpoint: issuer + '/token',
+          jwks_uri: issuer + '/jwks'
+        }));
+      } else if (req.url === '/jwks') {
+        res.end(JSON.stringify({ keys: [oidcJwk] }));
+      } else if (req.url === '/token' && req.method === 'POST') {
+        req.resume();
+        req.on('end', () => {
+          const b64 = (obj) => Buffer.from(JSON.stringify(obj))
+            .toString('base64url');
+          const head = b64({ alg: 'RS256', kid: 'test-key', typ: 'JWT' });
+          const body = b64({
+            iss: issuer, sub: 'subject-1', aud: 'hacko-client',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            nonce: oidcNonce, email: 'oidcuser@example.com',
+            email_verified: true, name: 'Oidc User',
+            preferred_username: 'oidcuser'
+          });
+          const sig = oidcCrypto.sign('RSA-SHA256',
+            Buffer.from(head + '.' + body), oidcKeys.privateKey)
+            .toString('base64url');
+          res.end(JSON.stringify({ id_token: head + '.' + body + '.' + sig }));
+        });
+      } else {
+        res.statusCode = 404;
+        res.end('{}');
+      }
+    });
+    await new Promise(resolve => idp.listen(3471, '127.0.0.1', resolve));
+    try {
+      await call('PUT', '/api/admin/oidc/config', aliceCookie, {
+        issuer: 'http://127.0.0.1:3471', clientId: 'hacko-client',
+        clientSecret: 'oidc-secret-zxq', enabled: true,
+        label: 'Test SSO'
+      });
+      const oidcStart = await fetch(BASE + '/api/auth/oidc/start',
+        { redirect: 'manual' });
+      const oidcCookies = (oidcStart.headers.getSetCookie() || [])
+        .map(c => c.split(';')[0]).join('; ');
+      oidcNonce = (oidcCookies.match(/hacko_oidc_nonce=([a-f0-9]+)/) || [])[1];
+      const oidcState = (oidcCookies.match(
+        /hacko_oidc_state=([a-f0-9]+)/) || [])[1];
+      const oidcCallback = await fetch(BASE +
+        '/api/auth/oidc/callback?code=test-code&state=' + oidcState,
+        { redirect: 'manual', headers: { Cookie: oidcCookies } });
+      const oidcSession = (oidcCallback.headers.getSetCookie() || [])
+        .map(c => c.split(';')[0]).join('; ');
+      const oidcMe = await call('GET', '/api/me', oidcSession);
+      check('oidc sign in creates session', oidcStart.status === 302 &&
+        (oidcStart.headers.get('location') || '')
+          .startsWith('http://127.0.0.1:3471/authorize') &&
+        oidcCallback.status === 302 &&
+        oidcMe.data.me && oidcMe.data.me.username === 'oidcuser');
+    } finally {
+      idp.close();
+    }
+    await call('DELETE', '/api/admin/oidc/config', aliceCookie);
+
+
+
     // Unfurl SSRF blocks.
     const unfurlLocal = await call('POST', '/api/unfurl', aliceCookie,
       { url: 'http://127.0.0.1/admin' });
@@ -820,6 +1171,17 @@ async function main() {
     const erinGone = await call('POST', '/api/login', null,
       { username: 'erin', password: 'erinpass2' });
     check('deleted account cannot log in', erinGone.status === 401);
+
+    // Key rotation re-encrypts under a fresh key file.
+    const keyBefore = fs.readFileSync(dataFile + '.key', 'utf8');
+    const suppliedKey = require('crypto').randomBytes(32).toString('hex');
+    const rotated = await call('POST', '/api/admin/key-rotation',
+      aliceCookie, { newKey: suppliedKey });
+    const keyAfter = fs.readFileSync(dataFile + '.key', 'utf8');
+    check('encryption key rotates', rotated.status === 200 &&
+      rotated.data.rotated === true && keyAfter !== keyBefore &&
+      keyAfter.trim() === suppliedKey &&
+      !fs.existsSync(dataFile + '.key.next'));
 
     // Restart: SQLite file, encryption at rest, data survives.
     server.kill();
@@ -885,6 +1247,74 @@ async function main() {
     await waitExit(envKeyServer);
     for (const suffix of ['', '-wal', '-shm', '.key']) {
       try { fs.unlinkSync(envKeyDb + suffix); } catch (e) {}
+    }
+
+
+    // Extras list cap: 2005 seeded rows list as 2000 (C++ parity).
+    const capDb = path.join(os.tmpdir(),
+      'hacko-cap-' + Date.now() + '.db');
+    let capServer = startServer(3466,
+      { DATA_FILE: capDb, UPLOAD_DIR: uploadDir });
+    try {
+      await waitForServer(3466);
+      const capBase = 'http://localhost:3466';
+      const capHome = await fetch(capBase + '/');
+      const capCsrfCookie = (capHome.headers.getSetCookie() || [])
+        .map(c => c.split(';')[0]).join('; ');
+      const capCsrf = (capCsrfCookie.match(
+        /hacko_csrf=([a-f0-9]{64})/) || [])[1];
+      const capSignup = await fetch(capBase + '/api/signup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json', Cookie: capCsrfCookie,
+          'X-CSRF-Token': capCsrf
+        },
+        body: JSON.stringify(
+          { username: 'capuser', password: 'cappass' })
+      });
+      const capData = await capSignup.json();
+      const capCookie = (capSignup.headers.getSetCookie() || [])
+        .map(c => c.split(';')[0]).join('; ');
+      capServer.kill();
+      await waitExit(capServer);
+      const capCrypto = require('crypto');
+      const capKey = Buffer.from(
+        fs.readFileSync(capDb + '.key', 'utf8').trim(), 'hex');
+      const { DatabaseSync } = require('node:sqlite');
+      const capSql = new DatabaseSync(capDb);
+      const insCap = capSql.prepare(
+        'INSERT INTO extras VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+      capSql.exec('BEGIN');
+      for (let i = 0; i < 2005; i++) {
+        const iv = capCrypto.randomBytes(12);
+        const cipher = capCrypto.createCipheriv('aes-256-gcm', capKey, iv);
+        cipher.setAAD(Buffer.from('extras.data'));
+        const body = Buffer.concat([
+          cipher.update(JSON.stringify({ name: 'cap' + i }), 'utf8'),
+          cipher.final()]);
+        const enc = 'v1:' + iv.toString('hex') + ':' +
+          cipher.getAuthTag().toString('hex') + ':' + body.toString('hex');
+        insCap.run('x_cap_' + i, 'canvas_template', capData.me.id, '',
+          null, enc, 1700000000000 + i, 1700000000000 + i);
+      }
+      capSql.exec('COMMIT');
+      capSql.close();
+      capServer = startServer(3466,
+        { DATA_FILE: capDb, UPLOAD_DIR: uploadDir });
+      await waitForServer(3466);
+      const capList = await fetch(
+        capBase + '/api/extras?kind=canvas_template',
+        { headers: { Cookie: capCookie } });
+      const capListed = await capList.json();
+      check('extras list caps at 2000', capList.status === 200 &&
+        capListed.items.length === 2000);
+      capServer.kill();
+      await waitExit(capServer);
+    } finally {
+      capServer.kill();
+      for (const suffix of ['', '-wal', '-shm', '.key', '.key.next']) {
+        try { fs.unlinkSync(capDb + suffix); } catch (e) {}
+      }
     }
 
     // Legacy JSON import.

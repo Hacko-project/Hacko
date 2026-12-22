@@ -15,7 +15,12 @@ window.Hacko = window.Hacko || {};
     var res = await fetch(path, opts);
     var data = {};
     try { data = await res.json(); } catch (e) { data = {}; }
-    if (!res.ok) throw new Error(data.error || 'Something went wrong.');
+    if (!res.ok) {
+      var err = new Error(data.error ||
+        ('Request failed (' + res.status + ').'));
+      err.status = res.status;
+      throw err;
+    }
     return data;
   };
 })(window.Hacko);

@@ -110,6 +110,56 @@
     call.peers.forEach(function (rec) { signal(rec.id, kind, data, { quiet: true }); });
   }
 
+  // ---- Speaking level (WebAudio analyser on local and remote audio) ----
+  var audioCtx = null;
+  function analyserFor(stream) {
+    if (!stream || !stream.getAudioTracks || !stream.getAudioTracks().length) {
+      return null;
+    }
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    try {
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === 'suspended' && audioCtx.resume) {
+        audioCtx.resume().catch(function () {});
+      }
+      var source = audioCtx.createMediaStreamSource(stream);
+      var analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      return { source: source, analyser: analyser,
+        data: new Uint8Array(analyser.fftSize) };
+    } catch (e) { return null; }
+  }
+  function levelOf(entry) {
+    if (!entry) return 0;
+    try {
+      entry.analyser.getByteTimeDomainData(entry.data);
+      var sum = 0;
+      for (var i = 0; i < entry.data.length; i++) {
+        var v = (entry.data[i] - 128) / 128;
+        sum += v * v;
+      }
+      return Math.sqrt(sum / entry.data.length);
+    } catch (e) { return 0; }
+  }
+  function dropAnalyser(entry) {
+    if (entry && entry.source) {
+      try { entry.source.disconnect(); } catch (e) {}
+    }
+  }
+  function pollSpeaking() {
+    if (!call) return;
+    call.localSpeaking = !call.muted && levelOf(call.localAnalyser) > 0.03;
+    if (call.localTile) {
+      call.localTile.tile.classList.toggle('speaking', !!call.localSpeaking);
+    }
+    call.peers.forEach(function (rec) {
+      rec.speaking = levelOf(rec.analyser) > 0.03;
+      if (rec.tile) rec.tile.tile.classList.toggle('speaking', !!rec.speaking);
+    });
+  }
+
   // ---- Tiles and chrome ------------------------------------------------
   function makeTile(label) {
     var tile = document.createElement('div');
@@ -123,16 +173,20 @@
     video.className = 'hidden';
     var bar = document.createElement('div');
     bar.className = 'call-tile-label';
+    var dot = document.createElement('span');
+    dot.className = 'sx-speaking-dot';
+    dot.title = 'Speaking';
     var name = document.createElement('span');
     name.textContent = label;
     var note = document.createElement('span');
     note.className = 'call-tile-state';
+    bar.appendChild(dot);
     bar.appendChild(name);
     bar.appendChild(note);
     tile.appendChild(initial);
     tile.appendChild(video);
     tile.appendChild(bar);
-    return { tile: tile, video: video, initial: initial, name: name, note: note };
+    return { tile: tile, video: video, initial: initial, name: name, note: note, dot: dot };
   }
   function setTileVideo(parts, stream, show) {
     if (stream && parts.video.srcObject !== stream) parts.video.srcObject = stream;
@@ -199,7 +253,8 @@
       box.appendChild(actionButton(call.sharing ? 'Stop sharing' : 'Share screen',
         'btn-secondary', toggleScreenShare));
     }
-    var leaveLabel = call.mode === 'group'
+    var leaveLabel = call.huddle ? 'Leave huddle'
+      : call.mode === 'group'
       ? (call.peers.size ? 'Leave' : 'Cancel')
       : (call.peers.size || call.phase === 'active' ? 'Hang up' : 'Cancel');
     box.appendChild(actionButton(leaveLabel, 'btn-danger', function () { leaveCall(); }));
@@ -247,6 +302,10 @@
       else setStatus('Connecting...');
       return;
     }
+    if (call.huddle && call.peers.size === 0) {
+      setStatus('In huddle. Waiting for people to join');
+      return;
+    }
     var joined = 1 + call.peers.size;
     var ringing = 0;
     call.ringing.forEach(function () { ringing += 1; });
@@ -286,6 +345,8 @@
       }
     }
     call.localStream = stream;
+    dropAnalyser(call.localAnalyser);
+    call.localAnalyser = analyserFor(stream);
     call.cameraTrack = stream.getVideoTracks()[0] || null;
     call.cameraOn = !!call.cameraTrack;
     refreshLocalTile();
@@ -294,12 +355,22 @@
   function outgoingVideoTrack() {
     return call.sharing ? call.screenTrack : call.cameraTrack;
   }
-  function toggleMute() {
-    if (!call || !call.localStream) return;
-    call.muted = !call.muted;
-    call.localStream.getAudioTracks().forEach(function (t) { t.enabled = !call.muted; });
+  function setMuted(muted) {
+    if (!call) return false;
+    call.muted = !!muted;
+    if (call.localStream) {
+      call.localStream.getAudioTracks().forEach(function (t) {
+        t.enabled = !call.muted;
+      });
+    }
     renderStatus();
     renderActions();
+    pollSpeaking();
+    return true;
+  }
+  function toggleMute() {
+    if (!call || !call.localStream) return;
+    setMuted(!call.muted);
   }
   async function toggleCamera() {
     if (!call) return;
@@ -396,7 +467,7 @@
       if (pc.signalingState !== 'stable') return;
       await pc.setLocalDescription(offer);
       rec.offerSent = await signal(rec.id, 'offer',
-        { type: pc.localDescription.type, sdp: pc.localDescription.sdp, video: call.cameraOn },
+        { type: pc.localDescription.type, sdp: pc.localDescription.sdp, video: call.cameraOn, huddle: !!call.huddle },
         { quiet: true });
     } catch (e) { /* A later track change renegotiates. */ }
     finally { rec.makingOffer = false; }
@@ -442,6 +513,10 @@
         var track = e.track;
         if (rec.remoteStream.getTracks().indexOf(track) < 0) {
           rec.remoteStream.addTrack(track);
+        }
+        if (track.kind === 'audio') {
+          dropAnalyser(rec.analyser);
+          rec.analyser = analyserFor(rec.remoteStream);
         }
         if (track.kind === 'video') {
           rec.hasVideo = track.readyState === 'live' && !track.muted;
@@ -505,6 +580,9 @@
   function dropPeer(rec, announce) {
     if (!call || call.peers.get(rec.id) !== rec) return;
     clearTimeout(rec.dropTimer);
+    dropAnalyser(rec.analyser);
+    rec.analyser = null;
+    rec.speaking = false;
     call.peers.delete(rec.id);
     if (rec.pc) { try { rec.pc.close(); } catch (e) {} rec.pc = null; }
     if (rec.tile) { rec.tile.tile.remove(); rec.tile = null; }
@@ -548,13 +626,15 @@
       screenStream: null, screenTrack: null, sharing: false, muted: false,
       startedAt: Date.now(), statusText: '', timer: null, ringTimer: null,
       localTile: null, incoming: null, participants: [], callerId: null,
-      wantVideo: false
+      wantVideo: false, huddle: false, onEnded: null,
+      localAnalyser: null, localSpeaking: false, speakingTimer: null
     };
     $('call-grid').innerHTML = '';
     call.localTile = makeTile('You');
     call.localTile.video.muted = true;
     $('call-grid').appendChild(call.localTile.tile);
     call.timer = setInterval(renderStatus, 1000);
+    call.speakingTimer = setInterval(pollSpeaking, 150);
     renderChrome();
     refreshLocalTile();
     return call;
@@ -564,10 +644,13 @@
     var old = call;
     call = null;
     clearInterval(old.timer);
+    clearInterval(old.speakingTimer);
+    dropAnalyser(old.localAnalyser);
     clearTimeout(old.ringTimer);
     clearTimeout(old.endTimer);
     old.peers.forEach(function (rec) {
       clearTimeout(rec.dropTimer);
+      dropAnalyser(rec.analyser);
       if (rec.pc) { try { rec.pc.close(); } catch (e) {} }
     });
     [old.localStream, old.screenStream].forEach(function (stream) {
@@ -578,9 +661,14 @@
     $('call-grid').innerHTML = '';
     $('call-actions').innerHTML = '';
     overlay.classList.add('hidden');
+    if (old.onEnded) {
+      var onEnded = old.onEnded;
+      old.onEnded = null;
+      try { onEnded(old); } catch (e) {}
+    }
   }
   function maybeEndGroup() {
-    if (!call || call.mode !== 'group') return;
+    if (!call || call.mode !== 'group' || call.huddle) return;
     if (call.peers.size === 0 && call.ringing.size === 0 &&
         call.phase !== 'incoming') {
       // Short grace: another participant's offer may still be in flight.
@@ -868,6 +956,11 @@
         ? { type: payload.type, sdp: payload.sdp }
         : (payload.description || payload);
       if (!call) {
+        if (payload.huddle) {
+          // Huddle media only connects people who joined the huddle.
+          signal(fromId, 'decline', { huddle: true }, ctx);
+          return;
+        }
         // No ring first (older client, or the ring was missed).
         showIncoming(fromId, payload, room, desc);
         return;
@@ -925,6 +1018,11 @@
         H.toast(payload.busy ? 'They are on another call.'
           : payload.full ? 'That call is full.' : 'Call declined.');
         cleanup();
+        return;
+      }
+      var declinedPeer = call.peers.get(fromId);
+      if (declinedPeer && !ringing) {
+        dropPeer(declinedPeer, false);
         return;
       }
       if (ringing) {
@@ -1004,6 +1102,63 @@
     }
   };
 
+  // Join huddle media: mesh to the people already in the huddle.
+  // No ringing. Later joiners connect to us with the same call id.
+  H.joinHuddleCall = async function (room, title, opts) {
+    opts = opts || {};
+    if (!room) throw new Error('Open a channel or DM first.');
+    if (call) {
+      if (call.huddle && call.room === room) return true;
+      throw new Error('You are already on a call.');
+    }
+    beginCall('group', room, title || 'Huddle', 'active');
+    call.huddle = true;
+    call.callId = 'huddle-' + room;
+    call.onEnded = opts.onEnded || null;
+    setStatus('Joining huddle...');
+    try {
+      await acquireMedia(false);
+    } catch (err) {
+      var onEnded = call.onEnded;
+      call.onEnded = null;
+      cleanup();
+      if (onEnded) { /* Caller rolls back huddle presence itself. */ }
+      throw err;
+    }
+    if (!call) return false;
+    if (opts.muted) setMuted(true);
+    var others = arr(opts.participants).filter(function (id, i, list) {
+      return id && id !== myId() && list.indexOf(id) === i;
+    }).slice(0, MAX_PEOPLE - 1);
+    call.participants = [myId()].concat(others);
+    others.forEach(function (id) {
+      signal(id, 'join', { huddle: true }, { quiet: true });
+      createPeer(id, true);
+    });
+    peopleStatus();
+    renderActions();
+    return true;
+  };
+  function arr(v) { return Array.isArray(v) ? v : []; }
+  H.inHuddleCall = function (room) {
+    return !!(call && call.huddle && (!room || call.room === room));
+  };
+  H.setCallMuted = setMuted;
+  H.callMuted = function () { return !!(call && call.muted); };
+  H.toggleCallScreenShare = async function () {
+    if (!call) throw new Error('Join the huddle first.');
+    await toggleScreenShare();
+    return !!(call && call.sharing);
+  };
+  H.callSharing = function () { return !!(call && call.sharing); };
+  H.callSpeakingIds = function () {
+    if (!call) return [];
+    pollSpeaking();
+    var ids = [];
+    if (call.localSpeaking && myId()) ids.push(myId());
+    call.peers.forEach(function (rec) { if (rec.speaking) ids.push(rec.id); });
+    return ids;
+  };
   H.inCall = function () { return !!call; };
   H.leaveCall = leaveCall;
 

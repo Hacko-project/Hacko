@@ -401,7 +401,7 @@
             arr(d.results || d.messages).forEach(function (m) {
               if (!found.some(function (x) { return x.id === m.id; })) found.push(m);
             });
-          } catch (e) {}
+          } catch (e) { fail(e); }
         }
         found.sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
         out.innerHTML = found.length
@@ -409,20 +409,47 @@
           : empty('No mentions found.');
         wireOpenMsg(out);
       } else if (tab === 'reactions') {
-        var mine = state.messages.filter(function (m) {
-          return state.me && m.authorId === state.me.id &&
-            Object.keys(m.reactions || {}).length;
-        });
-        out.innerHTML = mine.length ? mine.map(function (m) {
-          var who = Object.keys(m.reactions).map(function (e) {
-            return e + ' ' + arr(m.reactions[e]).map(userName).join(', ');
-          }).join(' - ');
-          return row(m.text || 'Attachment', who,
-            btn('Open', 'data-sx-open-msg="' + esc(m.id) +
-              '" data-sx-open-room="' + esc(m.room || state.room || '') +
-              '" data-sx-open-ts="' + esc(m.ts || '') + '"'));
-        }).join('') : empty('No reactions on your messages in this room yet.');
-        wireOpenMsg(out);
+        try {
+          var rd = await H.api('/api/activity/reactions');
+          var raw = arr(rd.items || rd.reactions || rd.results || rd.messages);
+          var rows = [];
+          raw.forEach(function (item) {
+            var msg = item.message || item;
+            var room = item.room || msg.room || '';
+            var ts = item.ts || item.created || msg.ts || 0;
+            if (item.emoji || item.reaction) {
+              rows.push({
+                id: item.messageId || msg.id, room: room, ts: ts,
+                text: msg.text || item.text || 'Attachment',
+                who: (item.emoji || item.reaction) + ' ' +
+                  userName(item.userId || item.by || item.authorId)
+              });
+            } else if (msg.reactions && Object.keys(msg.reactions).length) {
+              rows.push({
+                id: msg.id, room: room, ts: ts,
+                text: msg.text || 'Attachment',
+                who: Object.keys(msg.reactions).map(function (e) {
+                  return e + ' ' + arr(msg.reactions[e]).map(userName).join(', ');
+                }).join(' - ')
+              });
+            } else if (msg.id) {
+              rows.push({ id: msg.id, room: room, ts: ts,
+                text: msg.text || 'Attachment', who: '' });
+            }
+          });
+          rows.sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
+          out.innerHTML = rows.length ? rows.map(function (r) {
+            return row(r.text,
+              (r.who ? r.who + ' - ' : '') + H.roomName(r.room) +
+              (r.ts ? ' - ' + when(r.ts) : ''),
+              btn('Open', 'data-sx-open-msg="' + esc(r.id) +
+                '" data-sx-open-room="' + esc(r.room) +
+                '" data-sx-open-ts="' + esc(r.ts || '') + '"'));
+          }).join('') : empty('No reactions on your messages yet.');
+          wireOpenMsg(out);
+        } catch (err) {
+          out.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>';
+        }
       } else {
         try {
           var td = await H.api('/api/threads');
@@ -463,7 +490,7 @@
       try {
         var sd = await H.api('/api/saved');
         savedMsgs = arr(sd.messages);
-      } catch (e) {}
+      } catch (e) { fail(e); }
       function sectionName(id) {
         var s = sections.find(function (x) { return x.id === id; });
         return s ? (dataOf(s).name || 'Section') : 'No section';
@@ -658,9 +685,9 @@
         var d = await H.api('/api/channels/browse');
         var list = H.listFrom(d, ['channels', 'results']);
         if (list.length) channels = list.map(H.normalizeChannel);
-      } catch (e) {}
+      } catch (e) { fail(e); }
       var templates = [];
-      try { templates = await extras('channel_template'); } catch (e) {}
+      try { templates = await extras('channel_template'); } catch (e) { fail(e); }
       var tags = [];
       channels.forEach(function (c) {
         String(c.category || '').split(',').forEach(function (t) {
@@ -744,13 +771,13 @@
     openTool('Search history', async function (box) {
       var items = [];
       var presets = [];
-      try { items = await extras('search_history'); } catch (e) {}
-      try { presets = await extras('search_preset'); } catch (e) {}
+      try { items = await extras('search_history'); } catch (e) { fail(e); }
+      try { presets = await extras('search_preset'); } catch (e) { fail(e); }
       var saved = [];
       try {
         var d = await H.api('/api/saved-searches');
         saved = arr(d.savedSearches || d.searches || d.items);
-      } catch (e) {}
+      } catch (e) { fail(e); }
       function runQ(q) {
         H.closeOverlays();
         H.openSearch();
@@ -886,12 +913,28 @@
   }
 
   // ---- Huddle ----
-  var huddle = { joined: false, muted: false, sharing: false, timer: null, stream: null };
+  var huddle = { joined: false, muted: false, sharing: false, timer: null,
+    room: null, sync: null, leaving: false };
   function openHuddle() {
     openTool('Huddle', function (box) {
       var room = state.room;
+      if (!room) {
+        box.innerHTML = '<p class="panel-error">Open a channel or DM first.</p>';
+        return;
+      }
+      if (huddle.room && huddle.room !== room && huddle.joined) {
+        box.innerHTML = note('You are in a huddle in ' +
+          H.roomName(huddle.room) + '. Leave it before joining this one.') +
+          btn('Leave that huddle', 'id="sx-huddle-leave-other"', true);
+        box.querySelector('#sx-huddle-leave-other').onclick = async function () {
+          if (H.inHuddleCall && H.inHuddleCall(huddle.room)) H.leaveCall();
+          else await leaveHuddlePresence();
+          openHuddle();
+        };
+        return;
+      }
       box.innerHTML = note('A quick voice room for ' + roomLabel() +
-        '. Join, see who is in, mute, share your screen, keep notes.') +
+        '. Join to talk. Notes and chat are saved for this room.') +
         '<div id="sx-huddle-people"><p class="panel-note">Loading...</p></div>' +
         '<div class="modal-actions" style="justify-content:flex-start;flex-wrap:wrap">' +
         btn(huddle.joined ? 'Leave huddle' : 'Join huddle', 'id="sx-huddle-join"', true) +
@@ -899,10 +942,24 @@
         btn('Share screen', 'id="sx-huddle-share"') +
         btn('Start call instead', 'id="sx-huddle-call"') +
         '</div><div id="sx-huddle-media"></div>' +
+        '<div class="panel-section"><div class="field-label">Huddle chat</div>' +
+        '<div id="sx-huddle-chat" class="sx-huddle-chat">' +
+        '<p class="panel-note">Loading...</p></div>' +
+        '<div class="inline-row"><input id="sx-huddle-chat-text" ' +
+        'placeholder="Message the huddle">' +
+        btn('Send', 'id="sx-huddle-chat-send"', true) + '</div></div>' +
         '<div class="panel-section"><div class="field-label">Huddle notes</div>' +
         '<div id="sx-huddle-notes"><p class="panel-note">Loading...</p></div>' +
         '<label>Note <textarea id="sx-huddle-note" rows="2" placeholder="What was agreed"></textarea></label>' +
         btn('Add note', 'id="sx-huddle-note-add"', true) + '</div>';
+      async function participants() {
+        var d = await H.api('/api/huddles?room=' + encodeURIComponent(room));
+        return arr(d.participants).map(function (p) {
+          return typeof p === 'string'
+            ? { userId: p } : { userId: p.userId || p.id, muted: p.muted,
+                sharing: p.sharing };
+        }).filter(function (p) { return p.userId; });
+      }
       async function drawPeople() {
         var out = box.querySelector('#sx-huddle-people');
         if (!out || !document.body.contains(out)) {
@@ -910,16 +967,25 @@
           return;
         }
         try {
-          var d = await H.api('/api/huddles?room=' + encodeURIComponent(room || ''));
-          var people = arr(d.participants);
+          var people = await participants();
+          var speaking = H.callSpeakingIds ? H.callSpeakingIds() : [];
           out.innerHTML = people.length ? people.map(function (p) {
-            var id = typeof p === 'string' ? p : (p.userId || p.id);
             var bits = [];
-            if (p.muted) bits.push('muted');
-            if (p.sharing) bits.push('sharing screen');
-            return row(userName(id) +
-              (state.me && id === state.me.id ? ' (you)' : ''),
-              bits.join(' - ') || 'in the huddle', '');
+            var isSpeaking = speaking.indexOf(p.userId) >= 0;
+            if (isSpeaking) bits.push('speaking');
+            if (p.muted || (state.me && p.userId === state.me.id && huddle.muted)) {
+              bits.push('muted');
+            }
+            if (p.sharing || (state.me && p.userId === state.me.id &&
+                huddle.sharing)) bits.push('sharing screen');
+            return '<div class="list-row' + (isSpeaking ? ' sx-speaking' : '') +
+              '"><span class="sx-speaking-dot"></span>' +
+              '<div class="list-row-main"><div class="list-row-title">' +
+              esc(userName(p.userId) +
+                (state.me && p.userId === state.me.id ? ' (you)' : '')) +
+              '</div><div class="list-row-sub">' +
+              esc(bits.join(' - ') || 'in the huddle') +
+              '</div></div></div>';
           }).join('') : empty('Nobody in the huddle yet.');
         } catch (err) {
           out.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>';
@@ -927,6 +993,7 @@
       }
       async function drawNotes() {
         var out = box.querySelector('#sx-huddle-notes');
+        if (!out || !document.body.contains(out)) return;
         try {
           var items = await extras('huddle_note', room);
           out.innerHTML = items.length ? items.map(function (item) {
@@ -944,78 +1011,138 @@
           out.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>';
         }
       }
+      async function drawChat() {
+        var out = box.querySelector('#sx-huddle-chat');
+        if (!out || !document.body.contains(out)) return;
+        try {
+          var items = await extras('huddle_chat', room);
+          items.sort(function (a, b) {
+            return (a.created || 0) - (b.created || 0);
+          });
+          out.innerHTML = items.length ? items.map(function (item) {
+            return row(dataOf(item).text || '',
+              userName(item.ownerId) + ' - ' + when(item.created),
+              btn('Delete', 'data-sx-chat-del="' + esc(item.id) + '"'));
+          }).join('') : empty('No huddle chat yet.');
+          out.scrollTop = out.scrollHeight;
+          out.querySelectorAll('[data-sx-chat-del]').forEach(function (b) {
+            b.onclick = async function () {
+              try { await deleteExtra(b.dataset.sxChatDel); drawChat(); }
+              catch (err) { fail(err); }
+            };
+          });
+        } catch (err) {
+          out.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>';
+        }
+      }
       function syncButtons() {
-        box.querySelector('#sx-huddle-join').textContent =
-          huddle.joined ? 'Leave huddle' : 'Join huddle';
+        var joinBtn = box.querySelector('#sx-huddle-join');
+        if (!joinBtn || !document.body.contains(joinBtn)) return;
+        joinBtn.textContent = huddle.joined ? 'Leave huddle' : 'Join huddle';
         box.querySelector('#sx-huddle-mute').textContent =
           huddle.muted ? 'Unmute' : 'Mute';
+        box.querySelector('#sx-huddle-share').textContent =
+          huddle.sharing ? 'Stop sharing' : 'Share screen';
       }
+      huddle.sync = function () { syncButtons(); drawPeople(); };
       box.querySelector('#sx-huddle-join').onclick = async function () {
+        var joinBtn = box.querySelector('#sx-huddle-join');
+        joinBtn.disabled = true;
         try {
           if (huddle.joined) {
-            await H.api('/api/huddles/leave', { method: 'POST', body: { room: room } });
-            huddle.joined = false;
-            huddle.sharing = false;
-            if (huddle.stream) {
-              huddle.stream.getTracks().forEach(function (t) { t.stop(); });
-              huddle.stream = null;
+            if (H.inHuddleCall && H.inHuddleCall(room)) {
+              H.leaveCall(); // onEnded posts the huddle leave.
+            } else {
+              await leaveHuddlePresence();
+              H.toast('Left huddle');
             }
-            H.toast('Left huddle');
           } else {
-            await H.api('/api/huddles/join', { method: 'POST',
+            var joined = await H.api('/api/huddles/join', { method: 'POST',
               body: { room: room, muted: huddle.muted, sharing: false } });
             huddle.joined = true;
+            huddle.room = room;
+            huddle.sharing = false;
+            var people = arr(joined.participants).map(function (p) {
+              return typeof p === 'string' ? p : (p.userId || p.id);
+            }).filter(Boolean);
+            if (!people.length) {
+              people = (await participants()).map(function (p) {
+                return p.userId;
+              });
+            }
+            try {
+              await H.joinHuddleCall(room, 'Huddle - ' + roomLabel(), {
+                participants: people,
+                muted: huddle.muted,
+                onEnded: function () {
+                  huddle.sharing = false;
+                  leaveHuddlePresence().then(function () {
+                    if (huddle.sync) huddle.sync();
+                  }).catch(fail);
+                }
+              });
+            } catch (mediaErr) {
+              await leaveHuddlePresence().catch(function () {});
+              throw mediaErr;
+            }
             H.toast('Joined huddle');
           }
           syncButtons();
           drawPeople();
-        } catch (err) { fail(err); }
+        } catch (err) {
+          if (huddle.joined && room === huddle.room &&
+              !(H.inHuddleCall && H.inHuddleCall(room))) {
+            await leaveHuddlePresence().catch(function () {});
+          }
+          fail(err);
+          syncButtons();
+        } finally {
+          joinBtn.disabled = false;
+        }
       };
       box.querySelector('#sx-huddle-mute').onclick = async function () {
-        huddle.muted = !huddle.muted;
+        var next = !huddle.muted;
+        if (huddle.joined && H.inHuddleCall && H.inHuddleCall(room)) {
+          H.setCallMuted(next);
+        }
+        huddle.muted = next;
         syncButtons();
         if (huddle.joined) {
           try {
             await H.api('/api/huddles/state', { method: 'POST',
-              body: { room: room, muted: huddle.muted, sharing: huddle.sharing } });
+              body: { room: room, muted: huddle.muted,
+                sharing: huddle.sharing } });
             drawPeople();
-          } catch (err) { fail(err); }
+          } catch (err) {
+            huddle.muted = !next;
+            if (H.inHuddleCall && H.inHuddleCall(room)) {
+              H.setCallMuted(huddle.muted);
+            }
+            syncButtons();
+            fail(err);
+          }
         }
       };
       box.querySelector('#sx-huddle-share').onclick = async function () {
-        var channel = currentChannel();
-        if (H.startGroupCall && channel && !huddle.joined) {
-          H.closeOverlays();
-          H.startGroupCall(channel, { video: true });
-          return;
-        }
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-          H.toast('Screen share is not supported in this browser.');
+        if (!huddle.joined || !H.inHuddleCall || !H.inHuddleCall(room)) {
+          H.toast('Join the huddle first, then share your screen.');
           return;
         }
         try {
-          var stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
-          huddle.stream = stream;
-          huddle.sharing = true;
-          var media = box.querySelector('#sx-huddle-media');
-          media.innerHTML = '<video class="sx-huddle-tile" autoplay muted playsinline></video>' +
-            note('Sharing preview. People in the huddle see you marked as sharing.');
-          media.querySelector('video').srcObject = stream;
-          stream.getVideoTracks()[0].onended = function () {
-            huddle.sharing = false;
-            media.innerHTML = '';
-            if (huddle.joined) {
-              H.api('/api/huddles/state', { method: 'POST',
-                body: { room: room, muted: huddle.muted, sharing: false } })
-                .catch(function () {});
-            }
-          };
-          if (huddle.joined) {
+          huddle.sharing = await H.toggleCallScreenShare();
+          syncButtons();
+          try {
             await H.api('/api/huddles/state', { method: 'POST',
-              body: { room: room, muted: huddle.muted, sharing: true } });
-            drawPeople();
+              body: { room: room, muted: huddle.muted,
+                sharing: huddle.sharing } });
+          } catch (stateErr) {
+            huddle.sharing = await H.toggleCallScreenShare()
+              .catch(function () { return huddle.sharing; });
+            syncButtons();
+            throw stateErr;
           }
-        } catch (err) { H.toast('Screen share was cancelled.'); }
+          drawPeople();
+        } catch (err) { fail(err); }
       };
       box.querySelector('#sx-huddle-call').onclick = function () {
         var channel = currentChannel();
@@ -1024,6 +1151,19 @@
         else if (state.dmUser && H.startCall) H.startCall(state.dmUser, { video: false });
         else H.toast('Open a channel or DM first.');
       };
+      async function sendChat() {
+        var input = box.querySelector('#sx-huddle-chat-text');
+        var text = input.value.trim();
+        if (!text) return;
+        try {
+          await createExtra('huddle_chat', room, null, { text: text });
+          input.value = '';
+          drawChat();
+        } catch (err) { fail(err); }
+      }
+      box.querySelector('#sx-huddle-chat-send').onclick = sendChat;
+      box.querySelector('#sx-huddle-chat-text').addEventListener('keydown',
+        function (e) { if (e.key === 'Enter') sendChat(); });
       box.querySelector('#sx-huddle-note-add').onclick = async function () {
         var text = box.querySelector('#sx-huddle-note').value.trim();
         if (!text) return;
@@ -1035,9 +1175,26 @@
       };
       drawPeople();
       drawNotes();
+      drawChat();
       clearInterval(huddle.timer);
-      huddle.timer = setInterval(drawPeople, 5000);
+      huddle.timer = setInterval(function () {
+        drawPeople();
+        drawChat();
+      }, 4000);
     });
+  }
+  async function leaveHuddlePresence() {
+    if (!huddle.joined || huddle.leaving) return;
+    var room = huddle.room;
+    huddle.leaving = true;
+    try {
+      await H.api('/api/huddles/leave', { method: 'POST', body: { room: room } });
+      huddle.joined = false;
+      huddle.sharing = false;
+      huddle.room = null;
+    } finally {
+      huddle.leaving = false;
+    }
   }
 
   // ---- Canvas docs ----
@@ -1110,13 +1267,15 @@
     return out.join('') || '<p>Nothing yet.</p>';
   }
 
+  var pendingCanvasTemplate = null;
+  var pendingWorkflowTemplate = null;
   function openCanvasDocs() {
     openTool('Canvas docs', async function (box) {
       var room = state.room;
       var docs = [];
       var templates = [];
-      try { docs = await extras('canvas_doc', room); } catch (e) {}
-      try { templates = await extras('canvas_template'); } catch (e) {}
+      try { docs = await extras('canvas_doc', room); } catch (e) { fail(e); }
+      try { templates = await extras('canvas_template'); } catch (e) { fail(e); }
       var editing = null;
       function draw() {
         box.innerHTML = note('Shared docs for ' + roomLabel() +
@@ -1214,6 +1373,17 @@
             H.closeOverlays();
           } catch (err) { fail(err); }
         };
+        if (pendingCanvasTemplate) {
+          box.querySelector('#sx-doc-title').value =
+            pendingCanvasTemplate.title || '';
+          box.querySelector('#sx-doc-text').value =
+            pendingCanvasTemplate.text || '';
+          box.querySelector('#sx-doc-out').innerHTML =
+            '<div class="sx-preview">' +
+            mdLite(pendingCanvasTemplate.text || '') + '</div>';
+          pendingCanvasTemplate = null;
+          H.toast('Template loaded. Save to keep it as a doc.');
+        }
       }
       draw();
     });
@@ -1227,9 +1397,9 @@
       var boards = [];
       var items = [];
       var templates = [];
-      try { boards = await extras('list_board', room); } catch (e) {}
-      try { items = await extras('list_item', room); } catch (e) {}
-      try { templates = await extras('list_template'); } catch (e) {}
+      try { boards = await extras('list_board', room); } catch (e) { fail(e); }
+      try { items = await extras('list_item', room); } catch (e) { fail(e); }
+      try { templates = await extras('list_template'); } catch (e) { fail(e); }
       var boardId = boards.length ? boards[0].id : '';
       function boardItems() {
         return items.filter(function (i) {
@@ -1388,7 +1558,7 @@
     openTool('Clips', async function (box) {
       var room = state.room;
       var clips = [];
-      try { clips = await extras('clip', room); } catch (e) {}
+      try { clips = await extras('clip', room); } catch (e) { fail(e); }
       var recorder = null;
       var chunks = [];
       var stream = null;
@@ -1501,8 +1671,8 @@
       var room = state.room;
       var flows = [];
       var templates = [];
-      try { flows = await extras('workflow', room); } catch (e) {}
-      try { templates = await extras('workflow_template'); } catch (e) {}
+      try { flows = await extras('workflow', room); } catch (e) { fail(e); }
+      try { templates = await extras('workflow_template'); } catch (e) { fail(e); }
       function stepsText(d) {
         var bits = [];
         if (d.stepMessage) bits.push('Post: ' + d.stepMessage);
@@ -1604,6 +1774,18 @@
             H.toast('Template loaded. Save to keep it.');
           };
         });
+        if (pendingWorkflowTemplate) {
+          var pd = pendingWorkflowTemplate;
+          pendingWorkflowTemplate = null;
+          box.querySelector('#sx-flow-name').value = pd.name || '';
+          box.querySelector('#sx-flow-trigger').value = pd.trigger || 'manual';
+          box.querySelector('#sx-flow-keyword').value = pd.keyword || '';
+          box.querySelector('#sx-flow-schedule').value = pd.schedule || '';
+          box.querySelector('#sx-flow-message').value = pd.stepMessage || '';
+          box.querySelector('#sx-flow-dm-text').value = pd.stepDmText || '';
+          box.querySelector('#sx-flow-task').value = pd.stepTask || '';
+          H.toast('Template loaded. Save to keep it.');
+        }
       }
       draw();
     });
@@ -1703,9 +1885,30 @@
           var item = items.find(function (i) { return i.id === b.dataset.sxApply; });
           if (!item) return;
           var d = dataOf(item);
-          if (tab === 'canvas') openCanvasDocs();
-          else if (tab === 'list') openLists();
-          else if (tab === 'workflow') openWorkflows();
+          if (tab === 'canvas') {
+            pendingCanvasTemplate = { title: d.name || '', text: d.text || '' };
+            openCanvasDocs();
+          } else if (tab === 'list') {
+            if (!state.room) { H.toast('Open a channel first.'); return; }
+            try {
+              var boardResp = await createExtra('list_board', state.room, null,
+                { name: d.name || 'Board' });
+              var newBoardId = boardResp.item && boardResp.item.id;
+              var lines = String(d.items || '').split('\n')
+                .map(function (l) { return l.trim(); }).filter(Boolean);
+              for (var li = 0; li < lines.length; li++) {
+                await createExtra('list_item', state.room, null, {
+                  boardId: newBoardId, title: lines[li], status: 'To do',
+                  assigneeId: '', due: '', field: ''
+                });
+              }
+              H.toast('Board made from template');
+              openLists();
+            } catch (err) { fail(err); }
+          } else if (tab === 'workflow') {
+            pendingWorkflowTemplate = d;
+            openWorkflows();
+          }
           else if (tab === 'message') insertComposer(d.text || '', false);
           else if (tab === 'channel') {
             var name = window.prompt('New channel name', d.name || '');
@@ -1918,7 +2121,7 @@
         box.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>';
         return;
       }
-      box.innerHTML = note('Requests to join private channels. Approving marks the request approved.') +
+      box.innerHTML = note('Requests to join private channels. Approving adds the person to the channel.') +
         (items.length ? items.map(function (item) {
           var d = dataOf(item);
           return row(userName(item.ownerId) + ' wants ' + H.roomName(item.room),
@@ -1932,12 +2135,19 @@
         channelOptions('', false) + '</select></label>' +
         '<label>Note <input id="sx-req-note" placeholder="Why you want in"></label>' +
         btn('Send request', 'id="sx-req-send"', true) + '</div>';
-      function setStatus(id, status) {
+      async function setStatus(id, status) {
         var item = items.find(function (i) { return i.id === id; });
         if (!item) return;
-        patchExtra(id, Object.assign({}, dataOf(item), { status: status }))
-          .then(function () { H.toast('Request ' + status); openJoinRequests(); })
-          .catch(fail);
+        try {
+          if (status === 'approved') {
+            await H.api('/api/channels/' + encodeURIComponent(item.room) +
+              '/invite', { method: 'POST', body: { userId: item.ownerId } });
+          }
+          await patchExtra(id, Object.assign({}, dataOf(item),
+            { status: status }));
+          H.toast('Request ' + status);
+          openJoinRequests();
+        } catch (err) { fail(err); }
       }
       box.querySelectorAll('[data-sx-approve]').forEach(function (b) {
         b.onclick = function () { setStatus(b.dataset.sxApprove, 'approved'); };
@@ -2158,6 +2368,7 @@
           draw();
         } catch (err) { fail(err); }
       };
+      if (cfg.afterDraw) cfg.afterDraw(box, items, draw);
     }
     draw();
   }
@@ -2213,24 +2424,164 @@
     });
   }
 
-  // ---- Admin config panels (config only where noted) ----
-  var CONFIG_ONLY = 'Config only. Saved here for your admin setup.';
-  var openSso = simpleExtras('SSO config', 'sso_config', CONFIG_ONLY, [
-    { k: 'provider', label: 'Provider', ph: 'Provider name', req: true },
-    { k: 'issuer', label: 'Issuer URL', wide: true },
-    { k: 'clientId', label: 'Client ID' },
-    { k: 'enabled', label: 'Enabled', type: 'check' }
-  ]);
-  var openScim = simpleExtras('SCIM config', 'scim_config', CONFIG_ONLY, [
-    { k: 'endpoint', label: 'Endpoint URL', wide: true, req: true },
-    { k: 'enabled', label: 'Enabled', type: 'check' },
-    { k: 'note', label: 'Note', wide: true }
-  ]);
-  var openEkm = simpleExtras('Encryption key config', 'ekm_config', CONFIG_ONLY, [
-    { k: 'provider', label: 'Key provider', req: true },
-    { k: 'keyId', label: 'Key ID' },
-    { k: 'enabled', label: 'Enabled', type: 'check' }
-  ]);
+  // ---- Admin: OIDC sign in, SCIM token, key rotation ----
+  function openSsoAdmin(focus) {
+    openTool('SSO and SCIM', function (box) {
+      box.innerHTML =
+        '<div class="panel-section" id="sx-oidc-section">' +
+        '<div class="field-label">OIDC sign in</div>' +
+        '<div id="sx-oidc-status"><p class="panel-note">Loading...</p></div>' +
+        '<div class="sx-form-grid">' +
+        '<label>Provider name <input id="sx-oidc-label" placeholder="Company SSO"></label>' +
+        '<label>Issuer URL <input id="sx-oidc-issuer" placeholder="https://login.example.com"></label>' +
+        '<label>Client ID <input id="sx-oidc-client"></label>' +
+        '<label>Client secret <input id="sx-oidc-secret" type="password" autocomplete="new-password"></label>' +
+        '<label>Redirect URI <input id="sx-oidc-redirect" placeholder="' +
+        esc(location.origin + '/api/auth/oidc/callback') + '"></label>' +
+        '<label>Scopes <input id="sx-oidc-scopes" placeholder="openid profile email"></label>' +
+        '</div>' +
+        '<label class="check-row"><input type="checkbox" id="sx-oidc-enabled"> ' +
+        'OIDC sign in on</label>' +
+        btn('Save OIDC settings', 'id="sx-oidc-save"', true) + '</div>' +
+        '<div class="panel-section" id="sx-scim-section">' +
+        '<div class="field-label">SCIM provisioning</div>' +
+        '<div id="sx-scim-status"><p class="panel-note">Loading...</p></div>' +
+        '<div id="sx-scim-token-out"></div>' +
+        '<div class="modal-actions" style="justify-content:flex-start;flex-wrap:wrap">' +
+        btn('Generate SCIM token', 'id="sx-scim-generate"', true) +
+        btn('Revoke SCIM token', 'id="sx-scim-revoke"') + '</div>' +
+        note('Give the token to your identity provider as a bearer token. ' +
+          'It is shown once when generated.') + '</div>' +
+        '<div class="panel-section" id="sx-key-section">' +
+        '<div class="field-label">Encryption key rotation</div>' +
+        note('Set a new server encryption key. Keep it somewhere safe. ' +
+          'Losing it can lock encrypted data.') +
+        '<div class="sx-form-grid">' +
+        '<label>New key <input id="sx-key-new" type="password" autocomplete="new-password"></label>' +
+        '<label>New key again <input id="sx-key-again" type="password" autocomplete="new-password"></label>' +
+        '</div>' +
+        btn('Rotate key', 'id="sx-key-rotate"', true) + '</div>';
+      function field(id) { return box.querySelector(id); }
+      async function loadOidc() {
+        var out = field('#sx-oidc-status');
+        try {
+          var d = await H.api('/api/admin/oidc');
+          var cfg = (d && d.oidc) || d || {};
+          field('#sx-oidc-label').value =
+            cfg.label || cfg.providerName || cfg.provider || cfg.name || '';
+          field('#sx-oidc-issuer').value = cfg.issuer || cfg.issuerUrl || '';
+          field('#sx-oidc-client').value = cfg.clientId || '';
+          field('#sx-oidc-secret').value = '';
+          field('#sx-oidc-secret').placeholder = cfg.secretSet || cfg.hasSecret
+            ? 'Saved. Leave blank to keep it' : 'Client secret';
+          field('#sx-oidc-redirect').value =
+            cfg.redirectUri || cfg.redirectUrl || '';
+          field('#sx-oidc-scopes').value = Array.isArray(cfg.scopes)
+            ? cfg.scopes.join(' ') : (cfg.scopes || cfg.scope || '');
+          field('#sx-oidc-enabled').checked = !!cfg.enabled;
+          out.innerHTML = note(cfg.enabled
+            ? 'OIDC sign in is on. The login screen shows the SSO button.'
+            : 'OIDC sign in is off.');
+        } catch (err) {
+          out.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>';
+        }
+      }
+      async function loadScim() {
+        var out = field('#sx-scim-status');
+        try {
+          var d = await H.api('/api/admin/scim-token');
+          var st = (d && d.scim) || d || {};
+          var has = !!(st.hasToken || st.tokenSet || st.active || st.enabled);
+          out.innerHTML = note(has
+            ? 'A SCIM token is active' +
+              (st.createdAt ? ' since ' + when(st.createdAt) : '') +
+              '. Generating a new one replaces it.'
+            : 'No SCIM token yet.');
+          field('#sx-scim-revoke').disabled = !has;
+        } catch (err) {
+          out.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>';
+          field('#sx-scim-revoke').disabled = true;
+        }
+      }
+      field('#sx-oidc-save').onclick = async function () {
+        var body = {
+          enabled: field('#sx-oidc-enabled').checked,
+          label: field('#sx-oidc-label').value.trim(),
+          providerName: field('#sx-oidc-label').value.trim(),
+          issuer: field('#sx-oidc-issuer').value.trim(),
+          clientId: field('#sx-oidc-client').value.trim(),
+          redirectUri: field('#sx-oidc-redirect').value.trim(),
+          scopes: field('#sx-oidc-scopes').value.trim()
+        };
+        var secret = field('#sx-oidc-secret').value;
+        if (secret) body.clientSecret = secret;
+        if (body.enabled && (!body.issuer || !body.clientId)) {
+          H.toast('Issuer URL and client ID are needed to turn OIDC on.');
+          return;
+        }
+        try {
+          await H.api('/api/admin/oidc', { method: 'POST', body: body });
+          field('#sx-oidc-secret').value = '';
+          H.toast('OIDC settings saved');
+          loadOidc();
+          if (H.loadOidc) H.loadOidc();
+        } catch (err) { fail(err); }
+      };
+      field('#sx-scim-generate').onclick = async function () {
+        try {
+          var d = await H.api('/api/admin/scim-token',
+            { method: 'POST', body: {} });
+          var token = d && (d.token || (d.scim && d.scim.token));
+          if (!token) {
+            H.toast('Server did not return a token.');
+            return;
+          }
+          var out = field('#sx-scim-token-out');
+          out.innerHTML = '';
+          showOnce(out, 'Copy this SCIM token now. It is shown once.', token);
+          H.toast('SCIM token generated');
+          loadScim();
+        } catch (err) { fail(err); }
+      };
+      field('#sx-scim-revoke').onclick = async function () {
+        if (!window.confirm('Revoke the SCIM token? Provisioning will stop.')) {
+          return;
+        }
+        try {
+          await H.api('/api/admin/scim-token', { method: 'DELETE' });
+          field('#sx-scim-token-out').innerHTML = '';
+          H.toast('SCIM token revoked');
+          loadScim();
+        } catch (err) { fail(err); }
+      };
+      field('#sx-key-rotate').onclick = async function () {
+        var newKey = field('#sx-key-new').value;
+        if (!newKey) { H.toast('Write the new key first.'); return; }
+        if (newKey !== field('#sx-key-again').value) {
+          H.toast('The two keys do not match.');
+          return;
+        }
+        if (!window.confirm('Rotate the encryption key now?')) return;
+        try {
+          await H.api('/api/admin/key-rotation',
+            { method: 'POST', body: { newKey: newKey } });
+          field('#sx-key-new').value = '';
+          field('#sx-key-again').value = '';
+          H.toast('Key rotated');
+        } catch (err) { fail(err); }
+      };
+      loadOidc();
+      loadScim();
+      if (focus) {
+        var target = field('#sx-' + focus + '-section');
+        if (target) {
+          setTimeout(function () {
+            target.scrollIntoView({ block: 'start' });
+          }, 60);
+        }
+      }
+    });
+  }
   var openDomain = simpleExtras('Domain settings', 'domain_setting',
     'Domains allowed to sign up.', [
       { k: 'domain', label: 'Domain', ph: 'example.com', req: true },
@@ -2384,7 +2735,7 @@
   function openAppDirectory() {
     openTool('App directory', async function (box) {
       var apps = [];
-      try { apps = await extras('bot_app'); } catch (e) {}
+      try { apps = await extras('bot_app'); } catch (e) { fail(e); }
       var hooks = [];
       try { hooks = await extras('outgoing_webhook'); } catch (e) {}
       box.innerHTML = note('Apps and webhooks set up in this workspace.') +
@@ -2426,8 +2777,8 @@
       if (tab === 'profile') {
         var fields = [];
         var mine = [];
-        try { fields = await extras('custom_profile_field'); } catch (e) {}
-        try { mine = await extras('profile_extra'); } catch (e) {}
+        try { fields = await extras('custom_profile_field'); } catch (e) { fail(e); }
+        try { mine = await extras('profile_extra'); } catch (e) { fail(e); }
         var myExtra = mine[0] ? dataOf(mine[0]) : {};
         out.innerHTML = note('Extra profile details. Admins define fields, everyone fills in their own.') +
           '<div class="field-label">Your details</div>' +
@@ -2486,7 +2837,7 @@
         });
       } else if (tab === 'org') {
         var charts = [];
-        try { charts = await extras('org_chart'); } catch (e) {}
+        try { charts = await extras('org_chart'); } catch (e) { fail(e); }
         out.innerHTML = note('Who reports to who.') +
           (charts.length ? charts.map(function (c) {
             var d = dataOf(c);
@@ -2528,10 +2879,9 @@
           sub: function (item, d) {
             return (d.emoji || '') + ' ' +
               (d.minutes ? 'clears after ' + d.minutes + ' min' : 'stays until changed');
-          }
+          },
+          afterDraw: function () { addStatusApplyButtons(out); }
         });
-        // Apply buttons are added under the list once it draws.
-        setTimeout(function () { addStatusApplyButtons(out); }, 350);
       } else if (tab === 'notify') {
         out.innerHTML = '<div id="sx-notify-schedule"></div>' +
           '<div id="sx-notify-digest"></div><div id="sx-notify-push"></div>' +
@@ -2578,7 +2928,7 @@
         desktop.querySelector('#sx-desktop-on').onchange = function (e) {
           lsSet('hacko-sx-desktop-notify', !!e.target.checked);
           createExtra('desktop_notification', null, null,
-            { enabled: !!e.target.checked }).catch(function () {});
+            { enabled: !!e.target.checked }).catch(fail);
         };
         desktop.querySelector('#sx-desktop-ask').onclick = function () {
           if (!('Notification' in window)) {
@@ -2604,9 +2954,9 @@
             { k: 'name', label: 'Device name', req: true },
             { k: 'kind', label: 'Kind', type: 'select',
               options: ['Computer', 'Phone', 'Tablet', 'Other'] }
-          ]
-        });
-        setTimeout(function () {
+          ],
+          afterDraw: function () {
+          if (out.querySelector('#sx-device-this')) return;
           var div = document.createElement('div');
           div.className = 'panel-section';
           div.innerHTML = btn('Register this device', 'id="sx-device-this"', true) +
@@ -2622,10 +2972,11 @@
               openProfileExtras('devices');
             } catch (err) { fail(err); }
           };
-        }, 350);
+          }
+        });
       } else if (tab === 'onboarding') {
         var items = [];
-        try { items = await extras('onboarding'); } catch (e) {}
+        try { items = await extras('onboarding'); } catch (e) { fail(e); }
         var mine2 = items[0];
         var done = mine2 ? dataOf(mine2) : {};
         var steps = [
@@ -2657,8 +3008,8 @@
       } else {
         var focusItems = [];
         var accessItems = [];
-        try { focusItems = await extras('focus_setting'); } catch (e) {}
-        try { accessItems = await extras('accessibility_setting'); } catch (e) {}
+        try { focusItems = await extras('focus_setting'); } catch (e) { fail(e); }
+        try { accessItems = await extras('accessibility_setting'); } catch (e) { fail(e); }
         var f = focusItems[0] ? dataOf(focusItems[0]) : {};
         var a = accessItems[0] ? dataOf(accessItems[0]) : {};
         out.innerHTML = note('Focus and accessibility. Changes apply straight away.') +
@@ -2699,7 +3050,7 @@
             else await createExtra('accessibility_setting', null, null, accessData);
             if (focusData.dnd) {
               await H.api('/api/presence',
-                { method: 'POST', body: { presence: 'dnd' } }).catch(function () {});
+                { method: 'POST', body: { presence: 'dnd' } }).catch(fail);
             }
             H.toast('Saved and applied');
           } catch (err) { fail(err); }
@@ -2711,6 +3062,7 @@
   function addStatusApplyButtons(out) {
     extras('status_preset').then(function (items) {
       if (!items.length || !document.body.contains(out)) return;
+      if (out.querySelector('[data-sx-status]')) return;
       var div = document.createElement('div');
       div.className = 'panel-section';
       div.innerHTML = '<div class="field-label">Use a preset</div>' +
@@ -2757,32 +3109,334 @@
     lsSet('hacko-sx-accessibility', a);
   }
 
+  // ---- Sidebar sections: regroup the real channel list ----
+  var sidebarData = { sections: [], links: [], prefs: [], loaded: false,
+    loading: null, forUser: null };
+  function sortedSections() {
+    return sidebarData.sections.slice().sort(function (a, b) {
+      return (Number(dataOf(a).order) || 0) - (Number(dataOf(b).order) || 0) ||
+        String(dataOf(a).name || '').localeCompare(String(dataOf(b).name || ''));
+    });
+  }
+  function linksForChannel(channelId) {
+    return sidebarData.links.filter(function (l) {
+      return dataOf(l).channelId === channelId;
+    });
+  }
+  function linkForChannel(channelId) {
+    var links = linksForChannel(channelId);
+    if (!links.length) return null;
+    return links.slice().sort(function (a, b) {
+      return (b.updated || b.created || 0) - (a.updated || a.created || 0);
+    })[0];
+  }
+  function sectionIdForChannel(channelId) {
+    var link = linkForChannel(channelId);
+    var id = link ? dataOf(link).sectionId : '';
+    return sidebarData.sections.some(function (s) { return s.id === id; })
+      ? id : '';
+  }
+  function channelsInSection(sectionId) {
+    return state.channels.filter(function (c) {
+      return sectionIdForChannel(c.id) === sectionId;
+    }).sort(function (a, b) {
+      var la = linkForChannel(a.id);
+      var lb = linkForChannel(b.id);
+      var oa = la ? Number(dataOf(la).order) : 9999;
+      var ob = lb ? Number(dataOf(lb).order) : 9999;
+      if (isNaN(oa)) oa = 9999;
+      if (isNaN(ob)) ob = 9999;
+      return oa - ob || a.name.localeCompare(b.name);
+    });
+  }
+  function applyMainCollapse() {
+    ['channels', 'dms'].forEach(function (key) {
+      var pref = sidebarData.prefs.find(function (p) {
+        return dataOf(p).key === key;
+      });
+      var sectionEl = $(key + '-section');
+      var toggle = $(key + '-toggle');
+      if (pref && sectionEl) {
+        sectionEl.classList.toggle('collapsed', !!dataOf(pref).collapsed);
+      }
+      if (toggle && !toggle.dataset.sxPersist) {
+        toggle.dataset.sxPersist = '1';
+        toggle.addEventListener('click', function () {
+          // Runs after the app toggle handler, so the class is final.
+          var collapsed = sectionEl.classList.contains('collapsed');
+          var existing = sidebarData.prefs.find(function (p) {
+            return dataOf(p).key === key;
+          });
+          var save = existing
+            ? patchExtra(existing.id,
+                Object.assign({}, dataOf(existing), { collapsed: collapsed }))
+            : createExtra('sidebar_pref', null, null,
+                { key: key, collapsed: collapsed });
+          save.then(function (resp) {
+            var item = resp && (resp.item || resp);
+            if (!existing && item && item.id) {
+              sidebarData.prefs.push({ id: item.id,
+                data: { key: key, collapsed: collapsed } });
+            } else if (existing) {
+              existing.data = Object.assign({}, dataOf(existing),
+                { collapsed: collapsed });
+            }
+          }).catch(function (err) {
+            sectionEl.classList.toggle('collapsed', !collapsed);
+            fail(err);
+          });
+        });
+      }
+    });
+  }
+  function loadSidebarData(force) {
+    if (!state.me) return Promise.resolve(sidebarData);
+    if (sidebarData.forUser !== state.me.id) {
+      sidebarData = { sections: [], links: [], prefs: [], loaded: false,
+        loading: null, forUser: state.me.id };
+    }
+    if (sidebarData.loading && !force) return sidebarData.loading;
+    if (sidebarData.loaded && !force) return Promise.resolve(sidebarData);
+    sidebarData.loading = Promise.all([
+      extras('sidebar_section'),
+      extras('section_channel'),
+      extras('sidebar_pref')
+    ]).then(function (parts) {
+      sidebarData.sections = parts[0];
+      sidebarData.links = parts[1];
+      sidebarData.prefs = parts[2];
+      sidebarData.loaded = true;
+      sidebarData.loading = null;
+      applyMainCollapse();
+      return sidebarData;
+    }).catch(function (err) {
+      sidebarData.loading = null;
+      throw err;
+    });
+    return sidebarData.loading;
+  }
+  H.reloadSidebarSections = function () {
+    return loadSidebarData(true).then(function () { H.renderSidebar(); });
+  };
+  async function persistChannelMove(channelId, targetSectionId, orderedIds) {
+    for (var i = 0; i < orderedIds.length; i++) {
+      var id = orderedIds[i];
+      var existing = linksForChannel(id).filter(function (l) {
+        return String(l.id).indexOf('tmp-') !== 0;
+      });
+      sidebarData.links = sidebarData.links.filter(function (l) {
+        return !(dataOf(l).channelId === id &&
+          String(l.id).indexOf('tmp-') === 0);
+      });
+      if (!targetSectionId) {
+        for (var d = 0; d < existing.length; d++) {
+          await deleteExtra(existing[d].id);
+        }
+        sidebarData.links = sidebarData.links.filter(function (l) {
+          return dataOf(l).channelId !== id;
+        });
+        continue;
+      }
+      var data = { sectionId: targetSectionId, channelId: id, order: i };
+      if (existing.length) {
+        await patchExtra(existing[0].id,
+          Object.assign({}, dataOf(existing[0]), data));
+        existing[0].data = Object.assign({}, dataOf(existing[0]), data);
+        for (var x = 1; x < existing.length; x++) {
+          await deleteExtra(existing[x].id);
+          sidebarData.links = sidebarData.links.filter(function (l) {
+            return l.id !== existing[x].id;
+          });
+        }
+      } else {
+        var resp = await createExtra('section_channel', null, null, data);
+        var item = resp && (resp.item || resp);
+        sidebarData.links.push({ id: (item && item.id) || ('tmp-' + id),
+          data: data });
+      }
+    }
+  }
+  async function moveChannel(channelId, targetSectionId, beforeChannelId) {
+    var sourceSectionId = sectionIdForChannel(channelId);
+    var targetIds = channelsInSection(targetSectionId)
+      .map(function (c) { return c.id; })
+      .filter(function (id) { return id !== channelId; });
+    var at = beforeChannelId ? targetIds.indexOf(beforeChannelId) : -1;
+    if (at < 0) targetIds.push(channelId);
+    else targetIds.splice(at, 0, channelId);
+    // Optimistic local move, rolled back from the server on error.
+    var link = linkForChannel(channelId);
+    if (link) {
+      link.data = Object.assign({}, dataOf(link),
+        { sectionId: targetSectionId, order: targetIds.indexOf(channelId) });
+    } else if (targetSectionId) {
+      sidebarData.links.push({ id: 'tmp-' + channelId, data: {
+        sectionId: targetSectionId, channelId: channelId,
+        order: targetIds.indexOf(channelId) } });
+    }
+    targetIds.forEach(function (id, i) {
+      var l = linkForChannel(id);
+      if (l) l.data = Object.assign({}, dataOf(l), { order: i });
+    });
+    H.renderSidebar();
+    try {
+      await persistChannelMove(channelId, targetSectionId, targetIds);
+      if (sourceSectionId !== targetSectionId && sourceSectionId) {
+        var sourceIds = channelsInSection(sourceSectionId)
+          .map(function (c) { return c.id; });
+        await persistChannelMove(channelId, sourceSectionId, sourceIds);
+      }
+      H.toast('Channel moved');
+      await loadSidebarData(true);
+      H.renderSidebar();
+    } catch (err) {
+      fail(err);
+      try { await loadSidebarData(true); } catch (e) {}
+      H.renderSidebar();
+    }
+  }
+  var dragChannelId = null;
+  function regroupSidebar() {
+    var list = $('channel-list');
+    if (!list || !state.me || !sidebarData.sections.length) return;
+    var filterEl = $('sidebar-filter');
+    var filtering = !!(filterEl && filterEl.value.trim());
+    var byId = {};
+    Array.from(list.querySelectorAll('li[data-channel-id]')).forEach(function (li) {
+      if (!byId[li.dataset.channelId]) byId[li.dataset.channelId] = li;
+    });
+    var groups = sortedSections().map(function (s) {
+      return { id: s.id, name: dataOf(s).name || 'Section',
+        collapsed: !!dataOf(s).collapsed, section: s };
+    });
+    groups.push({ id: '', name: 'Channels', collapsed: false, section: null });
+    list.innerHTML = '';
+    groups.forEach(function (group) {
+      var ordered = channelsInSection(group.id)
+        .filter(function (c) { return byId[c.id]; });
+      // Channels the main render placed but state order missed (filtering).
+      if (!ordered.length && group.id) {
+        ordered = Object.keys(byId).filter(function (id) {
+          return sectionIdForChannel(id) === group.id;
+        }).map(function (id) { return H.channelById(id) || { id: id }; });
+      }
+      if (filtering && !ordered.length) return;
+      if (!group.id && !ordered.length) return;
+      var head = document.createElement('li');
+      head.className = 'room-group sx-section-head' +
+        (group.collapsed && !filtering ? ' collapsed' : '');
+      head.dataset.sectionId = group.id;
+      var toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'sx-section-toggle';
+      toggle.innerHTML = '<span class="chevron">&#9662;</span> ' +
+        esc(group.name) + (ordered.length ? ' (' + ordered.length + ')' : '');
+      toggle.onclick = function () {
+        if (!group.section) return;
+        var next = !dataOf(group.section).collapsed;
+        group.section.data = Object.assign({}, dataOf(group.section),
+          { collapsed: next });
+        H.renderSidebar();
+        patchExtra(group.section.id, group.section.data).catch(function (err) {
+          group.section.data = Object.assign({}, dataOf(group.section),
+            { collapsed: !next });
+          H.renderSidebar();
+          fail(err);
+        });
+      };
+      head.appendChild(toggle);
+      head.addEventListener('dragover', function (e) {
+        if (!dragChannelId || filtering) return;
+        e.preventDefault();
+        head.classList.add('drag-over');
+      });
+      head.addEventListener('dragleave', function () {
+        head.classList.remove('drag-over');
+      });
+      head.addEventListener('drop', function (e) {
+        e.preventDefault();
+        head.classList.remove('drag-over');
+        if (dragChannelId && !filtering) {
+          moveChannel(dragChannelId, group.id, null);
+        }
+        dragChannelId = null;
+      });
+      list.appendChild(head);
+      ordered.forEach(function (channel) {
+        var li = byId[channel.id];
+        if (!li) return;
+        li.dataset.sectionId = group.id;
+        li.draggable = !filtering;
+        li.title = (li.title || '') + ' Drag to move section.';
+        li.classList.toggle('hidden', group.collapsed && !filtering);
+        li.addEventListener('dragstart', function (e) {
+          dragChannelId = channel.id;
+          li.classList.add('dragging');
+          if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = 'move';
+            try { e.dataTransfer.setData('text/plain', channel.id); } catch (err) {}
+          }
+        });
+        li.addEventListener('dragend', function () {
+          li.classList.remove('dragging');
+          dragChannelId = null;
+        });
+        li.addEventListener('dragover', function (e) {
+          if (!dragChannelId || dragChannelId === channel.id || filtering) return;
+          e.preventDefault();
+          li.classList.add('drag-over');
+        });
+        li.addEventListener('dragleave', function () {
+          li.classList.remove('drag-over');
+        });
+        li.addEventListener('drop', function (e) {
+          e.preventDefault();
+          li.classList.remove('drag-over');
+          if (!dragChannelId || dragChannelId === channel.id || filtering) return;
+          var rect = li.getBoundingClientRect();
+          var after = e.clientY > rect.top + rect.height / 2;
+          var siblings = channelsInSection(group.id)
+            .map(function (c) { return c.id; })
+            .filter(function (id) { return id !== dragChannelId; });
+          var idx = siblings.indexOf(channel.id);
+          var beforeId = after ? (siblings[idx + 1] || null) : channel.id;
+          moveChannel(dragChannelId, group.id, beforeId);
+          dragChannelId = null;
+        });
+        list.appendChild(li);
+      });
+    });
+  }
   // ---- Sidebar sections ----
   function openSidebarSections() {
     openTool('Sidebar sections', async function (box) {
-      var sections = [];
-      var links = [];
-      try { sections = await extras('sidebar_section'); } catch (e) {}
-      try { links = await extras('section_channel'); } catch (e) {}
-      sections.sort(function (a, b) {
-        return (Number(dataOf(a).order) || 0) - (Number(dataOf(b).order) || 0);
-      });
+      try {
+        await loadSidebarData(true);
+      } catch (err) {
+        box.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>';
+        return;
+      }
       function draw() {
-        box.innerHTML = note('Group channels into your own sections. Drag a section to reorder. Starred channels keep their own section.') +
+        var sections = sortedSections();
+        box.innerHTML = note('Group channels into your own sections. The sidebar ' +
+          'regroups straight away. Drag channels in the sidebar to move or ' +
+          'reorder them. Drag a section here to reorder sections.') +
           '<div id="sx-sections">' +
           (sections.length ? sections.map(function (s) {
-            var mine = links.filter(function (l) {
-              return dataOf(l).sectionId === s.id;
-            });
+            var mine = channelsInSection(s.id);
             return '<div class="list-row sx-drag-row" draggable="true" data-sx-section="' +
               esc(s.id) + '"><div class="list-row-main">' +
               '<div class="list-row-title">' + esc(dataOf(s).name || 'Section') +
+              (dataOf(s).collapsed ? ' (collapsed)' : '') +
               '</div><div class="list-row-sub">' +
-              esc(mine.map(function (l) {
-                return channelName(dataOf(l).channelId);
-              }).join(', ') || 'No channels yet') + '</div></div>' +
+              esc(mine.map(function (c) { return '#' + c.name; }).join(', ') ||
+                'No channels yet') + '</div></div>' +
               '<div class="sx-row-actions">' +
-              btn('Delete', 'data-sx-sec-del="' + esc(s.id) + '"') + '</div></div>';
+              btn(dataOf(s).collapsed ? 'Expand' : 'Collapse',
+                'data-sx-sec-collapse="' + esc(s.id) + '"') +
+              btn('Rename', 'data-sx-sec-rename="' + esc(s.id) + '"') +
+              btn('Delete', 'data-sx-sec-del="' + esc(s.id) + '"') +
+              '</div></div>';
           }).join('') : empty('No sections yet.')) + '</div>' +
           '<div class="inline-row"><input id="sx-sec-name" placeholder="Section name">' +
           btn('Add section', 'id="sx-sec-add"', true) + '</div>' +
@@ -2791,36 +3445,75 @@
           '<label>Channel <select id="sx-sec-channel">' + channelOptions('', false) +
           '</select></label>' +
           '<label>Section <select id="sx-sec-pick">' +
+          '<option value="">Channels (no section)</option>' +
           sections.map(function (s) {
             return '<option value="' + esc(s.id) + '">' +
               esc(dataOf(s).name || 'Section') + '</option>';
           }).join('') + '</select></label></div>' +
           btn('Assign channel', 'id="sx-sec-assign"', true) + '</div>';
+        async function refresh() {
+          await loadSidebarData(true);
+          H.renderSidebar();
+          draw();
+        }
         box.querySelector('#sx-sec-add').onclick = async function () {
           var name = box.querySelector('#sx-sec-name').value.trim();
-          if (!name) return;
+          if (!name) { H.toast('Name the section first.'); return; }
           try {
             await createExtra('sidebar_section', null, null,
-              { name: name, order: sections.length });
-            openSidebarSections();
+              { name: name, order: sections.length, collapsed: false });
+            await refresh();
           } catch (err) { fail(err); }
         };
         box.querySelectorAll('[data-sx-sec-del]').forEach(function (b) {
           b.onclick = async function () {
-            try { await deleteExtra(b.dataset.sxSecDel); openSidebarSections(); }
-            catch (err) { fail(err); }
+            try {
+              var links = sidebarData.links.filter(function (l) {
+                return dataOf(l).sectionId === b.dataset.sxSecDel;
+              });
+              for (var i = 0; i < links.length; i++) {
+                await deleteExtra(links[i].id);
+              }
+              await deleteExtra(b.dataset.sxSecDel);
+              await refresh();
+            } catch (err) { fail(err); }
+          };
+        });
+        box.querySelectorAll('[data-sx-sec-collapse]').forEach(function (b) {
+          b.onclick = async function () {
+            var sec = sections.find(function (x) {
+              return x.id === b.dataset.sxSecCollapse;
+            });
+            if (!sec) return;
+            try {
+              await patchExtra(sec.id, Object.assign({}, dataOf(sec),
+                { collapsed: !dataOf(sec).collapsed }));
+              await refresh();
+            } catch (err) { fail(err); }
+          };
+        });
+        box.querySelectorAll('[data-sx-sec-rename]').forEach(function (b) {
+          b.onclick = async function () {
+            var sec = sections.find(function (x) {
+              return x.id === b.dataset.sxSecRename;
+            });
+            if (!sec) return;
+            var name = window.prompt('Section name', dataOf(sec).name || '');
+            if (!name || !name.trim()) return;
+            try {
+              await patchExtra(sec.id, Object.assign({}, dataOf(sec),
+                { name: name.trim() }));
+              await refresh();
+            } catch (err) { fail(err); }
           };
         });
         box.querySelector('#sx-sec-assign').onclick = async function () {
           var sectionId = box.querySelector('#sx-sec-pick').value;
-          if (!sectionId) { H.toast('Add a section first.'); return; }
+          var channelId = box.querySelector('#sx-sec-channel').value;
+          if (!channelId) { H.toast('Pick a channel first.'); return; }
           try {
-            await createExtra('section_channel', null, null, {
-              sectionId: sectionId,
-              channelId: box.querySelector('#sx-sec-channel').value
-            });
-            H.toast('Channel assigned');
-            openSidebarSections();
+            await moveChannel(channelId, sectionId, null);
+            draw();
           } catch (err) { fail(err); }
         };
         var dragId = null;
@@ -2850,12 +3543,13 @@
                   Object.assign({}, dataOf(sec), { order: i }));
               }
               H.toast('Sections reordered');
-              openSidebarSections();
+              await refresh();
             } catch (err) { fail(err); }
           });
         });
       }
       draw();
+      H.renderSidebar();
     });
   }
 
@@ -2919,7 +3613,7 @@
         var fd = await H.api('/api/files?room=' +
           encodeURIComponent(state.room || ''));
         files = H.listFrom(fd, ['files', 'items']);
-      } catch (e) {}
+      } catch (e) { fail(e); }
       var filePick = '<label>File <select id="sx-file-pick">' +
         (files.length ? files.map(function (f) {
           return '<option value="' + esc(f.id) + '">' + esc(f.name || f.id) +
@@ -2946,7 +3640,7 @@
       var kind = { comments: 'file_comment', versions: 'file_version',
         share: 'file_share' }[tab];
       var items = [];
-      try { items = await extras(kind, state.room); } catch (e) {}
+      try { items = await extras(kind, state.room); } catch (e) { fail(e); }
       var extraFields = {
         comments: '<label class="sx-wide">Comment <textarea id="sx-file-text" rows="3"></textarea></label>',
         versions: '<label>Version label <input id="sx-file-text" placeholder="v2"></label>' +
@@ -3016,7 +3710,7 @@
       if (tab === 'history' || tab === 'missed') {
         var kind = tab === 'history' ? 'call_history' : 'missed_call';
         var items = [];
-        try { items = await extras(kind); } catch (e) {}
+        try { items = await extras(kind); } catch (e) { fail(e); }
         out.innerHTML = note(tab === 'history'
           ? 'Calls you have been in.' : 'Calls you missed.') +
           (items.length ? items.map(function (item) {
@@ -3066,11 +3760,17 @@
                   '" data-sx-device-kind="' + esc(d.kind) + '"'));
             }).join('') : empty('No devices found.');
             list.querySelectorAll('[data-sx-device]').forEach(function (b) {
-              b.onclick = function () {
+              b.onclick = async function () {
                 var prefs = lsGet('hacko-sx-call-devices', {});
                 prefs[b.dataset.sxDeviceKind] = b.dataset.sxDevice;
                 lsSet('hacko-sx-call-devices', prefs);
-                H.toast('Device saved for calls');
+                try {
+                  await createExtra('call_device', null, null, {
+                    kind: b.dataset.sxDeviceKind,
+                    deviceId: b.dataset.sxDevice
+                  });
+                  H.toast('Device saved for calls');
+                } catch (err) { fail(err); }
               };
             });
           } catch (err) {
@@ -3090,6 +3790,9 @@
           btn('Picture in picture', 'id="sx-pip"') + '</div>' +
           '<div id="sx-call-signal-out"></div>';
         function signal(kind, data) {
+          if (!H.inCall || !H.inCall()) {
+            return Promise.reject(new Error('Join a call or huddle first.'));
+          }
           var body = { kind: kind, room: state.room, data: data || {} };
           return H.api('/api/call/signal', { method: 'POST', body: body });
         }
@@ -3119,7 +3822,7 @@
         };
       } else {
         var items2 = [];
-        try { items2 = await extras('focus_setting'); } catch (e) {}
+        try { items2 = await extras('focus_setting'); } catch (e) { fail(e); }
         var cur = items2[0] ? dataOf(items2[0]) : {};
         out.innerHTML = note('Call quality settings, saved with your focus settings.') +
           '<label class="check-row"><input type="checkbox" id="sx-call-noise"' +
@@ -3251,11 +3954,28 @@
                 }).join(' - '), '');
             }).join('') : empty('No reactions in this room yet. Hover a reaction to see names.');
           } else if (kind === 'collapse') {
-            out.innerHTML = note('Messages over about 900 characters fold up with a ' +
-              'Show more button. It happens on its own in the message list.');
+            var longMsg = (state.messages || []).slice().reverse()
+              .find(function (x) { return (x.text || '').length > 900; });
+            if (!longMsg) {
+              out.innerHTML = empty('No long messages in this room yet. ' +
+                'Messages over about 900 characters fold up with Show more.');
+            } else {
+              H.closeOverlays();
+              await H.gotoMessage(longMsg);
+              H.toast('Long message. Use Show more or Show less on it. ' +
+                'Your choice is saved.');
+            }
           } else if (kind === 'also-send') {
-            out.innerHTML = note('Open a thread and tick "Also send to channel" ' +
-              'under the reply box. Your reply then posts in the channel too.');
+            var alsoBox = document.getElementById('sx-thread-also');
+            if (state.threadParent && alsoBox) {
+              alsoBox.checked = true;
+              H.closeOverlays();
+              $('thread-input').focus();
+              H.toast('Also send to channel is on for this thread reply.');
+            } else {
+              out.innerHTML = note('Open a thread first, then use this. ' +
+                'It ticks "Also send to channel" under the reply box.');
+            }
           }
         };
       });
@@ -3325,9 +4045,9 @@
     tool('Admin', 'Workspace data retention', 'Workspace keeping rules', openDataRetention),
     tool('Admin', 'Moderation rules', 'Channel mod rules', openModerationRules),
     tool('Admin', 'Data loss rules', 'Flag matching messages', openDlpRules),
-    tool('Admin', 'SSO config', 'Config only', openSso),
-    tool('Admin', 'SCIM config', 'Config only', openScim),
-    tool('Admin', 'Encryption key config', 'Config only', openEkm),
+    tool('Admin', 'SSO and SCIM', 'OIDC sign in and SCIM token', function () { openSsoAdmin(); }),
+    tool('Admin', 'SCIM token', 'Generate or revoke the SCIM token', function () { openSsoAdmin('scim'); }),
+    tool('Admin', 'Key rotation', 'Rotate the encryption key', function () { openSsoAdmin('key'); }),
     tool('Admin', 'Session policy', 'Login session rules', openSessionPolicy),
     tool('Admin', 'Password policy', 'Password rules', openPasswordPolicy),
     tool('Admin', 'IP allowlist', 'Allowed IP ranges', openIpAllowlist),
@@ -3484,6 +4204,7 @@
     H.renderSidebar = function () {
       var out = origRenderSidebar.apply(this, arguments);
       injectSidebar();
+      regroupSidebar();
       return out;
     };
   }
@@ -3600,7 +4321,7 @@
           H.api('/api/messages', { method: 'POST',
             body: { room: state.room, text: roomText, parentId: null } })
             .then(function () { H.toast('Also sent to channel'); })
-            .catch(function () {});
+            .catch(fail);
         }, 400);
       }
     }
@@ -3799,6 +4520,39 @@
 
   // ---- Message enhancements: spoilers, checklists, long fold, reaction names ----
   var enhancing = false;
+  var collapsedCache = {};
+  var collapsedCacheOwner = null;
+  var checklistFetched = {};
+  var checklistEndpointMissing = false;
+  function checklistStateMap(source) {
+    if (!source || typeof source !== 'object') return null;
+    var raw = source.checklist != null ? source.checklist
+      : source.checklistState != null ? source.checklistState
+      : source.checks != null ? source.checks
+      : source.states != null ? source.states : null;
+    if (raw == null) return null;
+    var map = {};
+    if (Array.isArray(raw)) {
+      raw.forEach(function (entry, i) {
+        if (entry && typeof entry === 'object') {
+          var idx = entry.index != null ? entry.index : i;
+          map[idx] = !!(entry.checked != null ? entry.checked : entry.done);
+        } else {
+          map[i] = !!entry;
+        }
+      });
+      return map;
+    }
+    if (typeof raw === 'object') {
+      Object.keys(raw).forEach(function (k) {
+        var v = raw[k];
+        map[k] = !!(v && typeof v === 'object'
+          ? (v.checked != null ? v.checked : v.done) : v);
+      });
+      return map;
+    }
+    return null;
+  }
   function enhanceMessages(container) {
     if (!container || enhancing) return;
     enhancing = true;
@@ -3806,7 +4560,13 @@
       container.querySelectorAll('.msg').forEach(function (msgEl) {
         if (msgEl.dataset.sxEnhanced) return;
         msgEl.dataset.sxEnhanced = '1';
-        var m = findStateMessage(msgEl.dataset.id);
+        var m = findStateMessage(msgEl.dataset.id) ||
+          (msgEl.dataset.id ? { id: msgEl.dataset.id } : null);
+        if (state.me && collapsedCacheOwner !== state.me.id) {
+          collapsedCacheOwner = state.me.id;
+          collapsedCache = {};
+          checklistFetched = {};
+        }
         // Reaction names on hover.
         if (m && m.reactions) {
           msgEl.querySelectorAll('.reaction').forEach(function (btnEl) {
@@ -3841,38 +4601,122 @@
           });
           node.parentNode.replaceChild(frag, node);
         });
-        // Checklist items.
+        // Checklist items. State loads from the message payload
+        // (checklist / checklistState), or GET /api/messages/:id/checklist
+        // when the payload has none. Ticks save to the server.
+        var checkItems = [];
         textEl.querySelectorAll('li, p').forEach(function (item) {
           var first = item.firstChild;
           if (!first || first.nodeType !== 3) return;
           var match = first.nodeValue.match(/^\s*\[( |x|X)\]\s*/);
           if (!match) return;
-          first.nodeValue = first.nodeValue.slice(match[0].length);
-          var label = document.createElement('label');
-          label.className = 'sx-check-item' +
-            (match[1].toLowerCase() === 'x' ? ' done' : '');
-          var boxEl = document.createElement('input');
-          boxEl.type = 'checkbox';
-          boxEl.checked = match[1].toLowerCase() === 'x';
-          boxEl.onchange = function () {
-            label.classList.toggle('done', boxEl.checked);
-          };
-          var span = document.createElement('span');
-          while (item.firstChild) span.appendChild(item.firstChild);
-          label.appendChild(boxEl);
-          label.appendChild(span);
-          item.appendChild(label);
+          checkItems.push({ item: item, first: first, match: match });
         });
-        // Fold long messages.
-        if (textEl.textContent.length > 900) {
-          textEl.classList.add('sx-collapsed');
+        if (checkItems.length && m && m.id) {
+          var stateMap = checklistStateMap(m);
+          var boxes = checkItems.map(function (entry, index) {
+            entry.first.nodeValue =
+              entry.first.nodeValue.slice(entry.match[0].length);
+            var label = document.createElement('label');
+            label.className = 'sx-check-item';
+            var boxEl = document.createElement('input');
+            boxEl.type = 'checkbox';
+            var initial = stateMap && index in stateMap
+              ? !!stateMap[index]
+              : entry.match[1].toLowerCase() === 'x';
+            boxEl.checked = initial;
+            label.classList.toggle('done', initial);
+            var span = document.createElement('span');
+            while (entry.item.firstChild) {
+              span.appendChild(entry.item.firstChild);
+            }
+            label.appendChild(boxEl);
+            label.appendChild(span);
+            entry.item.appendChild(label);
+            boxEl.onchange = async function () {
+              var checked = boxEl.checked;
+              boxEl.disabled = true;
+              label.classList.toggle('done', checked);
+              try {
+                var resp = await H.api('/api/messages/' +
+                  encodeURIComponent(m.id) + '/checklist',
+                  { method: 'POST', body: { index: index, checked: checked } });
+                var fresh = checklistStateMap(resp && (resp.message || resp));
+                if (fresh) {
+                  m.checklist = fresh;
+                  boxes.forEach(function (b, i) {
+                    if (i in fresh) {
+                      b.box.checked = !!fresh[i];
+                      b.label.classList.toggle('done', !!fresh[i]);
+                    }
+                  });
+                } else {
+                  if (!m.checklist || typeof m.checklist !== 'object') {
+                    m.checklist = {};
+                  }
+                  if (Array.isArray(m.checklist)) m.checklist[index] = checked;
+                  else m.checklist[index] = checked;
+                }
+              } catch (err) {
+                boxEl.checked = !checked;
+                label.classList.toggle('done', !checked);
+                fail(err);
+              } finally {
+                boxEl.disabled = false;
+              }
+            };
+            return { box: boxEl, label: label };
+          });
+          if (!stateMap && !checklistEndpointMissing &&
+              !checklistFetched[m.id]) {
+            checklistFetched[m.id] = true;
+            H.api('/api/messages/' + encodeURIComponent(m.id) + '/checklist')
+              .then(function (resp) {
+                var fresh = checklistStateMap(resp && (resp.message || resp));
+                if (!fresh) return;
+                m.checklist = fresh;
+                boxes.forEach(function (b, i) {
+                  if (i in fresh && document.body.contains(b.box)) {
+                    b.box.checked = !!fresh[i];
+                    b.label.classList.toggle('done', !!fresh[i]);
+                  }
+                });
+              })
+              .catch(function (err) {
+                // Payload-only servers have no GET here. Ticks still save
+                // through POST, and a POST failure is shown plainly.
+                if (err && err.status === 404) checklistEndpointMissing = true;
+              });
+          }
+        }
+        // Fold long messages. Collapsed state is per user on the server
+        // (message.collapsed in the payload, POST /api/me/collapsed).
+        if (textEl.textContent.length > 900 && m && m.id) {
+          var startCollapsed = m.id in collapsedCache
+            ? collapsedCache[m.id]
+            : (typeof m.collapsed === 'boolean' ? m.collapsed : true);
+          textEl.classList.toggle('sx-collapsed', startCollapsed);
           var more = document.createElement('button');
           more.type = 'button';
           more.className = 'sx-show-more';
-          more.textContent = 'Show more';
-          more.onclick = function () {
-            var collapsed = textEl.classList.toggle('sx-collapsed');
-            more.textContent = collapsed ? 'Show more' : 'Show less';
+          more.textContent = startCollapsed ? 'Show more' : 'Show less';
+          more.onclick = async function () {
+            var next = !textEl.classList.contains('sx-collapsed');
+            textEl.classList.toggle('sx-collapsed', next);
+            more.textContent = next ? 'Show more' : 'Show less';
+            more.disabled = true;
+            try {
+              await H.api('/api/me/collapsed', { method: 'POST',
+                body: { messageId: m.id, collapsed: next } });
+              collapsedCache[m.id] = next;
+              m.collapsed = next;
+            } catch (err) {
+              textEl.classList.toggle('sx-collapsed', !next);
+              more.textContent = next ? 'Show less' : 'Show more';
+              fail(err);
+            } finally {
+              more.disabled = false;
+            }
           };
           textEl.parentNode.insertBefore(more, textEl.nextSibling);
         }
@@ -3911,6 +4755,8 @@
       if (state.me) {
         clearInterval(timer);
         loadAliases();
+        loadSidebarData().then(function () { H.renderSidebar(); })
+          .catch(fail);
         extras('accessibility_setting').then(function (items) {
           if (items[0]) applyAccessibility(dataOf(items[0]));
         }).catch(function () {});
