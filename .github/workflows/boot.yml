@@ -8,6 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - name: Clone Hacko
+        run: git clone --depth 1 https://github.com/Hacko-project/Hacko.git hacko
       - name: Boot Hacko
-        run: bash scripts/boot-actions.sh
+        run: cd hacko && bash scripts/boot-actions.sh
