@@ -1,0 +1,243 @@
+'use strict';
+(function (H) {
+  var state = H.state;
+  var $ = H.$;
+
+  H.applyTheme = function (theme) {
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem('hacko-theme', theme); } catch (e) {}
+    $('theme-light').classList.toggle('active', theme === 'light');
+    $('theme-dark').classList.toggle('active', theme === 'dark');
+    $('theme-btn').innerHTML = theme === 'dark' ? '&#9728;' : '&#9789;';
+  };
+  function initTheme() {
+    var theme = 'light';
+    try {
+      theme = localStorage.getItem('hacko-theme') ||
+        (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    } catch (e) {}
+    H.applyTheme(theme === 'dark' ? 'dark' : 'light');
+  }
+  function toggleTheme() {
+    H.applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  }
+
+  H.showApp = function () {
+    $('auth').classList.add('hidden');
+    $('app').classList.remove('hidden');
+    H.renderProfile();
+    H.renderSidebar();
+    var general = state.channels.find(function (c) {
+      return c.name === 'general' && H.isJoined(c);
+    }) || state.channels.find(function (c) { return H.isJoined(c) && !c.archived; }) ||
+      state.channels.find(function (c) { return H.isJoined(c); });
+    if (general) H.openRoom(general.id, 'channel');
+    else H.renderHeader();
+    H.connectEvents();
+  };
+  H.showAuth = function () {
+    $('app').classList.add('hidden');
+    $('auth').classList.remove('hidden');
+    $('auth-username').focus();
+  };
+
+  function setAuthMode(mode) {
+    state.authMode = mode;
+    var signup = mode === 'signup';
+    $('auth-title').textContent = signup ? 'Create account' : 'Log in to Hacko';
+    $('auth-sub').textContent = signup ? 'Sign up' : 'Log in';
+    $('auth-submit').textContent = signup ? 'Create account' : 'Log in';
+    $('auth-password').autocomplete = signup ? 'new-password' : 'current-password';
+    $('display-name-row').classList.toggle('hidden', !signup);
+    $('auth-switch-text').textContent = signup ? 'Already have an account?' : 'No account?';
+    $('auth-switch-link').textContent = signup ? 'Log in' : 'Sign up';
+    $('auth-error').classList.add('hidden');
+    $('username-error').classList.add('hidden');
+    $('password-error').classList.add('hidden');
+  }
+  function validateAuth() {
+    var username = $('auth-username').value.trim().toLowerCase();
+    var password = $('auth-password').value;
+    var ok = true;
+    var usernameError = $('username-error');
+    if (!/^[a-z0-9_.-]{2,24}$/.test(username)) {
+      usernameError.textContent = 'Use 2 to 24 letters, numbers, dots, dashes or underscores.';
+      usernameError.classList.remove('hidden');
+      ok = false;
+    } else usernameError.classList.add('hidden');
+    var passwordError = $('password-error');
+    if (password.length < 8) {
+      passwordError.textContent = 'Password must be at least 8 characters.';
+      passwordError.classList.remove('hidden');
+      ok = false;
+    } else passwordError.classList.add('hidden');
+    return ok;
+  }
+
+  function init() {
+    initTheme();
+    H.buildEmojiPicker();
+    var isMac = /Mac|iPhone|iPad/.test(navigator.platform || '');
+    $('search-kbd').textContent = isMac ? 'Cmd K' : 'Ctrl K';
+    $('shortcut-search').textContent = isMac ? 'Cmd K' : 'Ctrl K';
+
+    ['channels', 'dms'].forEach(function (section) {
+      var collapsed = false;
+      try { collapsed = localStorage.getItem('hacko-collapse-' + section) === '1'; } catch (e) {}
+      $(section + '-section').classList.toggle('collapsed', collapsed);
+      $(section + '-toggle').addEventListener('click', function () {
+        var el = $(section + '-section');
+        el.classList.toggle('collapsed');
+        try {
+          localStorage.setItem('hacko-collapse-' + section,
+            el.classList.contains('collapsed') ? '1' : '0');
+        } catch (e) {}
+      });
+    });
+    $('sidebar-filter').addEventListener('input', H.renderSidebar);
+
+    $('auth-switch-link').addEventListener('click', function (e) {
+      e.preventDefault();
+      setAuthMode(state.authMode === 'login' ? 'signup' : 'login');
+    });
+    $('show-password').addEventListener('click', function () {
+      var input = $('auth-password');
+      var showing = input.type === 'text';
+      input.type = showing ? 'password' : 'text';
+      $('show-password').textContent = showing ? 'Show' : 'Hide';
+      input.focus();
+    });
+    $('auth-form').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      if (!validateAuth()) return;
+      var submit = $('auth-submit');
+      submit.disabled = true;
+      submit.textContent = state.authMode === 'signup' ? 'Creating account...' : 'Logging in...';
+      try {
+        var data = await H.api(state.authMode === 'signup' ? '/api/signup' : '/api/login', {
+          method: 'POST',
+          body: {
+            username: $('auth-username').value,
+            password: $('auth-password').value,
+            displayName: $('auth-display').value
+          }
+        });
+        H.applyState(data);
+        H.showApp();
+        H.toast('Welcome, ' + state.me.displayName);
+      } catch (err) {
+        var el = $('auth-error');
+        el.textContent = err.message;
+        el.classList.remove('hidden');
+      } finally {
+        submit.disabled = false;
+        submit.textContent = state.authMode === 'signup' ? 'Create account' : 'Log in';
+      }
+    });
+
+    $('logout-btn').addEventListener('click', async function () {
+      try { await H.api('/api/logout', { method: 'POST', body: {} }); } catch (e) {}
+      if (state.events) state.events.close();
+      state.me = null;
+      state.room = null;
+      H.closeOverlays();
+      H.showAuth();
+    });
+
+    $('add-channel-btn').addEventListener('click', H.openCreateChannel);
+    $('add-dm-btn').addEventListener('click', function () {
+      H.openOverlay('dm-modal');
+      $('dm-filter').value = '';
+      H.renderPeopleList();
+      setTimeout(function () { $('dm-filter').focus(); }, 30);
+    });
+    $('dm-filter').addEventListener('input', H.renderPeopleList);
+    $('profile-btn').addEventListener('click', H.openProfile);
+    $('rail-me').addEventListener('click', H.openProfile);
+    $('topbar-avatar').addEventListener('click', H.openProfile);
+    $('theme-btn').addEventListener('click', toggleTheme);
+    $('theme-light').addEventListener('click', function () { H.applyTheme('light'); });
+    $('theme-dark').addEventListener('click', function () { H.applyTheme('dark'); });
+
+    $('pins-btn').addEventListener('click', H.togglePins);
+    $('pins-close').addEventListener('click', function () {
+      state.pinsOpen = false;
+      $('pins-panel').classList.add('hidden');
+    });
+    $('members-btn').addEventListener('click', function () {
+      if (state.roomKind === 'channel') H.openMembers();
+      else if (state.dmUser) H.openUserProfile(state.dmUser.id);
+    });
+    $('channel-settings-btn').addEventListener('click', H.openChannelSettings);
+
+    H.wireModals();
+    $('open-search').addEventListener('click', H.openSearch);
+    $('menu-btn').addEventListener('click', function () {
+      $('sidebar').classList.add('open');
+      $('sidebar-backdrop').classList.remove('hidden');
+    });
+    $('sidebar-close').addEventListener('click', H.closeSidebarMobile);
+    $('sidebar-backdrop').addEventListener('click', H.closeSidebarMobile);
+    $('thread-close').addEventListener('click', H.closeThread);
+    $('messages').addEventListener('click', function (e) { H.handleMessageAction(e, false); });
+    $('thread-messages').addEventListener('click', function (e) { H.handleMessageAction(e, true); });
+    $('messages').addEventListener('scroll', function () {
+      if (H.isNearBottom($('messages'))) $('jump-bottom').classList.add('hidden');
+    });
+    $('jump-bottom').addEventListener('click', function () {
+      H.scrollToBottom($('messages'), true);
+      $('jump-bottom').classList.add('hidden');
+    });
+
+    document.querySelectorAll('[data-format]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        H.applyFormat($('composer-input'), button.dataset.format);
+      });
+    });
+    document.querySelectorAll('[data-thread-format]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        H.applyFormat($('thread-input'), button.dataset.threadFormat);
+      });
+    });
+    $('emoji-btn').addEventListener('click', function (e) {
+      e.stopPropagation();
+      H.showEmojiPicker(e.currentTarget, $('composer-input'), null);
+    });
+    $('thread-emoji-btn').addEventListener('click', function (e) {
+      e.stopPropagation();
+      H.showEmojiPicker(e.currentTarget, $('thread-input'), null);
+    });
+    document.addEventListener('click', function (e) {
+      if (!e.target.closest('#emoji-picker')) H.hideEmojiPicker();
+    });
+    document.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (state.me) H.openSearch();
+      }
+      if (e.key === 'Escape') {
+        var anyOverlay = H.OVERLAYS.some(function (id) {
+          return !$(id).classList.contains('hidden');
+        });
+        if (anyOverlay) H.closeOverlays();
+        else if (state.pinsOpen) {
+          state.pinsOpen = false;
+          $('pins-panel').classList.add('hidden');
+        } else if (state.threadParent) H.closeThread();
+        else H.closeSidebarMobile();
+      }
+    });
+
+    H.wireComposer('composer', 'composer-input', 'send-btn', function () { return null; });
+    H.wireComposer('thread-composer', 'thread-input', 'thread-send-btn',
+      function () { return state.threadParent; });
+    H.wireComposerExtras();
+    H.wireSearch();
+
+    H.api('/api/me')
+      .then(function (data) { H.applyState(data); H.showApp(); })
+      .catch(function () { H.showAuth(); });
+  }
+
+  init();
+})(window.Hacko);

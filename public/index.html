@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hacko</title>
+<meta name="description" content="Hacko, channels, direct messages and threads.">
+<link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/layout.css">
+<link rel="stylesheet" href="/css/messages.css">
+<link rel="stylesheet" href="/css/modals.css">
+</head>
+<body>
+<div id="auth" class="auth hidden">
+  <section class="auth-brand">
+    <div class="brand-lockup">
+      <svg class="logo-mark" viewBox="0 0 48 48" aria-hidden="true"><rect x="2" y="2" width="44" height="44" rx="9" fill="#111111"/><path d="M16 13v22M32 13v22" stroke="#ffffff" stroke-width="5.5" stroke-linecap="square"/><path d="M16 24h16" stroke="#555555" stroke-width="5.5" stroke-linecap="square"/></svg>
+      <span>Hacko</span>
+    </div>
+    <h1>Hacko</h1>
+    <p>Channels, DMs and threads.</p>
+    <ul class="brand-points">
+      <li>Messages, reactions, threads</li>
+      <li>Search with Ctrl K</li>
+      <li>Private DMs</li>
+    </ul>
+  </section>
+  <section class="auth-panel">
+    <form id="auth-form" class="auth-card" novalidate>
+      <h2 id="auth-title">Log in to Hacko</h2>
+      <p class="auth-sub" id="auth-sub">Log in</p>
+      <label>Username
+        <input id="auth-username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+        <span class="field-error hidden" id="username-error"></span>
+      </label>
+      <label id="display-name-row" class="hidden">Display name
+        <input id="auth-display" autocomplete="name" maxlength="40">
+      </label>
+      <label>Password
+        <span class="password-wrap">
+          <input id="auth-password" type="password" autocomplete="current-password" minlength="8" required>
+          <button type="button" class="show-password" id="show-password">Show</button>
+        </span>
+        <span class="field-error hidden" id="password-error"></span>
+      </label>
+      <p id="auth-error" class="error hidden" role="alert"></p>
+      <button type="submit" id="auth-submit" class="btn-primary">Log in</button>
+      <p class="auth-switch"><span id="auth-switch-text">No account?</span> <a href="#" id="auth-switch-link">Sign up</a></p>
+    </form>
+  </section>
+</div>
+
+<div id="app" class="app hidden">
+  <nav class="rail" aria-label="Hacko">
+    <div class="rail-workspace" title="Hacko"><svg class="logo-mark rail-logo" viewBox="0 0 48 48" aria-hidden="true"><rect x="2" y="2" width="44" height="44" rx="9" fill="#111111"/><path d="M16 13v22M32 13v22" stroke="#ffffff" stroke-width="5.5" stroke-linecap="square"/><path d="M16 24h16" stroke="#555555" stroke-width="5.5" stroke-linecap="square"/></svg></div>
+    <button class="rail-btn rail-search" id="open-search" type="button" title="Search (Ctrl K)" aria-label="Search">&#8981;<span class="rail-btn-label">Search</span><kbd id="search-kbd">Ctrl K</kbd></button>
+    <button class="rail-btn" id="theme-btn" type="button" title="Light or dark" aria-label="Light or dark">&#9789;</button>
+    <div class="rail-spacer"></div>
+    <button class="rail-me" id="rail-me" title="Profile" type="button"></button>
+    <button class="topbar-avatar" id="topbar-avatar" title="Profile" aria-hidden="true" tabindex="-1" type="button"></button>
+  </nav>
+  <div class="shell">
+    <div class="sidebar-backdrop hidden" id="sidebar-backdrop"></div>
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-head">
+        <div><div class="workspace-name">Hacko</div><div class="workspace-sub">your workspace</div></div>
+        <button class="icon-btn sidebar-close" id="sidebar-close" title="Close sidebar" type="button">&times;</button>
+      </div>
+      <div class="sidebar-search"><input id="sidebar-filter" type="search" placeholder="Filter" aria-label="Filter"></div>
+      <div class="sidebar-scroll">
+        <section class="sidebar-section" id="views-section"><ul class="room-list" id="view-list"></ul></section>
+        <section class="sidebar-section" id="channels-section">
+          <div class="sidebar-section-head">
+            <button class="section-toggle" id="channels-toggle" type="button"><span class="chevron">&#9662;</span> Channels</button>
+            <button class="icon-btn" id="add-channel-btn" title="Create channel" aria-label="Create channel" type="button">+</button>
+          </div>
+          <ul class="room-list" id="channel-list"></ul>
+          <p class="sidebar-empty hidden" id="channel-empty">No channels match.</p>
+        </section>
+        <section class="sidebar-section" id="dms-section">
+          <div class="sidebar-section-head">
+            <button class="section-toggle" id="dms-toggle" type="button"><span class="chevron">&#9662;</span> Direct messages</button>
+            <button class="icon-btn" id="add-dm-btn" title="New direct message" aria-label="New direct message" type="button">+</button>
+          </div>
+          <ul class="room-list" id="dm-list"></ul>
+          <p class="sidebar-empty hidden" id="dm-empty">No people match.</p>
+        </section>
+      </div>
+      <footer class="profile-footer">
+        <button class="profile-main" id="profile-btn" type="button">
+          <span class="profile-avatar-wrap"><span id="profile-avatar"></span><span class="presence-dot online profile-dot" id="profile-dot"></span></span>
+          <span class="profile-text"><span class="profile-name" id="profile-name"></span><span class="profile-status" id="profile-status">Active</span></span>
+        </button>
+        <button class="icon-btn" id="logout-btn" title="Log out" type="button">Log out</button>
+      </footer>
+    </aside>
+
+    <main class="main" id="main">
+      <header class="main-head">
+        <button class="icon-btn menu-btn" id="menu-btn" title="Open sidebar" aria-label="Open sidebar" type="button">&#9776;</button>
+        <div class="main-title-wrap"><div class="main-title" id="room-title">#general</div><div class="main-topic" id="room-topic"></div></div>
+        <button class="head-btn hidden" id="pins-btn" type="button">Pins</button>
+        <button class="head-btn hidden" id="members-btn" type="button">Members</button>
+        <button class="head-btn hidden" id="channel-settings-btn" type="button">Settings</button>
+        <div class="member-count" id="member-count" title="People in this workspace"></div>
+      </header>
+      <div class="pins-panel hidden" id="pins-panel">
+        <div class="pins-head"><span>Pinned messages</span><button class="icon-btn" id="pins-close" type="button" title="Close pins">&times;</button></div>
+        <div class="pins-list" id="pins-list"></div>
+      </div>
+      <div class="messages-wrap">
+        <div class="messages" id="messages" aria-live="polite"></div>
+        <button class="jump-bottom hidden" id="jump-bottom" type="button">Latest &#8595;</button>
+      </div>
+      <div class="typing" id="typing"></div>
+      <form class="composer" id="composer">
+        <div class="composer-box" id="composer-box">
+          <div class="attachment-chips hidden" id="attachment-chips"></div>
+          <textarea id="composer-input" rows="1" placeholder="Message #general" maxlength="4000"></textarea>
+          <div class="schedule-row hidden" id="schedule-row">
+            <label>Send at <input type="datetime-local" id="schedule-at"></label>
+            <button type="button" class="btn-primary small-btn" id="schedule-send-btn">Schedule</button>
+            <button type="button" class="btn-secondary small-btn" id="schedule-cancel-btn">Cancel</button>
+          </div>
+          <div class="composer-toolbar">
+            <button type="button" class="tool-btn" data-format="bold" title="Bold"><b>B</b></button>
+            <button type="button" class="tool-btn" data-format="italic" title="Italic"><i>I</i></button>
+            <button type="button" class="tool-btn" data-format="code" title="Code">&lt;/&gt;</button>
+            <button type="button" class="tool-btn" data-format="link" title="Link">Link</button>
+            <button type="button" class="tool-btn emoji-btn" id="emoji-btn" title="Emoji">&#9786;</button>
+            <button type="button" class="tool-btn" id="attach-btn" title="Attach file">Attach</button>
+            <button type="button" class="tool-btn" id="poll-btn" title="Create poll">Poll</button>
+            <button type="button" class="tool-btn" id="schedule-btn" title="Schedule send">Schedule</button>
+            <input type="file" id="file-input" class="hidden" multiple>
+            <span class="composer-hint">Enter to send</span>
+            <span class="toolbar-spacer"></span>
+            <span class="char-count hidden" id="char-count"></span>
+            <button type="submit" class="btn-primary send-btn" id="send-btn" disabled>Send</button>
+          </div>
+        </div>
+      </form>
+    </main>
+
+    <aside class="thread hidden" id="thread">
+      <div class="thread-head">
+        <div><div class="thread-title">Thread</div><div class="thread-room" id="thread-room"></div></div>
+        <button class="icon-btn thread-close" id="thread-close" title="Close thread" type="button">&times;</button>
+      </div>
+      <div class="thread-messages" id="thread-messages"></div>
+      <div class="typing" id="thread-typing"></div>
+      <form class="composer thread-composer" id="thread-composer">
+        <div class="composer-box">
+          <textarea id="thread-input" rows="1" placeholder="Reply in thread" maxlength="4000"></textarea>
+          <div class="composer-toolbar">
+            <button type="button" class="tool-btn" data-thread-format="bold" title="Bold"><b>B</b></button>
+            <button type="button" class="tool-btn" data-thread-format="italic" title="Italic"><i>I</i></button>
+            <button type="button" class="tool-btn" data-thread-format="code" title="Code">&lt;/&gt;</button>
+            <button type="button" class="tool-btn emoji-btn" id="thread-emoji-btn" title="Emoji">&#9786;</button>
+            <span class="toolbar-spacer"></span>
+            <button type="submit" class="btn-primary send-btn" id="thread-send-btn" disabled>Reply</button>
+          </div>
+        </div>
+      </form>
+    </aside>
+  </div>
+</div>
+
+<div id="search-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Search">
+  <div class="search-card">
+    <div class="search-input-wrap"><span class="search-icon">&#8981;</span><input id="search-input" placeholder="Search messages" autocomplete="off"><kbd>Esc</kbd></div>
+    <div class="search-results" id="search-results"><p class="search-empty">Search messages.</p></div>
+  </div>
+</div>
+
+<div id="modal" class="overlay hidden" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="modal-head"><h2>Create channel</h2><button class="icon-btn modal-close" data-close-modal title="Close" type="button">&times;</button></div>
+    <form id="channel-form">
+      <label>Name <input id="channel-name" placeholder="project-updates" maxlength="40" required></label>
+      <label>Topic <span class="optional">optional</span> <input id="channel-topic" placeholder="Topic" maxlength="120"></label>
+      <label class="check-row"><input type="checkbox" id="channel-private"> Private channel</label>
+      <div class="field-label">Members</div>
+      <div class="check-list" id="channel-members"></div>
+      <p id="channel-error" class="error hidden"></p>
+      <div class="modal-actions"><button type="button" class="btn-secondary" data-close-modal>Cancel</button><button type="submit" class="btn-primary">Create channel</button></div>
+    </form>
+  </div>
+</div>
+
+<div id="dm-modal" class="overlay hidden" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="modal-head"><h2>New direct message</h2><button class="icon-btn modal-close" data-close-modal title="Close" type="button">&times;</button></div>
+    <input id="dm-filter" type="search" placeholder="Search people" aria-label="Search people">
+    <ul class="people-list" id="people-list"></ul>
+  </div>
+</div>
+
+<div id="members-modal" class="overlay hidden" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="modal-head"><h2 id="members-title">Members</h2><button class="icon-btn modal-close" data-close-modal title="Close" type="button">&times;</button></div>
+    <ul class="people-list" id="members-list"></ul>
+    <div id="invite-row">
+      <div class="field-label">Invite</div>
+      <div class="inline-row"><select id="invite-select" aria-label="Person to invite"></select><button type="button" class="btn-primary small-btn" id="invite-btn">Invite</button></div>
+    </div>
+    <p id="members-error" class="error hidden"></p>
+  </div>
+</div>
+
+<div id="channel-settings-modal" class="overlay hidden" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="modal-head"><h2>Channel settings</h2><button class="icon-btn modal-close" data-close-modal title="Close" type="button">&times;</button></div>
+    <form id="channel-settings-form">
+      <label>Name <input id="settings-name" maxlength="40"></label>
+      <label>Topic <input id="settings-topic" maxlength="120" placeholder="Topic"></label>
+      <p class="modal-sub" id="settings-meta"></p>
+      <p id="settings-error" class="error hidden"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" id="settings-archive-btn">Archive</button>
+        <button type="button" class="btn-secondary" id="settings-leave-btn">Leave</button>
+        <button type="button" class="btn-secondary" data-close-modal>Cancel</button>
+        <button type="submit" class="btn-primary" id="settings-save-btn">Save</button>
+      </div>
+    </form>
+    <div class="modal-section" id="webhooks-section">
+      <div class="field-label">Webhooks</div>
+      <ul class="plain-list" id="webhook-list"></ul>
+      <div class="inline-row"><input id="webhook-name" placeholder="Webhook name" maxlength="60"><button type="button" class="btn-secondary small-btn" id="webhook-create-btn">Create webhook</button></div>
+      <div class="hidden" id="webhook-token-row">
+        <p class="modal-sub">Copy this now. It is shown once.</p>
+        <div class="inline-row"><input id="webhook-token" readonly><button type="button" class="btn-secondary small-btn" id="webhook-copy-btn">Copy</button></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="forward-modal" class="overlay hidden" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="modal-head"><h2>Forward message</h2><button class="icon-btn modal-close" data-close-modal title="Close" type="button">&times;</button></div>
+    <div class="field-label">Send to</div>
+    <ul class="plain-list" id="forward-list"></ul>
+  </div>
+</div>
+
+<div id="remind-modal" class="overlay hidden" role="dialog" aria-modal="true">
+  <div class="modal-card small">
+    <div class="modal-head"><h2>Remind me</h2><button class="icon-btn modal-close" data-close-modal title="Close" type="button">&times;</button></div>
+    <div class="stack-buttons">
+      <button type="button" class="btn-secondary" data-remind-seconds="600">In 10 minutes</button>
+      <button type="button" class="btn-secondary" data-remind-seconds="3600">In 1 hour</button>
+      <button type="button" class="btn-secondary" data-remind-tomorrow="1">Tomorrow</button>
+    </div>
+  </div>
+</div>
+
+<div id="poll-modal" class="overlay hidden" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="modal-head"><h2>Create poll</h2><button class="icon-btn modal-close" data-close-modal title="Close" type="button">&times;</button></div>
+    <form id="poll-form">
+      <label>Question <input id="poll-question" maxlength="200" required></label>
+      <label>Options <span class="optional">one per line</span> <textarea id="poll-options" rows="4" placeholder="Yes&#10;No"></textarea></label>
+      <p id="poll-error" class="error hidden"></p>
+      <div class="modal-actions"><button type="button" class="btn-secondary" data-close-modal>Cancel</button><button type="submit" class="btn-primary">Create poll</button></div>
+    </form>
+  </div>
+</div>
+
+<div id="help-modal" class="overlay hidden" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="modal-head"><h2>Commands</h2><button class="icon-btn modal-close" data-close-modal title="Close" type="button">&times;</button></div>
+    <ul class="plain-list help-list">
+      <li><code>/me text</code> Send as an action</li>
+      <li><code>/shrug</code> Send a shrug</li>
+      <li><code>/topic text</code> Set the channel topic</li>
+      <li><code>/invite @user</code> Invite a person to this channel</li>
+      <li><code>/leave</code> Leave this channel</li>
+      <li><code>/poll "Question" Yes No</code> Create a poll</li>
+      <li><code>/remind 10m</code> Reminder for the last message, or add text to send</li>
+      <li><code>/help</code> Show this list</li>
+    </ul>
+  </div>
+</div>
+
+<div id="user-modal" class="overlay hidden" role="dialog" aria-modal="true">
+  <div class="modal-card small">
+    <div class="modal-head"><h2>Profile</h2><button class="icon-btn modal-close" data-close-modal title="Close" type="button">&times;</button></div>
+    <div id="user-profile-body"></div>
+    <div class="modal-actions"><button type="button" class="btn-secondary" data-close-modal>Close</button><button type="button" class="btn-primary" id="user-dm-btn">Message</button></div>
+  </div>
+</div>
+
+<div id="profile-modal" class="overlay hidden" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="modal-head"><h2>Profile</h2><button class="icon-btn modal-close" data-close-modal title="Close" type="button">&times;</button></div>
+    <form id="profile-form">
+      <label>Display name <input id="profile-display" maxlength="40" required></label>
+      <label>Status <input id="profile-status-input" maxlength="60" placeholder="Status"></label>
+      <div class="field-label">Status emoji</div>
+      <div class="choice-row" id="status-emoji-row"></div>
+      <label>Bio <textarea id="profile-bio" rows="3" maxlength="300" placeholder="Bio"></textarea></label>
+      <label>Timezone <select id="profile-timezone"></select></label>
+      <label class="check-row"><input type="checkbox" id="profile-dnd"> Do not disturb</label>
+      <div class="field-label">Avatar colour</div>
+      <div class="choice-row" id="avatar-colour-row"></div>
+      <div class="setting-row">
+        <div><div class="setting-name">Theme</div><div class="setting-sub">Saved on this device.</div></div>
+        <div class="theme-toggle" role="group" aria-label="Theme"><button type="button" id="theme-light">Light</button><button type="button" id="theme-dark">Dark</button></div>
+      </div>
+      <div class="shortcuts">
+        <div class="setting-name">Keyboard shortcuts</div>
+        <ul>
+          <li><kbd id="shortcut-search">Ctrl K</kbd> Search</li>
+          <li><kbd>Enter</kbd> Send message</li>
+          <li><kbd>Shift Enter</kbd> New line</li>
+          <li><kbd>Esc</kbd> Close dialog or thread</li>
+        </ul>
+      </div>
+      <p id="profile-error" class="error hidden"></p>
+      <div class="modal-actions"><button type="button" class="btn-secondary" data-close-modal>Cancel</button><button type="submit" class="btn-primary">Save</button></div>
+    </form>
+  </div>
+</div>
+
+<div id="confirm-modal" class="overlay hidden" role="dialog" aria-modal="true">
+  <div class="modal-card small">
+    <h2>Delete message?</h2>
+    <p class="modal-sub">This cannot be undone.</p>
+    <div class="modal-actions"><button type="button" class="btn-secondary" data-close-modal>Cancel</button><button type="button" class="btn-danger" id="confirm-delete">Delete</button></div>
+  </div>
+</div>
+
+<div id="emoji-picker" class="emoji-picker hidden" role="dialog" aria-label="Emoji picker"></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<script src="/js/api.js"></script>
+<script src="/js/state.js"></script>
+<script src="/js/render.js"></script>
+<script src="/js/messages.js"></script>
+<script src="/js/composer.js"></script>
+<script src="/js/modals.js"></script>
+<script src="/js/search.js"></script>
+<script src="/js/app.js"></script>
+</body>
+</html>

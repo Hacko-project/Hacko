@@ -1,0 +1,16 @@
+{
+  "author": "sami9889",
+  "description": "Hacko, a Slack remake",
+  "license": "MIT",
+  "main": "server.js",
+  "name": "hacko",
+  "scripts": {
+    "build": "make",
+    "build:direct": "g++ -O2 -std=c++17 -pthread -Wall -Wextra -o hacko-server hacko-server.cpp",
+    "start": "./hacko-server",
+    "start:node": "node server.js",
+    "test": "node test-cpp.js",
+    "test:node": "node test.js"
+  },
+  "version": "0.3.0"
+}
