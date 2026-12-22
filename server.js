@@ -1799,21 +1799,28 @@ function oidcConfig() {
   const cfg = getExtra('oidc:config', null);
   return cfg && typeof cfg === 'object' ? cfg : null;
 }
-function oidcConfigJson(cfg) {
-  if (!cfg) return null;
+function oidcConfigJson(cfg, req) {
+  const mode = oidcMode(cfg);
+  const base = cfg || {};
+  const label = base.label || base.providerName ||
+    (mode === 'builtin' ? 'Hacko SSO' : '');
   return {
-    label: cfg.label || cfg.providerName || '',
-    providerName: cfg.providerName || cfg.label || '',
-    issuer: cfg.issuer || '', clientId: cfg.clientId || '',
-    clientSecretSet: !!cfg.clientSecret,
-    hasClientSecret: !!cfg.clientSecret,
+    mode, builtin: mode === 'builtin', configured: !!cfg,
+    label, providerName: label,
+    issuer: base.issuer || '',
+    builtinIssuer: req ? oauthIssuer(req) : '',
+    discoveryUrl: req
+      ? oauthIssuer(req) + '/.well-known/openid-configuration' : '',
+    clientId: base.clientId || '',
+    clientSecretSet: !!base.clientSecret,
+    hasClientSecret: !!base.clientSecret,
     startUrl: '/api/auth/oidc/start',
     callbackPath: '/api/auth/oidc/callback',
-    secretSet: !!cfg.clientSecret, hasSecret: !!cfg.clientSecret,
-    scopes: cfg.scopes || 'openid profile email',
-    redirectUri: cfg.redirectUri || '',
-    enabled: !!cfg.enabled,
-    updatedAt: cfg.updatedAt || 0, updatedBy: cfg.updatedBy || ''
+    secretSet: !!base.clientSecret, hasSecret: !!base.clientSecret,
+    scopes: base.scopes || 'openid profile email',
+    redirectUri: base.redirectUri || '',
+    enabled: mode !== 'off' && (mode === 'builtin' || !!base.enabled),
+    updatedAt: base.updatedAt || 0, updatedBy: base.updatedBy || ''
   };
 }
 // Re-encrypt the whole database under a fresh key. The new key is written
@@ -3009,16 +3016,1145 @@ async function oidcDiscover(cfg) {
 function b64UrlJson(part) {
   return JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
 }
+// ---- Built-in OIDC provider (Hacko SSO) ----
+// Hacko is its own identity provider. The signing key, clients, codes
+// and tokens live in the encrypted extras store. Codes and tokens are
+// stored only as SHA-256 hashes. PKCE S256 is required for every client.
+const OAUTH_BUILTIN_CLIENT = 'hacko-web';
+const OAUTH_SCOPES = ['openid', 'profile', 'email', 'offline_access'];
+
+function oidcMode(cfg) {
+  if (!cfg) return 'builtin';
+  const mode = String(cfg.mode || '').toLowerCase();
+  if (['builtin', 'external', 'off'].includes(mode)) return mode;
+  if (cfg.enabled && cfg.issuer && cfg.clientId) return 'external';
+  return 'off';
+}
+function oauthIssuer(req) {
+  const fromEnv = process.env.HACKO_PUBLIC_URL ||
+    process.env.HACKO_ISSUER_URL || '';
+  if (fromEnv) return String(fromEnv).replace(/\/+$/, '');
+  let proto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0].trim();
+  if (proto !== 'https' && proto !== 'http')
+    proto = process.env.COOKIE_SECURE === '1' ? 'https' : 'http';
+  const host = req.headers.host || 'localhost:3000';
+  return proto + '://' + host;
+}
+function oauthEscape(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function oauthError(res, status, error, description) {
+  const headers = {
+    'Cache-Control': 'no-store', Pragma: 'no-cache'
+  };
+  if (status === 401)
+    headers['WWW-Authenticate'] = 'Bearer error="' + error + '"';
+  return sendJson(res, status,
+    { error, error_description: description }, headers);
+}
+function oauthKeys() {
+  const stored = getExtra('oauthsigningkey:main', null);
+  if (!stored || !Array.isArray(stored.keys)) return { keys: [], activeKid: '' };
+  return stored;
+}
+function oauthMakeKey() {
+  const pair = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const privateKey = pair.privateKey.export(
+    { type: 'pkcs8', format: 'pem' });
+  const jwk = pair.publicKey.export({ format: 'jwk' });
+  const kid = sha256Hex('hacko-rsa:' + jwk.n + ':' + jwk.e).slice(0, 32);
+  return {
+    kid,
+    privateKeyEnc: enc('oauth.signingkey', privateKey),
+    jwk: { kty: 'RSA', use: 'sig', alg: 'RS256', kid, n: jwk.n, e: jwk.e },
+    created: Date.now()
+  };
+}
+function oauthBuiltinClient() {
+  return {
+    clientId: OAUTH_BUILTIN_CLIENT, name: 'Hacko', builtin: true,
+    public: true, secretHash: '', redirectUris: [],
+    scopes: OAUTH_SCOPES.slice(), disabled: false,
+    created: 0, updated: 0
+  };
+}
+function oauthEnsureProvider() {
+  let changed = false;
+  const stored = oauthKeys();
+  if (!stored.keys.length) {
+    const key = oauthMakeKey();
+    setExtra('oauthsigningkey:main',
+      { activeKid: key.kid, keys: [key] });
+    changed = true;
+  }
+  if (!getExtra('oauthclient:' + OAUTH_BUILTIN_CLIENT, null)) {
+    const client = oauthBuiltinClient();
+    client.created = client.updated = Date.now();
+    setExtra('oauthclient:' + OAUTH_BUILTIN_CLIENT, client);
+    changed = true;
+  }
+  if (changed) saveDb();
+  return true;
+}
+function oauthJwks() {
+  oauthEnsureProvider();
+  return { keys: oauthKeys().keys.map(k => k.jwk) };
+}
+function oauthSignJwt(claims) {
+  oauthEnsureProvider();
+  const stored = oauthKeys();
+  const key = stored.keys.find(k => k.kid === stored.activeKid) ||
+    stored.keys[stored.keys.length - 1];
+  const header = { alg: 'RS256', typ: 'JWT', kid: key.kid };
+  const input = Buffer.from(JSON.stringify(header)).toString('base64url') +
+    '.' + Buffer.from(JSON.stringify(claims)).toString('base64url');
+  const privateKey = dec('oauth.signingkey', key.privateKeyEnc);
+  const signature = crypto.sign('RSA-SHA256', Buffer.from(input),
+    { key: privateKey, padding: crypto.constants.RSA_PKCS1_PADDING });
+  return input + '.' + signature.toString('base64url');
+}
+function oauthLoadClient(clientId) {
+  if (clientId === OAUTH_BUILTIN_CLIENT) {
+    oauthEnsureProvider();
+    return getExtra('oauthclient:' + clientId, null) ||
+      oauthBuiltinClient();
+  }
+  const client = getExtra('oauthclient:' + clientId, null);
+  return client && typeof client === 'object' ? client : null;
+}
+function oauthClientJson(client, issuer) {
+  const redirectUris = client.builtin
+    ? [issuer + '/api/auth/oidc/callback']
+    : (client.redirectUris || []);
+  return {
+    id: client.clientId, clientId: client.clientId,
+    name: client.name || '', builtin: !!client.builtin,
+    public: !!client.public, confidential: !client.public,
+    hasSecret: !!client.secretHash, disabled: !!client.disabled,
+    redirectUris, redirect_uris: redirectUris,
+    scopes: client.scopes || [], scope: (client.scopes || []).join(' '),
+    created: client.created || 0, updated: client.updated || 0
+  };
+}
+function oauthClaims(user, scopes) {
+  const claims = { sub: user.id };
+  if (scopes.includes('profile')) {
+    claims.preferred_username = user.username;
+    claims.name = user.displayName || user.username;
+    claims.picture = null;
+  }
+  if (scopes.includes('email')) {
+    claims.email = user.email || '';
+    claims.email_verified = !!user.email;
+  }
+  return claims;
+}
+function oauthCleanup() {
+  const now = Date.now();
+  let changed = false;
+  for (const prefix of ['oauthcode:', 'oauthaccess:', 'oauthrefresh:']) {
+    for (const entry of listExtras(prefix)) {
+      if (entry.value && entry.value.expires &&
+          entry.value.expires <= now) {
+        setExtra(entry.key, null);
+        changed = true;
+      }
+    }
+  }
+  if (changed) saveDb();
+}
+function oauthIssueTokens(issuer, client, user, scopes, nonce, authTime,
+  family) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const accessClaims = Object.assign(oauthClaims(user, scopes), {
+    iss: issuer, aud: issuer + '/oauth/userinfo',
+    client_id: client.clientId, scope: scopes.join(' '),
+    iat: nowSec, exp: nowSec + 3600,
+    jti: crypto.randomBytes(16).toString('hex'), token_use: 'access'
+  });
+  const accessToken = oauthSignJwt(accessClaims);
+  const idClaims = Object.assign(oauthClaims(user, scopes), {
+    iss: issuer, aud: client.clientId, iat: nowSec,
+    exp: nowSec + 600, auth_time: authTime || nowSec,
+    at_hash: crypto.createHash('sha256').update(accessToken)
+      .digest().subarray(0, 16).toString('base64url')
+  });
+  if (nonce) idClaims.nonce = nonce;
+  const idToken = oauthSignJwt(idClaims);
+  const refreshToken = 'hacko_rt_' +
+    crypto.randomBytes(32).toString('base64url');
+  const familyId = family || crypto.randomBytes(16).toString('hex');
+  setExtra('oauthaccess:' + sha256Hex(accessToken), {
+    clientId: client.clientId, userId: user.id, scopes,
+    expires: Date.now() + 3600 * 1000, family: familyId,
+    revoked: false, created: Date.now()
+  });
+  setExtra('oauthrefresh:' + sha256Hex(refreshToken), {
+    clientId: client.clientId, userId: user.id, scopes, nonce: nonce || '',
+    authTime: authTime || nowSec, family: familyId,
+    expires: Date.now() + 30 * 24 * 3600 * 1000,
+    used: false, revoked: false, created: Date.now()
+  });
+  saveDb();
+  return {
+    access_token: accessToken, token_type: 'Bearer', expires_in: 3600,
+    refresh_token: refreshToken, id_token: idToken,
+    scope: scopes.join(' ')
+  };
+}
+function oauthRevokeFamily(family) {
+  if (!family) return;
+  for (const prefix of ['oauthaccess:', 'oauthrefresh:']) {
+    for (const entry of listExtras(prefix)) {
+      if (entry.value && entry.value.family === family) {
+        entry.value.revoked = true;
+        setExtra(entry.key, entry.value);
+      }
+    }
+  }
+  saveDb();
+}
+function oauthExchangeCode(issuer, client, code, verifier, redirectUri) {
+  const key = 'oauthcode:' + sha256Hex(code || '');
+  const record = getExtra(key, null);
+  if (!record) return { ok: false };
+  const wasUsed = !!record.used;
+  record.used = true;
+  setExtra(key, record);
+  saveDb();
+  if (wasUsed || record.expires <= Date.now() ||
+      record.clientId !== client.clientId ||
+      record.redirectUri !== redirectUri) return { ok: false };
+  const challenge = crypto.createHash('sha256')
+    .update(String(verifier || '')).digest('base64url');
+  if (!verifier || verifier.length < 43 || verifier.length > 128 ||
+      challenge.length !== String(record.challenge || '').length ||
+      !crypto.timingSafeEqual(Buffer.from(challenge),
+        Buffer.from(String(record.challenge || ''))))
+    return { ok: false };
+  const user = findUser(record.userId);
+  if (!user || user.bot || user.banned) return { ok: false };
+  return {
+    ok: true,
+    tokens: oauthIssueTokens(issuer, client, user, record.scopes,
+      record.nonce, record.authTime, '')
+  };
+}
+function oauthClientAuth(req, form) {
+  let clientId = String(form.client_id || '');
+  let secret = String(form.client_secret || '');
+  const auth = req.headers.authorization || '';
+  const basic = auth.match(/^Basic\s+(.+)$/i);
+  if (basic) {
+    try {
+      const decoded = Buffer.from(basic[1], 'base64').toString('utf8');
+      const at = decoded.indexOf(':');
+      if (at >= 0) {
+        clientId = decodeURIComponent(decoded.slice(0, at));
+        secret = decodeURIComponent(decoded.slice(at + 1));
+      }
+    } catch (e) { return null; }
+  }
+  if (!clientId) return null;
+  const client = oauthLoadClient(clientId);
+  if (!client || client.disabled) return null;
+  if (!client.public) {
+    if (!secret) return null;
+    const given = Buffer.from(sha256Hex(secret));
+    const expected = Buffer.from(String(client.secretHash || ''));
+    if (given.length !== expected.length ||
+        !crypto.timingSafeEqual(given, expected)) return null;
+  }
+  return client;
+}
+function readForm(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > 65536) {
+        const err = new Error('too large');
+        err.status = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const params = new URLSearchParams(
+        Buffer.concat(chunks).toString('utf8'));
+      const out = {};
+      for (const [k, v] of params.entries()) out[k] = v;
+      resolve(out);
+    });
+    req.on('error', reject);
+  });
+}
+function oauthHtml(res, status, title, body, extraHeaders) {
+  const html = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>' + oauthEscape(title) + ' - Hacko SSO</title><style>' +
+    '*{box-sizing:border-box}body{margin:0;font-family:Arial,Helvetica,' +
+    'sans-serif;background:#f4f4f5;color:#18181b;display:flex;' +
+    'min-height:100vh;align-items:center;justify-content:center;' +
+    'padding:20px}main{background:#fff;border:1px solid #d4d4d8;' +
+    'border-radius:8px;max-width:420px;width:100%;padding:28px}' +
+    'h1{font-size:24px;margin:0 0 8px}p{color:#52525b;line-height:1.45}' +
+    'label{display:block;font-weight:bold;margin:14px 0 6px}' +
+    'input{width:100%;padding:10px;border:1px solid #a1a1aa;' +
+    'border-radius:6px;font-size:16px}.row{display:flex;gap:10px;' +
+    'margin-top:20px}button{flex:1;padding:11px;border-radius:6px;' +
+    'font-size:15px;font-weight:bold;cursor:pointer}' +
+    '.primary{background:#111;color:#fff;border:1px solid #111}' +
+    '.secondary{background:#fff;color:#111;border:1px solid #a1a1aa}' +
+    '.error{color:#b91c1c}.scopes{background:#f4f4f5;' +
+    'border:1px solid #e4e4e7;border-radius:6px;padding:10px 14px}' +
+    '@media(prefers-color-scheme:dark){body{background:#161618;' +
+    'color:#f4f4f5}main{background:#1f1f22;border-color:#3f3f46}' +
+    'p{color:#d4d4d8}input{background:#161618;color:#f4f4f5;' +
+    'border-color:#52525b}.primary{background:#fff;color:#111;' +
+    'border-color:#fff}.secondary{background:#1f1f22;color:#f4f4f5;' +
+    'border-color:#52525b}.scopes{background:#161618;' +
+    'border-color:#3f3f46}}</style></head><body><main>' + body +
+    '</main></body></html>';
+  res.writeHead(status, Object.assign({
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'; " +
+      "style-src 'unsafe-inline'; form-action 'self' http: https:; " +
+      "base-uri 'none'; frame-ancestors 'none'",
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer'
+  }, extraHeaders || {}));
+  return res.end(html);
+}
+function oauthCsrfCookie(req, headers) {
+  let csrf = parseCookies(req).hacko_csrf || '';
+  if (!/^[a-f0-9]{64}$/.test(csrf)) {
+    csrf = crypto.randomBytes(32).toString('hex');
+    headers['Set-Cookie'] = 'hacko_csrf=' + csrf +
+      '; Path=/; SameSite=Lax; Max-Age=600';
+  }
+  return csrf;
+}
+function oauthCheckFormCsrf(req, form) {
+  if (!checkOrigin(req)) return false;
+  const cookie = parseCookies(req).hacko_csrf || '';
+  const given = String(form.csrf || '');
+  if (!/^[a-f0-9]{64}$/.test(cookie) ||
+      !/^[a-f0-9]{64}$/.test(given)) return false;
+  if (!crypto.timingSafeEqual(Buffer.from(cookie), Buffer.from(given)))
+    return false;
+  const auth = currentSession(req);
+  if (auth && auth.session.csrfHash) {
+    const hash = sha256Hex(given);
+    if (hash.length !== auth.session.csrfHash.length ||
+        !crypto.timingSafeEqual(Buffer.from(hash),
+          Buffer.from(auth.session.csrfHash))) return false;
+  }
+  return true;
+}
+function oauthHidden(params) {
+  return Object.entries(params).map(([name, value]) =>
+    '<input type="hidden" name="' + oauthEscape(name) + '" value="' +
+    oauthEscape(value || '') + '">').join('');
+}
+function oauthLoginPage(req, res, params, client, error, status) {
+  const headers = {};
+  const csrf = oauthCsrfCookie(req, headers);
+  const hidden = oauthHidden(params) +
+    '<input type="hidden" name="csrf" value="' + csrf + '">';
+  const errorHtml = error
+    ? '<p class="error">' + oauthEscape(error) + '</p>' : '';
+  return oauthHtml(res, status || 200, 'Sign in',
+    '<h1>Sign in</h1><p>' + oauthEscape(client.name) +
+    ' wants to sign you in with Hacko.</p>' + errorHtml +
+    '<form method="post" action="/oauth/authorize">' + hidden +
+    '<input type="hidden" name="action" value="login">' +
+    '<label>Username<input name="username" autocomplete="username" ' +
+    'autocapitalize="none" required value="' +
+    oauthEscape(params.login_hint || '') + '"></label>' +
+    '<label>Password<input name="password" type="password" ' +
+    'autocomplete="current-password" required></label>' +
+    '<label>Authenticator code, if set<input name="totp" ' +
+    'inputmode="numeric" autocomplete="one-time-code"></label>' +
+    '<div class="row"><button class="primary" type="submit">' +
+    'Sign in</button></div></form>' +
+    '<h1 style="margin-top:28px">Create account</h1>' +
+    '<form method="post" action="/oauth/authorize">' + hidden +
+    '<input type="hidden" name="action" value="signup">' +
+    '<label>Username<input name="username" autocomplete="username" ' +
+    'autocapitalize="none" required></label>' +
+    '<label>Display name<input name="displayName" ' +
+    'autocomplete="name"></label>' +
+    '<label>Email<input name="email" type="email" ' +
+    'autocomplete="email"></label>' +
+    '<label>Password<input name="password" type="password" ' +
+    'autocomplete="new-password" required></label>' +
+    '<div class="row"><button class="secondary" type="submit">' +
+    'Create account</button></div></form>', headers);
+}
+function oauthConsentPage(req, res, params, client, user) {
+  const headers = {};
+  const csrf = oauthCsrfCookie(req, headers);
+  const labels = {
+    openid: 'Sign you in',
+    profile: 'See your username and display name',
+    email: 'See your email address',
+    offline_access: 'Stay signed in'
+  };
+  const scopes = params.scope.split(/\s+/).filter(Boolean);
+  return oauthHtml(res, 200, 'Allow access',
+    '<h1>Allow ' + oauthEscape(client.name) + '?</h1><p>Sign in as ' +
+    oauthEscape(user.username) + '. This app can:</p><div class="scopes">' +
+    scopes.map(s => '<p>' + oauthEscape(labels[s] || s) + '</p>').join('') +
+    '</div><form method="post" action="/oauth/authorize">' +
+    oauthHidden(params) +
+    '<input type="hidden" name="csrf" value="' + csrf + '">' +
+    '<div class="row"><button class="secondary" type="submit" ' +
+    'name="action" value="deny">Deny</button>' +
+    '<button class="primary" type="submit" name="action" ' +
+    'value="consent">Allow</button></div></form>', headers);
+}
+function oauthRedirect(res, location, cookies) {
+  const headers = { Location: location, 'Cache-Control': 'no-store' };
+  if (cookies && cookies.length) headers['Set-Cookie'] = cookies;
+  res.writeHead(302, Object.assign(headers, SECURITY_HEADERS));
+  return res.end();
+}
+function oauthRedirectWith(uri, fields) {
+  const url = new URL(uri);
+  for (const [k, v] of Object.entries(fields)) url.searchParams.set(k, v);
+  return url.toString();
+}
+function oauthIssueCode(req, res, params, client, user, cookies) {
+  const code = 'hacko_code_' + crypto.randomBytes(32).toString('base64url');
+  setExtra('oauthcode:' + sha256Hex(code), {
+    clientId: client.clientId, userId: user.id,
+    redirectUri: params.redirect_uri,
+    scopes: params.scope.split(/\s+/).filter(Boolean),
+    nonce: params.nonce || '', challenge: params.code_challenge,
+    authTime: Math.floor(Date.now() / 1000),
+    expires: Date.now() + 300 * 1000, used: false,
+    created: Date.now()
+  });
+  saveDb();
+  audit('oauth_code_issued', 'ip=' + (req.socket.remoteAddress || '') +
+    ' user=' + user.username + ' client=' + client.clientId);
+  const fields = { code };
+  if (params.state) fields.state = params.state;
+  return oauthRedirect(res, oauthRedirectWith(params.redirect_uri, fields),
+    cookies);
+}
+function oauthValidateAuthorize(req, params) {
+  const issuer = oauthIssuer(req);
+  const client = oauthLoadClient(params.client_id || '');
+  if (!client || client.disabled)
+    return { error: 'Client is not valid.', status: 400 };
+  const allowed = client.builtin
+    ? [issuer + '/api/auth/oidc/callback']
+    : (client.redirectUris || []);
+  if (!params.redirect_uri || !allowed.includes(params.redirect_uri))
+    return { error: 'Redirect URI is not valid.', status: 400 };
+  const fail = (error, description) => ({ client, oauthError: error, description });
+  if (params.response_type !== 'code')
+    return fail('unsupported_response_type', 'Only code is supported.');
+  const scopes = String(params.scope || '').split(/\s+/).filter(Boolean);
+  if (!scopes.includes('openid'))
+    return fail('invalid_scope', 'The openid scope is required.');
+  for (const scope of scopes) {
+    if (!OAUTH_SCOPES.includes(scope) ||
+        !(client.scopes || []).includes(scope))
+      return fail('invalid_scope', 'Scope is not allowed.');
+  }
+  if (params.code_challenge_method !== 'S256' ||
+      !/^[A-Za-z0-9_-]{43,128}$/.test(params.code_challenge || ''))
+    return fail('invalid_request', 'PKCE S256 is required.');
+  if ((params.state || '').length > 512 ||
+      (params.nonce || '').length > 512)
+    return fail('invalid_request', 'State or nonce is too long.');
+  if (params.prompt &&
+      !['login', 'consent', 'none', 'select_account']
+        .includes(params.prompt))
+    return fail('invalid_request', 'Prompt is not valid.');
+  return { client, scopes };
+}
+function oauthAuthorizeError(res, params, check) {
+  if (!check.client) {
+    return oauthHtml(res, check.status || 400, 'Sign in failed',
+      '<h1>Sign in failed</h1><p class="error">' +
+      oauthEscape(check.error) + '</p>');
+  }
+  const fields = {
+    error: check.oauthError, error_description: check.description
+  };
+  if (params.state) fields.state = params.state;
+  return oauthRedirect(res, oauthRedirectWith(params.redirect_uri, fields));
+}
+function oauthFormAuthenticate(req, form) {
+  const ip = req.socket.remoteAddress || '';
+  const username = String(form.username || '').trim().toLowerCase();
+  const password = String(form.password || '');
+  if (form.action === 'signup') {
+    if (!rateAllow('signup-ip:' + ip, 10, 3600))
+      return { error: 'Too many attempts. Try again later.', status: 429 };
+    if (!validUsernameValue(username))
+      return { error: 'Username is not valid.', status: 400 };
+    if (password.length < 4)
+      return { error: 'Password must be at least 4 characters.', status: 400 };
+    const email = String(form.email || '').trim();
+    if (!validEmail(email))
+      return { error: 'Email is not valid.', status: 400 };
+    if (db.users.some(u => u.username === username))
+      return { error: 'That username is taken.', status: 409 };
+    const salt = crypto.randomBytes(16).toString('hex');
+    const isFirst = !db.users.some(u => !u.bot);
+    const user = {
+      id: makeId('u'), username,
+      displayName: String(form.displayName || '').trim().slice(0, 40) ||
+        username,
+      status: '', salt, passHash: hashPassword(password, salt),
+      bot: false, admin: isFirst, role: isFirst ? 'admin' : 'member',
+      bio: '', timezone: '', dnd: false, statusEmoji: '', avatarColor: '',
+      lastSeen: Date.now(), savedMessageIds: [], created: Date.now(),
+      email, pronouns: '', links: [], presence: 'online',
+      banned: false, timeoutUntil: 0, totpSecret: '', totpEnabled: false
+    };
+    db.users.push(user);
+    const cookies = startSession(req, user);
+    audit('signup', 'ip=' + ip + ' user=' + username + ' via=oauth');
+    broadcast('user_joined', { user: publicUser(user) });
+    return { user, cookies };
+  }
+  if (!rateAllow('auth-ip:' + ip, 30, 600))
+    return { error: 'Too many attempts. Try again later.', status: 429 };
+  const user = db.users.find(u => u.username === username && !u.bot);
+  if (!user) {
+    hashPassword(password, crypto.randomBytes(16).toString('hex'));
+    return { error: 'Wrong username or password.', status: 401 };
+  }
+  const attempt = Buffer.from(hashPassword(password, user.salt), 'hex');
+  const expected = Buffer.from(user.passHash, 'hex');
+  if (attempt.length !== expected.length ||
+      !crypto.timingSafeEqual(attempt, expected)) {
+    recordLogin(user, ip, false, req.headers['user-agent']);
+    saveDb();
+    audit('login_failed', 'ip=' + ip + ' user=' + username + ' via=oauth');
+    return { error: 'Wrong username or password.', status: 401 };
+  }
+  if (user.banned)
+    return { error: 'This account is deactivated.', status: 403 };
+  if (user.totpEnabled && !totpOk(user.totpSecret, form.totp || ''))
+    return { error: 'Enter your authenticator code.', status: 401 };
+  recordLogin(user, ip, true, req.headers['user-agent']);
+  const cookies = startSession(req, user);
+  audit('login', 'ip=' + ip + ' user=' + username + ' via=oauth');
+  return { user, cookies };
+}
+async function handleOAuthProvider(req, res, url) {
+  const route = url.pathname;
+  const ip = req.socket.remoteAddress || '';
+  const issuer = oauthIssuer(req);
+  oauthEnsureProvider();
+  oauthCleanup();
+  if (route === '/.well-known/openid-configuration') {
+    if (req.method !== 'GET')
+      return oauthError(res, 405, 'invalid_request', 'Method not allowed.');
+    return sendJson(res, 200, {
+      issuer,
+      authorization_endpoint: issuer + '/oauth/authorize',
+      token_endpoint: issuer + '/oauth/token',
+      userinfo_endpoint: issuer + '/oauth/userinfo',
+      jwks_uri: issuer + '/oauth/jwks',
+      revocation_endpoint: issuer + '/oauth/revoke',
+      introspection_endpoint: issuer + '/oauth/introspect',
+      end_session_endpoint: issuer + '/oauth/end-session',
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      subject_types_supported: ['public'],
+      id_token_signing_alg_values_supported: ['RS256'],
+      scopes_supported: OAUTH_SCOPES,
+      claims_supported: ['sub', 'preferred_username', 'name', 'email',
+        'email_verified', 'picture', 'auth_time', 'nonce', 'at_hash'],
+      code_challenge_methods_supported: ['S256'],
+      token_endpoint_auth_methods_supported:
+        ['client_secret_basic', 'client_secret_post', 'none'],
+      revocation_endpoint_auth_methods_supported:
+        ['client_secret_basic', 'client_secret_post', 'none'],
+      introspection_endpoint_auth_methods_supported:
+        ['client_secret_basic', 'client_secret_post', 'none']
+    });
+  }
+  if (route === '/oauth/jwks') {
+    if (req.method !== 'GET')
+      return oauthError(res, 405, 'invalid_request', 'Method not allowed.');
+    return sendJson(res, 200, oauthJwks(),
+      { 'Cache-Control': 'public, max-age=300' });
+  }
+  if (!rateAllow('oauth-ip:' + ip, 300, 600))
+    return oauthError(res, 429, 'invalid_request',
+      'Too many attempts. Try again later.');
+
+  if (route === '/oauth/authorize') {
+    if (req.method === 'GET') {
+      const params = Object.fromEntries(url.searchParams.entries());
+      const check = oauthValidateAuthorize(req, params);
+      if (!check.client || check.oauthError)
+        return oauthAuthorizeError(res, params, check);
+      const auth = currentSession(req);
+      const user = auth && !auth.user.banned ? auth.user : null;
+      if (!user || params.prompt === 'login' ||
+          params.prompt === 'select_account') {
+        if (params.prompt === 'none' && !user) {
+          const fields = { error: 'login_required',
+            error_description: 'Sign in first.' };
+          if (params.state) fields.state = params.state;
+          return oauthRedirect(res,
+            oauthRedirectWith(params.redirect_uri, fields));
+        }
+        return oauthLoginPage(req, res, params, check.client,
+          auth && auth.user.banned
+            ? 'This account is deactivated.' : '', 200);
+      }
+      if (check.client.builtin && params.prompt !== 'consent')
+        return oauthIssueCode(req, res, params, check.client, user);
+      if (params.prompt === 'none') {
+        const fields = { error: 'consent_required',
+          error_description: 'Consent is required.' };
+        if (params.state) fields.state = params.state;
+        return oauthRedirect(res,
+          oauthRedirectWith(params.redirect_uri, fields));
+      }
+      return oauthConsentPage(req, res, params, check.client, user);
+    }
+    if (req.method === 'POST') {
+      const form = await readForm(req);
+      const params = {
+        client_id: form.client_id || '',
+        redirect_uri: form.redirect_uri || '',
+        response_type: form.response_type || '',
+        scope: form.scope || '', state: form.state || '',
+        nonce: form.nonce || '',
+        code_challenge: form.code_challenge || '',
+        code_challenge_method: form.code_challenge_method || '',
+        prompt: form.prompt || '', login_hint: form.login_hint || ''
+      };
+      const check = oauthValidateAuthorize(req, params);
+      if (!check.client || check.oauthError)
+        return oauthAuthorizeError(res, params, check);
+      if (!oauthCheckFormCsrf(req, form)) {
+        audit('oauth_csrf_rejected', 'ip=' + ip);
+        return oauthHtml(res, 403, 'Sign in failed',
+          '<h1>Sign in failed</h1><p class="error">Invalid security ' +
+          'token. Reload and try again.</p>');
+      }
+      if (form.action === 'login' || form.action === 'signup') {
+        const result = oauthFormAuthenticate(req, form);
+        if (!result.user)
+          return oauthLoginPage(req, res, params, check.client,
+            result.error, result.status || 401);
+        if (check.client.builtin)
+          return oauthIssueCode(req, res, params, check.client,
+            result.user, result.cookies);
+        // Fresh session means a fresh CSRF token for the consent form.
+        const csrfCookie = (result.cookies || [])
+          .find(c => c.startsWith('hacko_csrf='));
+        const csrf = csrfCookie
+          ? csrfCookie.split(';')[0].split('=')[1] : '';
+        const headers = {};
+        const labels = {
+          openid: 'Sign you in',
+          profile: 'See your username and display name',
+          email: 'See your email address',
+          offline_access: 'Stay signed in'
+        };
+        const scopes = params.scope.split(/\s+/).filter(Boolean);
+        headers['Set-Cookie'] = result.cookies;
+        return oauthHtml(res, 200, 'Allow access',
+          '<h1>Allow ' + oauthEscape(check.client.name) +
+          '?</h1><p>Sign in as ' + oauthEscape(result.user.username) +
+          '. This app can:</p><div class="scopes">' +
+          scopes.map(s => '<p>' + oauthEscape(labels[s] || s) + '</p>')
+            .join('') +
+          '</div><form method="post" action="/oauth/authorize">' +
+          oauthHidden(params) +
+          '<input type="hidden" name="csrf" value="' + csrf + '">' +
+          '<div class="row"><button class="secondary" type="submit" ' +
+          'name="action" value="deny">Deny</button>' +
+          '<button class="primary" type="submit" name="action" ' +
+          'value="consent">Allow</button></div></form>', headers);
+      }
+      if (form.action === 'consent' || form.action === 'deny') {
+        const auth = currentSession(req);
+        if (!auth || auth.user.banned)
+          return oauthLoginPage(req, res, params, check.client,
+            'Sign in first.', 401);
+        if (form.action === 'deny') {
+          audit('oauth_consent_denied',
+            'ip=' + ip + ' user=' + auth.user.username +
+            ' client=' + check.client.clientId);
+          const fields = { error: 'access_denied',
+            error_description: 'The user denied access.' };
+          if (params.state) fields.state = params.state;
+          return oauthRedirect(res,
+            oauthRedirectWith(params.redirect_uri, fields));
+        }
+        audit('oauth_consent_granted',
+          'ip=' + ip + ' user=' + auth.user.username +
+          ' client=' + check.client.clientId);
+        return oauthIssueCode(req, res, params, check.client, auth.user);
+      }
+      return oauthError(res, 400, 'invalid_request',
+        'Action is not valid.');
+    }
+    return oauthError(res, 405, 'invalid_request', 'Method not allowed.');
+  }
+
+  if (route === '/oauth/token') {
+    if (req.method !== 'POST')
+      return oauthError(res, 405, 'invalid_request', 'Method not allowed.');
+    if (!rateAllow('oauth-token-ip:' + ip, 120, 600))
+      return oauthError(res, 429, 'invalid_request',
+        'Too many attempts. Try again later.');
+    const form = await readForm(req);
+    const client = oauthClientAuth(req, form);
+    if (!client) {
+      audit('oauth_client_auth_failed', 'ip=' + ip);
+      return oauthError(res, 401, 'invalid_client',
+        'Client authentication failed.');
+    }
+    if (form.grant_type === 'authorization_code') {
+      const result = oauthExchangeCode(issuer, client, form.code || '',
+        form.code_verifier || '', form.redirect_uri || '');
+      if (!result.ok) {
+        audit('oauth_token_rejected',
+          'ip=' + ip + ' client=' + client.clientId);
+        return oauthError(res, 400, 'invalid_grant',
+          'Code is not valid.');
+      }
+      audit('oauth_token_issued',
+        'ip=' + ip + ' client=' + client.clientId);
+      return sendJson(res, 200, result.tokens,
+        { 'Cache-Control': 'no-store', Pragma: 'no-cache' });
+    }
+    if (form.grant_type === 'refresh_token') {
+      const key = 'oauthrefresh:' + sha256Hex(form.refresh_token || '');
+      const record = getExtra(key, null);
+      if (!record)
+        return oauthError(res, 400, 'invalid_grant',
+          'Refresh token is not valid.');
+      if (record.used || record.revoked) {
+        oauthRevokeFamily(record.family);
+        audit('oauth_refresh_reuse',
+          'ip=' + ip + ' client=' + client.clientId);
+        return oauthError(res, 400, 'invalid_grant',
+          'Refresh token was already used.');
+      }
+      if (record.clientId !== client.clientId ||
+          record.expires <= Date.now()) {
+        record.revoked = true;
+        setExtra(key, record);
+        saveDb();
+        return oauthError(res, 400, 'invalid_grant',
+          'Refresh token is not valid.');
+      }
+      let scopes = record.scopes;
+      if (form.scope) {
+        const wanted = String(form.scope).split(/\s+/).filter(Boolean);
+        if (wanted.some(s => !record.scopes.includes(s)))
+          return oauthError(res, 400, 'invalid_scope',
+            'Scope is wider than the first grant.');
+        scopes = wanted.includes('openid') ? wanted : ['openid', ...wanted];
+      }
+      const user = findUser(record.userId);
+      if (!user || user.bot || user.banned)
+        return oauthError(res, 400, 'invalid_grant',
+          'Refresh token is not valid.');
+      record.used = true;
+      setExtra(key, record);
+      const tokens = oauthIssueTokens(issuer, client, user, scopes,
+        record.nonce, record.authTime, record.family);
+      audit('oauth_refresh_issued',
+        'ip=' + ip + ' user=' + user.username +
+        ' client=' + client.clientId);
+      return sendJson(res, 200, tokens,
+        { 'Cache-Control': 'no-store', Pragma: 'no-cache' });
+    }
+    return oauthError(res, 400, 'unsupported_grant_type',
+      'Grant type is not supported.');
+  }
+
+  if (route === '/oauth/userinfo') {
+    let token = '';
+    const auth = req.headers.authorization || '';
+    const bearer = auth.match(/^Bearer\s+(.+)$/i);
+    if (bearer) token = bearer[1].trim();
+    if (!token && req.method === 'POST') {
+      const form = await readForm(req);
+      token = String(form.access_token || '');
+    }
+    if (!token)
+      return oauthError(res, 401, 'invalid_token', 'Token is missing.');
+    const record = getExtra('oauthaccess:' + sha256Hex(token), null);
+    if (!record || record.revoked || record.expires <= Date.now())
+      return oauthError(res, 401, 'invalid_token', 'Token is not valid.');
+    const user = findUser(record.userId);
+    if (!user || user.bot || user.banned)
+      return oauthError(res, 401, 'invalid_token', 'Token is not valid.');
+    return sendJson(res, 200, oauthClaims(user, record.scopes),
+      { 'Cache-Control': 'no-store' });
+  }
+
+  if (route === '/oauth/introspect' || route === '/oauth/revoke') {
+    if (req.method !== 'POST')
+      return oauthError(res, 405, 'invalid_request', 'Method not allowed.');
+    const form = await readForm(req);
+    const client = oauthClientAuth(req, form);
+    if (!client)
+      return oauthError(res, 401, 'invalid_client',
+        'Client authentication failed.');
+    const token = String(form.token || '');
+    const accessKey = 'oauthaccess:' + sha256Hex(token);
+    const refreshKey = 'oauthrefresh:' + sha256Hex(token);
+    const access = getExtra(accessKey, null);
+    const refresh = getExtra(refreshKey, null);
+    if (route === '/oauth/introspect') {
+      const record = access || refresh;
+      const active = !!record && !record.revoked && !record.used &&
+        record.expires > Date.now() &&
+        record.clientId === client.clientId;
+      if (!active) return sendJson(res, 200, { active: false });
+      const user = findUser(record.userId);
+      return sendJson(res, 200, {
+        active: true, client_id: record.clientId, sub: record.userId,
+        username: user ? user.username : '',
+        scope: (record.scopes || []).join(' '),
+        exp: Math.floor(record.expires / 1000),
+        token_type: access ? 'Bearer' : 'refresh_token'
+      });
+    }
+    if (access && access.clientId === client.clientId) {
+      access.revoked = true;
+      setExtra(accessKey, access);
+      saveDb();
+    }
+    if (refresh && refresh.clientId === client.clientId)
+      oauthRevokeFamily(refresh.family);
+    audit('oauth_token_revoked',
+      'ip=' + ip + ' client=' + client.clientId);
+    return sendJson(res, 200, {},
+      { 'Cache-Control': 'no-store', Pragma: 'no-cache' });
+  }
+
+  if (route === '/oauth/end-session' || route === '/oauth/logout') {
+    const params = req.method === 'POST'
+      ? await readForm(req)
+      : Object.fromEntries(url.searchParams.entries());
+    const auth = currentSession(req);
+    let redirect = String(params.post_logout_redirect_uri || '');
+    if (redirect) {
+      let ok = redirect === issuer || redirect === issuer + '/';
+      if (!ok) {
+        for (const entry of listExtras('oauthclient:')) {
+          const client = entry.value;
+          const uris = client.builtin
+            ? [issuer + '/api/auth/oidc/callback']
+            : (client.redirectUris || []);
+          if (uris.includes(redirect)) { ok = true; break; }
+        }
+      }
+      if (!ok)
+        return oauthHtml(res, 400, 'Sign out failed',
+          '<h1>Sign out failed</h1><p class="error">' +
+          'Redirect URI is not valid.</p>');
+      if (params.state) {
+        const target = new URL(redirect);
+        target.searchParams.set('state', params.state);
+        redirect = target.toString();
+      }
+    }
+    if (req.method === 'GET' && auth && !params.id_token_hint) {
+      const headers = {};
+      const csrf = oauthCsrfCookie(req, headers);
+      return oauthHtml(res, 200, 'Sign out',
+        '<h1>Sign out?</h1><p>Sign out of Hacko as ' +
+        oauthEscape(auth.user.username) + '.</p>' +
+        '<form method="post" action="/oauth/end-session">' +
+        oauthHidden({
+          post_logout_redirect_uri: params.post_logout_redirect_uri || '',
+          state: params.state || ''
+        }) +
+        '<input type="hidden" name="csrf" value="' + csrf + '">' +
+        '<div class="row"><button class="primary" type="submit">' +
+        'Sign out</button></div></form>', headers);
+    }
+    if (req.method === 'POST' && !params.id_token_hint &&
+        !oauthCheckFormCsrf(req, params)) {
+      audit('oauth_csrf_rejected', 'ip=' + ip);
+      return oauthHtml(res, 403, 'Sign out failed',
+        '<h1>Sign out failed</h1><p class="error">Invalid security ' +
+        'token. Reload and try again.</p>');
+    }
+    if (params.refresh_token) {
+      const record = getExtra(
+        'oauthrefresh:' + sha256Hex(params.refresh_token), null);
+      if (record) oauthRevokeFamily(record.family);
+    }
+    if (auth) {
+      delete db.sessions[auth.hash];
+      saveDb();
+      audit('oauth_end_session',
+        'ip=' + ip + ' user=' + auth.user.username);
+    }
+    return oauthRedirect(res, redirect || '/', [
+      'hacko_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0',
+      'hacko_csrf=; Path=/; SameSite=Lax; Max-Age=0'
+    ]);
+  }
+  return oauthError(res, 404, 'invalid_request', 'Not found.');
+}
+
+function oauthValidRedirectUri(uri) {
+  if (!uri || uri.length > 2048 || uri.includes('#') || uri.includes('*'))
+    return false;
+  try {
+    const url = new URL(uri);
+    if (url.protocol === 'https:') return true;
+    return url.protocol === 'http:' &&
+      ['localhost', '127.0.0.1', '::1'].includes(url.hostname);
+  } catch (e) { return false; }
+}
+async function handleOAuthAdmin(req, res, url, user, method, route, parts) {
+  const clientsRoute = route === '/api/admin/oauth/clients' ||
+    route === '/api/admin/sso/clients';
+  const clientRoute = parts.length === 5 && parts[1] === 'admin' &&
+    parts[2] === 'oauth' && parts[3] === 'clients';
+  const rotateRoute = parts.length === 6 && parts[1] === 'admin' &&
+    parts[2] === 'oauth' && parts[3] === 'clients' &&
+    parts[5] === 'rotate-secret';
+  const keysRoute = route === '/api/admin/oauth/keys' ||
+    route === '/api/admin/oauth/keys/rotate';
+  if (!clientsRoute && !clientRoute && !rotateRoute && !keysRoute)
+    return false;
+  if (!isAdmin(user)) {
+    sendError(res, 403, 'Admins only.');
+    return true;
+  }
+  oauthEnsureProvider();
+  const issuer = oauthIssuer(req);
+  if (keysRoute && method === 'GET') {
+    const stored = oauthKeys();
+    sendJson(res, 200, {
+      issuer, activeKid: stored.activeKid,
+      keys: stored.keys.map(k => ({
+        kid: k.kid, alg: 'RS256', active: k.kid === stored.activeKid
+      })),
+      jwksUri: issuer + '/oauth/jwks'
+    });
+    return true;
+  }
+  if (route === '/api/admin/oauth/keys/rotate' && method === 'POST') {
+    await readBody(req).catch(() => ({}));
+    const stored = oauthKeys();
+    const key = oauthMakeKey();
+    stored.keys.push(key);
+    if (stored.keys.length > 5) stored.keys = stored.keys.slice(-5);
+    stored.activeKid = key.kid;
+    setExtra('oauthsigningkey:main', stored);
+    saveDb();
+    audit('oauth_signing_key_rotated', 'user=' + user.username);
+    sendJson(res, 200, { ok: true, activeKid: key.kid, kid: key.kid });
+    return true;
+  }
+  if (clientsRoute && method === 'GET') {
+    const clients = listExtras('oauthclient:')
+      .map(e => oauthClientJson(e.value, issuer));
+    sendJson(res, 200, {
+      clients, issuer,
+      discoveryUrl: issuer + '/.well-known/openid-configuration'
+    });
+    return true;
+  }
+  function readFields(client, body, creating) {
+    if (body.name !== undefined) client.name = String(body.name).trim();
+    if (!client.name || client.name.length > 80 ||
+        !validText(client.name, 80)) return 'Client name is not valid.';
+    const redirects = body.redirectUris !== undefined
+      ? body.redirectUris : body.redirect_uris;
+    if (redirects !== undefined || creating) {
+      const list = Array.isArray(redirects)
+        ? redirects : [redirects].filter(Boolean);
+      client.redirectUris = [];
+      for (const item of list) {
+        const uri = String(item || '').trim();
+        if (!oauthValidRedirectUri(uri))
+          return 'Redirect URIs must be https, or http on localhost, ' +
+            'with no fragment or wildcard.';
+        if (!client.redirectUris.includes(uri))
+          client.redirectUris.push(uri);
+      }
+      if (!client.redirectUris.length)
+        return 'At least one redirect URI is required.';
+    }
+    const scopes = body.scopes !== undefined ? body.scopes : body.scope;
+    if (scopes !== undefined || creating) {
+      client.scopes = Array.isArray(scopes)
+        ? scopes.map(String)
+        : String(scopes || '').split(/\s+/).filter(Boolean);
+      if (!client.scopes.length)
+        client.scopes = ['openid', 'profile', 'email'];
+      if (!client.scopes.includes('openid'))
+        client.scopes.unshift('openid');
+      if (client.scopes.some(s => !OAUTH_SCOPES.includes(s)))
+        return 'Scope is not supported.';
+    }
+    if (body.public !== undefined) client.public = !!body.public;
+    if (body.confidential !== undefined)
+      client.public = !body.confidential;
+    if (body.disabled !== undefined) client.disabled = !!body.disabled;
+    return '';
+  }
+  if (clientsRoute && method === 'POST') {
+    const body = await readBody(req);
+    let clientId = String(body.clientId || body.client_id || '').trim();
+    if (!clientId)
+      clientId = 'hacko_' + crypto.randomBytes(8).toString('hex');
+    if (!/^[A-Za-z0-9_.-]{3,80}$/.test(clientId) ||
+        clientId === OAUTH_BUILTIN_CLIENT) {
+      sendError(res, 400, 'Client ID is not valid.');
+      return true;
+    }
+    if (oauthLoadClient(clientId)) {
+      sendError(res, 409, 'That client ID is taken.');
+      return true;
+    }
+    const client = {
+      clientId, name: '', builtin: false, public: !!body.public,
+      secretHash: '', redirectUris: [], scopes: [], disabled: false,
+      created: Date.now(), updated: Date.now()
+    };
+    const error = readFields(client, body, true);
+    if (error) { sendError(res, 400, error); return true; }
+    let secret = '';
+    if (!client.public) {
+      secret = 'hacko_secret_' + crypto.randomBytes(32).toString('base64url');
+      client.secretHash = sha256Hex(secret);
+    }
+    setExtra('oauthclient:' + clientId, client);
+    saveDb();
+    audit('oauth_client_created',
+      'user=' + user.username + ' client=' + clientId);
+    const out = {
+      ok: true, client: oauthClientJson(client, issuer), clientId
+    };
+    if (secret) out.clientSecret = secret;
+    sendJson(res, 201, out);
+    return true;
+  }
+  const clientId = parts[4] || '';
+  if (clientRoute && method === 'GET') {
+    const client = oauthLoadClient(clientId);
+    if (!client) { sendError(res, 404, 'Client not found.'); return true; }
+    sendJson(res, 200, { client: oauthClientJson(client, issuer) });
+    return true;
+  }
+  if (rotateRoute && method === 'POST') {
+    await readBody(req).catch(() => ({}));
+    if (clientId === OAUTH_BUILTIN_CLIENT) {
+      sendError(res, 400, 'The built-in client has no secret.');
+      return true;
+    }
+    const client = oauthLoadClient(clientId);
+    if (!client) { sendError(res, 404, 'Client not found.'); return true; }
+    const secret = 'hacko_secret_' +
+      crypto.randomBytes(32).toString('base64url');
+    client.public = false;
+    client.secretHash = sha256Hex(secret);
+    client.updated = Date.now();
+    setExtra('oauthclient:' + clientId, client);
+    saveDb();
+    audit('oauth_client_secret_rotated',
+      'user=' + user.username + ' client=' + clientId);
+    sendJson(res, 200, {
+      ok: true, client: oauthClientJson(client, issuer),
+      clientId, clientSecret: secret
+    });
+    return true;
+  }
+  if (clientRoute && ['PATCH', 'PUT', 'POST'].includes(method)) {
+    if (clientId === OAUTH_BUILTIN_CLIENT) {
+      sendError(res, 400, 'The built-in client cannot be edited.');
+      return true;
+    }
+    const client = oauthLoadClient(clientId);
+    if (!client) { sendError(res, 404, 'Client not found.'); return true; }
+    const body = await readBody(req);
+    const wasPublic = !!client.public;
+    const error = readFields(client, body, false);
+    if (error) { sendError(res, 400, error); return true; }
+    let secret = '';
+    if (wasPublic && !client.public) {
+      secret = 'hacko_secret_' + crypto.randomBytes(32).toString('base64url');
+      client.secretHash = sha256Hex(secret);
+    }
+    if (client.public) client.secretHash = '';
+    client.updated = Date.now();
+    setExtra('oauthclient:' + clientId, client);
+    saveDb();
+    audit('oauth_client_updated',
+      'user=' + user.username + ' client=' + clientId);
+    const out = { ok: true, client: oauthClientJson(client, issuer) };
+    if (secret) out.clientSecret = secret;
+    sendJson(res, 200, out);
+    return true;
+  }
+  if (clientRoute && method === 'DELETE') {
+    if (clientId === OAUTH_BUILTIN_CLIENT) {
+      sendError(res, 400, 'The built-in client cannot be deleted.');
+      return true;
+    }
+    if (!oauthLoadClient(clientId)) {
+      sendError(res, 404, 'Client not found.');
+      return true;
+    }
+    setExtra('oauthclient:' + clientId, null);
+    for (const prefix of ['oauthcode:', 'oauthaccess:', 'oauthrefresh:']) {
+      for (const entry of listExtras(prefix)) {
+        if (entry.value && entry.value.clientId === clientId)
+          setExtra(entry.key, null);
+      }
+    }
+    saveDb();
+    audit('oauth_client_deleted',
+      'user=' + user.username + ' client=' + clientId);
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+  sendError(res, 405, 'Method not allowed.');
+  return true;
+}
+
 async function handleOidcPublic(req, res, url) {
   const route = url.pathname;
   const cfg = oidcConfig() || {};
-  const enabled = !!(cfg.enabled && cfg.issuer && cfg.clientId);
+  const mode = oidcMode(oidcConfig());
+  const builtin = mode === 'builtin';
+  const enabled = builtin ||
+    (mode === 'external' && !!(cfg.enabled && cfg.issuer && cfg.clientId));
   if (route === '/api/auth/oidc/config' ||
       route === '/api/auth/sso/config' || route === '/api/oidc/config') {
+    const label = cfg.label || cfg.providerName ||
+      (builtin ? 'Hacko SSO' : 'SSO');
     return sendJson(res, 200, {
-      enabled, configured: !!oidcConfig(),
-      providerName: cfg.label || cfg.providerName || 'SSO',
-      label: cfg.label || cfg.providerName || 'SSO',
+      enabled, mode, builtin, configured: !!oidcConfig(),
+      providerName: label, label,
+      issuer: builtin ? oauthIssuer(req) : (cfg.issuer || ''),
       startUrl: enabled ? '/api/auth/oidc/start' : '',
       loginSupported: true
     });
@@ -3028,10 +4164,21 @@ async function handleOidcPublic(req, res, url) {
   const ip = req.socket.remoteAddress || '';
   if (!rateAllow('oidc-ip:' + ip, 60, 600))
     return sendError(res, 429, 'Too many attempts. Try again later.');
-  if (!enabled) return oidcFail(res, 'SSO is not enabled.');
+  if (!enabled) return sendError(res, 404, 'SSO is not enabled.');
   let discovery;
   try {
-    discovery = await oidcDiscover(cfg);
+    if (builtin) {
+      oauthEnsureProvider();
+      const issuer = oauthIssuer(req);
+      discovery = {
+        issuer,
+        authorization_endpoint: issuer + '/oauth/authorize',
+        token_endpoint: issuer + '/oauth/token',
+        jwks_uri: issuer + '/oauth/jwks'
+      };
+    } else {
+      discovery = await oidcDiscover(cfg);
+    }
   } catch (e) {
     audit('oidc_discovery_failed', 'ip=' + ip);
     return oidcFail(res, 'Sign in failed at the provider.');
@@ -3043,9 +4190,12 @@ async function handleOidcPublic(req, res, url) {
     const challenge = crypto.createHash('sha256')
       .update(verifier).digest('base64url');
     const redirectUri = oidcRedirectUri(req, cfg);
-    const scope = String(cfg.scopes || 'openid email profile');
+    const scope = builtin
+      ? 'openid email profile offline_access'
+      : String(cfg.scopes || 'openid email profile');
     const params = new URLSearchParams({
-      response_type: 'code', client_id: cfg.clientId,
+      response_type: 'code',
+      client_id: builtin ? OAUTH_BUILTIN_CLIENT : cfg.clientId,
       redirect_uri: redirectUri,
       scope: scope.includes('openid') ? scope : 'openid ' + scope,
       state, nonce, code_challenge: challenge,
@@ -3109,6 +4259,22 @@ async function handleOidcPublic(req, res, url) {
   }
   let claims;
   try {
+    if (builtin) {
+      const client = oauthLoadClient(OAUTH_BUILTIN_CLIENT);
+      const result = oauthExchangeCode(discovery.issuer, client, code,
+        cookies.hacko_oidc_verifier, redirectUri);
+      if (!result.ok) throw new Error('token failed');
+      const parts = result.tokens.id_token.split('.');
+      const header = b64UrlJson(parts[0]);
+      const jwk = oauthJwks().keys.find(k => k.kid === header.kid);
+      if (!jwk || header.alg !== 'RS256') throw new Error('bad key');
+      const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+      const verified = crypto.verify('RSA-SHA256',
+        Buffer.from(parts[0] + '.' + parts[1]), key,
+        Buffer.from(parts[2], 'base64url'));
+      if (!verified) throw new Error('bad signature');
+      claims = b64UrlJson(parts[1]);
+    } else {
     const tokenRes = await fetch(discovery.token_endpoint, {
       method: 'POST', headers, body: form.toString(),
       redirect: 'manual', signal: AbortSignal.timeout(10000)
@@ -3136,14 +4302,17 @@ async function handleOidcPublic(req, res, url) {
       key, Buffer.from(parts[2], 'base64url'));
     if (!verified) throw new Error('bad signature');
     claims = b64UrlJson(parts[1]);
+    }
   } catch (e) {
     audit('oidc_verify_failed', 'ip=' + ip);
     return oidcFail(res, 'Sign in failed at the provider.');
   }
-  const issuer = String(cfg.issuer || '').replace(/\/+$/, '');
+  const issuer = builtin ? discovery.issuer
+    : String(cfg.issuer || '').replace(/\/+$/, '');
+  const expectedAud = builtin ? OAUTH_BUILTIN_CLIENT : cfg.clientId;
   const nowSec = Math.floor(Date.now() / 1000);
-  const audOk = claims.aud === cfg.clientId ||
-    (Array.isArray(claims.aud) && claims.aud.includes(cfg.clientId));
+  const audOk = claims.aud === expectedAud ||
+    (Array.isArray(claims.aud) && claims.aud.includes(expectedAud));
   if (String(claims.iss || '').replace(/\/+$/, '') !== issuer || !audOk ||
       !claims.sub || !claims.exp || claims.exp <= nowSec ||
       claims.nonce !== cookies.hacko_oidc_nonce) {
@@ -3721,6 +4890,8 @@ async function handleApi(req, res, url) {
     }
   }
 
+  if (await handleOAuthAdmin(req, res, url, user, method, route, parts))
+    return;
   if (await handleSlackRoutes(req, res, url, user, method, route, parts))
     return;
 
@@ -5991,8 +7162,8 @@ async function handleApi(req, res, url) {
     if ((route === '/api/admin/oidc/config' || route === '/api/admin/oidc') && method === 'GET') {
       const cfg = oidcConfig();
       return sendJson(res, 200, {
-        configured: !!cfg, config: oidcConfigJson(cfg),
-        oidc: oidcConfigJson(cfg) || { enabled: false },
+        configured: !!cfg, config: oidcConfigJson(cfg, req),
+        oidc: oidcConfigJson(cfg, req),
         loginSupported: true
       });
     }
@@ -6015,11 +7186,21 @@ async function handleApi(req, res, url) {
           (parsed.protocol === 'http:' &&
            ['localhost', '127.0.0.1'].includes(parsed.hostname));
       } catch (e) {}
-      const wantEnabled = body.enabled !== undefined ? !!body.enabled
+      let mode = String(body.mode || '').trim().toLowerCase();
+      if (['built-in', 'built_in', 'internal', 'hacko'].includes(mode))
+        mode = 'builtin';
+      if (mode && !['builtin', 'external', 'off'].includes(mode))
+        return sendError(res, 400, 'SSO mode is not valid.');
+      if (!mode && body.issuer !== undefined && issuer) mode = 'external';
+      if (!mode) mode = oidcMode(oidcConfig());
+      const wantEnabled = mode === 'builtin' ? true
+        : mode === 'off' ? false
+        : body.enabled !== undefined ? !!body.enabled
         : !!existing.enabled;
-      if ((wantEnabled || issuer) && (!issuerOk || issuer.length > 300))
+      if (mode === 'external' && (wantEnabled || issuer) &&
+          (!issuerOk || issuer.length > 300))
         return sendError(res, 400, 'Issuer must be an https URL.');
-      if ((wantEnabled || clientId) &&
+      if (mode === 'external' && (wantEnabled || clientId) &&
           (!clientId || clientId.length > 200 ||
            !validText(clientId, 200)))
         return sendError(res, 400, 'Client ID is not valid.');
@@ -6043,25 +7224,29 @@ async function handleApi(req, res, url) {
           : existing.label || existing.providerName || ''))
         .trim().slice(0, 60);
       const cfg = {
-        label, providerName: label,
+        mode, label, providerName: label,
         issuer, clientId, clientSecret, redirectUri, scopes,
         enabled: wantEnabled,
         updatedAt: Date.now(), updatedBy: user.id
       };
       setExtra('oidc:config', cfg);
+      if (mode === 'builtin') oauthEnsureProvider();
       saveDb();
       audit('oidc_config_set', 'user=' + user.username +
-        ' issuer=' + issuer);
+        ' mode=' + mode + ' issuer=' + issuer);
       return sendJson(res, 200, {
-        ok: true, configured: true, config: oidcConfigJson(cfg),
-        oidc: oidcConfigJson(cfg), loginSupported: true
+        ok: true, configured: true, config: oidcConfigJson(cfg, req),
+        oidc: oidcConfigJson(cfg, req), loginSupported: true
       });
     }
     if ((route === '/api/admin/oidc/config' || route === '/api/admin/oidc') && method === 'DELETE') {
       setExtra('oidc:config', null);
+      oauthEnsureProvider();
       saveDb();
       audit('oidc_config_cleared', 'user=' + user.username);
-      return sendJson(res, 200, { ok: true, configured: false });
+      return sendJson(res, 200, {
+        ok: true, configured: false, mode: 'builtin', enabled: true
+      });
     }
     if ((route === '/api/admin/keys' || route === '/api/admin/ekm') &&
         method === 'GET') {
@@ -6551,7 +7736,10 @@ const server = http.createServer(async (req, res) => {
     return sendError(res, 400, 'Bad request.');
   }
   try {
-    if (url.pathname.startsWith('/api/')) {
+    if (url.pathname === '/.well-known/openid-configuration' ||
+        url.pathname.startsWith('/oauth/')) {
+      await handleOAuthProvider(req, res, url);
+    } else if (url.pathname.startsWith('/api/')) {
       await handleApi(req, res, url);
     } else if (url.pathname === '/scim/v2' ||
         url.pathname.startsWith('/scim/v2/')) {
@@ -6571,6 +7759,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) {
+  oauthEnsureProvider();
   saveDb();
   server.listen(PORT, HOST, () => {
     console.log('Hacko running at http://localhost:' + PORT);

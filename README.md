@@ -37,6 +37,9 @@ make
 ```
 
 Open http://localhost:3000 and make an account. First account is owner.
+SSO is on by default: Hacko is its own sign in provider, and the
+login page shows Sign in with Hacko SSO. Other apps can sign people
+in with Hacko too. See SERVER.md.
 
 Needs a C++ compiler, OpenSSL (`libssl-dev`) and SQLite
 (`libsqlite3-0`, or `libsqlite3-dev`).
@@ -59,6 +62,8 @@ encryption included. C++ is the main one.
 node test-cpp.js
 node test.js
 node test-slack.js
+node test-real.js
+node test-sso.js
 ```
 
 sami9889

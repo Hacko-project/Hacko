@@ -61,7 +61,8 @@
       var enabled = !!(cfg.enabled || cfg.oidcEnabled);
       btn.classList.toggle('hidden', !enabled);
       if (!enabled) return;
-      var label = cfg.label || cfg.providerName || cfg.provider || cfg.name || 'SSO';
+      var label = cfg.label || cfg.providerName || cfg.provider || cfg.name ||
+        (cfg.mode === 'builtin' ? 'Hacko SSO' : 'SSO');
       btn.textContent = 'Sign in with ' + label;
       oidcStartUrl = cfg.startUrl || cfg.start || '/api/auth/oidc/start';
     }).catch(function () {

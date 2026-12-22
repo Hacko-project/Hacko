@@ -296,9 +296,11 @@ async function main() {
     // ---- OIDC config validation and public config ----
     const anon = makeClient(base);
     const publicConfig0 = await anon.call('GET', '/api/auth/oidc/config');
-    check('oidc public config disabled at first',
-      publicConfig0.status === 200 && publicConfig0.data.enabled === false &&
-      publicConfig0.data.startUrl === '');
+    check('oidc public config built-in SSO on at first',
+      publicConfig0.status === 200 && publicConfig0.data.enabled === true &&
+      publicConfig0.data.mode === 'builtin' &&
+      publicConfig0.data.providerName === 'Hacko SSO' &&
+      publicConfig0.data.startUrl === '/api/auth/oidc/start');
     const badIssuer = await alice.client.call('PUT', '/api/admin/oidc',
       { enabled: true, issuer: 'not a url', clientId: 'x' });
     check('oidc bad issuer rejected', badIssuer.status === 400);

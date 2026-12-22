@@ -2429,9 +2429,14 @@
     openTool('SSO and SCIM', function (box) {
       box.innerHTML =
         '<div class="panel-section" id="sx-oidc-section">' +
-        '<div class="field-label">OIDC sign in</div>' +
+        '<div class="field-label">SSO sign in</div>' +
         '<div id="sx-oidc-status"><p class="panel-note">Loading...</p></div>' +
-        '<div class="sx-form-grid">' +
+        '<label>Sign in provider <select id="sx-oidc-mode">' +
+        '<option value="builtin">Built-in Hacko SSO</option>' +
+        '<option value="external">External provider</option>' +
+        '<option value="off">Off</option></select></label>' +
+        '<div id="sx-oidc-builtin"></div>' +
+        '<div class="sx-form-grid" id="sx-oidc-external">' +
         '<label>Provider name <input id="sx-oidc-label" placeholder="Company SSO"></label>' +
         '<label>Issuer URL <input id="sx-oidc-issuer" placeholder="https://login.example.com"></label>' +
         '<label>Client ID <input id="sx-oidc-client"></label>' +
@@ -2442,7 +2447,23 @@
         '</div>' +
         '<label class="check-row"><input type="checkbox" id="sx-oidc-enabled"> ' +
         'OIDC sign in on</label>' +
-        btn('Save OIDC settings', 'id="sx-oidc-save"', true) + '</div>' +
+        btn('Save SSO settings', 'id="sx-oidc-save"', true) + '</div>' +
+        '<div class="panel-section" id="sx-oauth-clients-section">' +
+        '<div class="field-label">Apps that use Hacko SSO</div>' +
+        note('Other apps can sign people in with Hacko. ' +
+          'PKCE S256 is required.') +
+        '<div id="sx-oauth-clients"><p class="panel-note">Loading...</p></div>' +
+        '<div id="sx-oauth-secret-out"></div>' +
+        '<div class="sx-form-grid">' +
+        '<label>App name <input id="sx-oauth-name"></label>' +
+        '<label>Redirect URI <input id="sx-oauth-redirect" ' +
+        'placeholder="https://app.example.com/callback"></label>' +
+        '<label>Scopes <input id="sx-oauth-scopes" ' +
+        'value="openid profile email offline_access"></label>' +
+        '</div>' +
+        '<label class="check-row"><input type="checkbox" ' +
+        'id="sx-oauth-public"> Public app, no secret</label>' +
+        btn('Add app', 'id="sx-oauth-create"', true) + '</div>' +
         '<div class="panel-section" id="sx-scim-section">' +
         '<div class="field-label">SCIM provisioning</div>' +
         '<div id="sx-scim-status"><p class="panel-note">Loading...</p></div>' +
@@ -2479,13 +2500,117 @@
           field('#sx-oidc-scopes').value = Array.isArray(cfg.scopes)
             ? cfg.scopes.join(' ') : (cfg.scopes || cfg.scope || '');
           field('#sx-oidc-enabled').checked = !!cfg.enabled;
-          out.innerHTML = note(cfg.enabled
-            ? 'OIDC sign in is on. The login screen shows the SSO button.'
-            : 'OIDC sign in is off.');
+          var mode = cfg.mode || (cfg.enabled ? 'external' : 'off');
+          field('#sx-oidc-mode').value = mode;
+          syncOidcMode();
+          var discovery = cfg.discoveryUrl ||
+            (location.origin + '/.well-known/openid-configuration');
+          field('#sx-oidc-builtin').innerHTML = mode === 'builtin'
+            ? note('Hacko is the sign in provider. No outside account ' +
+                'is needed. Discovery URL: ' + discovery)
+            : '';
+          out.innerHTML = note(mode === 'builtin'
+            ? 'Built-in Hacko SSO is on. The login screen shows ' +
+              'Sign in with Hacko SSO.'
+            : mode === 'external' && cfg.enabled
+              ? 'External SSO is on. The login screen shows the SSO button.'
+              : 'SSO sign in is off.');
         } catch (err) {
           out.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>';
         }
       }
+      function syncOidcMode() {
+        var mode = field('#sx-oidc-mode').value;
+        field('#sx-oidc-external').style.display =
+          mode === 'external' ? '' : 'none';
+        field('#sx-oidc-enabled').parentNode.style.display =
+          mode === 'external' ? '' : 'none';
+      }
+      field('#sx-oidc-mode').onchange = syncOidcMode;
+      async function loadOauthClients() {
+        var out = field('#sx-oauth-clients');
+        try {
+          var d = await H.api('/api/admin/oauth/clients');
+          var clients = d.clients || [];
+          if (!clients.length) {
+            out.innerHTML = note('No apps yet.');
+            return;
+          }
+          out.innerHTML = clients.map(function (c) {
+            var id = c.clientId || c.id || '';
+            var redirects = (c.redirectUris || []).join(', ');
+            var actions = c.builtin ? ' Built-in.' :
+              ' <button type="button" data-oauth-rotate="' + esc(id) +
+              '">New secret</button>' +
+              ' <button type="button" data-oauth-delete="' + esc(id) +
+              '">Delete</button>';
+            return '<p class="panel-note"><strong>' + esc(c.name || id) +
+              '</strong><br>Client ID: ' + esc(id) +
+              '<br>Redirect: ' + esc(redirects) + actions + '</p>';
+          }).join('');
+          out.querySelectorAll('[data-oauth-delete]').forEach(
+            function (button) {
+              button.onclick = async function () {
+                if (!window.confirm('Delete this app?')) return;
+                try {
+                  await H.api('/api/admin/oauth/clients/' +
+                    encodeURIComponent(button.dataset.oauthDelete),
+                    { method: 'DELETE' });
+                  H.toast('App deleted');
+                  loadOauthClients();
+                } catch (err) { fail(err); }
+              };
+            });
+          out.querySelectorAll('[data-oauth-rotate]').forEach(
+            function (button) {
+              button.onclick = async function () {
+                if (!window.confirm('Make a new secret? ' +
+                    'The old secret will stop working.')) return;
+                try {
+                  var d2 = await H.api('/api/admin/oauth/clients/' +
+                    encodeURIComponent(button.dataset.oauthRotate) +
+                    '/rotate-secret', { method: 'POST', body: {} });
+                  showOnce(field('#sx-oauth-secret-out'),
+                    'Copy this client secret now. It is shown once.',
+                    d2.clientSecret || '');
+                  loadOauthClients();
+                } catch (err) { fail(err); }
+              };
+            });
+        } catch (err) {
+          out.innerHTML = '<p class="panel-error">' +
+            esc(err.message) + '</p>';
+        }
+      }
+      field('#sx-oauth-create').onclick = async function () {
+        var name = field('#sx-oauth-name').value.trim();
+        var redirect = field('#sx-oauth-redirect').value.trim();
+        if (!name || !redirect) {
+          H.toast('App name and redirect URI are needed.');
+          return;
+        }
+        try {
+          var d = await H.api('/api/admin/oauth/clients', {
+            method: 'POST',
+            body: {
+              name: name,
+              redirectUris: [redirect],
+              scopes: field('#sx-oauth-scopes').value.trim(),
+              public: field('#sx-oauth-public').checked
+            }
+          });
+          field('#sx-oauth-name').value = '';
+          field('#sx-oauth-redirect').value = '';
+          if (d.clientSecret) {
+            showOnce(field('#sx-oauth-secret-out'),
+              'Copy this client secret now. It is shown once. ' +
+              'Client ID: ' + d.clientId, d.clientSecret);
+          } else {
+            H.toast('App added. Client ID: ' + d.clientId);
+          }
+          loadOauthClients();
+        } catch (err) { fail(err); }
+      };
       async function loadScim() {
         var out = field('#sx-scim-status');
         try {
@@ -2504,8 +2629,12 @@
         }
       }
       field('#sx-oidc-save').onclick = async function () {
+        var mode = field('#sx-oidc-mode').value;
         var body = {
-          enabled: field('#sx-oidc-enabled').checked,
+          mode: mode,
+          enabled: mode === 'builtin' ? true
+            : mode === 'off' ? false
+            : field('#sx-oidc-enabled').checked,
           label: field('#sx-oidc-label').value.trim(),
           providerName: field('#sx-oidc-label').value.trim(),
           issuer: field('#sx-oidc-issuer').value.trim(),
@@ -2515,14 +2644,16 @@
         };
         var secret = field('#sx-oidc-secret').value;
         if (secret) body.clientSecret = secret;
-        if (body.enabled && (!body.issuer || !body.clientId)) {
-          H.toast('Issuer URL and client ID are needed to turn OIDC on.');
+        if (mode === 'external' && body.enabled &&
+            (!body.issuer || !body.clientId)) {
+          H.toast('Issuer URL and client ID are needed for ' +
+            'an external provider.');
           return;
         }
         try {
           await H.api('/api/admin/oidc', { method: 'POST', body: body });
           field('#sx-oidc-secret').value = '';
-          H.toast('OIDC settings saved');
+          H.toast('SSO settings saved');
           loadOidc();
           if (H.loadOidc) H.loadOidc();
         } catch (err) { fail(err); }
@@ -2571,6 +2702,7 @@
         } catch (err) { fail(err); }
       };
       loadOidc();
+      loadOauthClients();
       loadScim();
       if (focus) {
         var target = field('#sx-' + focus + '-section');

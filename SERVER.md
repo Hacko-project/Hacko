@@ -61,26 +61,93 @@ longer opens the database. If the key came from the env var, set
 the key file, Hacko updates the file itself. `GET /api/admin/ekm`
 shows the version and where the key came from.
 
-## Single sign on (OIDC)
+## Single sign on (SSO)
 
-An admin sets the provider with `PUT /api/admin/oidc`:
+SSO is on by default. Hacko is its own identity provider, so no
+outside account is needed. The login page shows
+**Sign in with Hacko SSO** and the full round trip works on a fresh
+install with no setup. People can sign in or make an account on the
+Hacko SSO page.
+
+On first start Hacko makes an RSA signing key and a built-in client
+(`hacko-web`). The private key is encrypted in the database, the
+same as other secrets. ID tokens are signed RS256. Provider URLs:
+
+- Discovery: `/.well-known/openid-configuration`
+- Authorize: `/oauth/authorize`
+- Token: `/oauth/token`
+- Keys: `/oauth/jwks`
+- User info: `/oauth/userinfo`
+- Revoke: `/oauth/revoke`
+- Introspect: `/oauth/introspect`
+- Sign out: `/oauth/end-session`
+
+The issuer is your public address, worked out from the request.
+Behind a proxy or on a domain, set it yourself so tokens keep the
+same issuer:
 
 ```
-{"enabled": true, "issuer": "https://id.example.com",
+HACKO_PUBLIC_URL=https://chat.example.com
+```
+
+Use HTTPS in public. Plain HTTP is fine on localhost for testing.
+
+### Other apps sign in with Hacko
+
+An admin opens **SSO and SCIM** in the app and adds the app under
+**Apps that use Hacko SSO**, or uses the API:
+
+```
+POST /api/admin/oauth/clients
+{"name": "My app",
+ "redirectUris": ["https://app.example.com/callback"],
+ "scopes": ["openid", "profile", "email", "offline_access"]}
+```
+
+The reply has the client ID and a client secret. The secret is
+shown once and stored hashed. Redirect URIs must match exactly.
+They must be https, or http on localhost. Public apps can skip the
+secret, but every app must use authorization code flow with PKCE
+S256, state and nonce. Scopes are `openid`, `profile`, `email` and
+`offline_access`. People see a consent screen for outside apps.
+Codes are single use and expire in 5 minutes. Refresh tokens rotate
+on every use, and using an old one again revokes the whole family.
+User info returns `sub`, `preferred_username`, `name`, `email` when
+the email scope was given, and `picture: null`.
+
+Admins can list, edit and delete clients at
+`/api/admin/oauth/clients`, make a new secret with
+`POST /api/admin/oauth/clients/<id>/rotate-secret`, and rotate the
+signing key with `POST /api/admin/oauth/keys/rotate`. Old keys stay
+in `/oauth/jwks` so tokens already issued still check out.
+
+### Use an external provider instead
+
+An admin can switch the login button to an outside OIDC provider in
+**SSO and SCIM**, or with the API:
+
+```
+PUT /api/admin/oidc
+{"mode": "external", "enabled": true,
+ "issuer": "https://id.example.com",
  "clientId": "...", "clientSecret": "...", "providerName": "Example"}
 ```
 
 Register the redirect URL `https://your-domain/api/auth/oidc/callback`
-with the provider. Hacko uses the authorization code flow with PKCE
-and checks the id token signature (RS256 against the provider JWKS),
-issuer, audience, expiry and nonce. The client secret is encrypted at
-rest and never returned. The login page reads
-`GET /api/auth/oidc/config` and sends people to
-`/api/auth/oidc/start`. Accounts are matched by provider subject,
-then by email, then created. There is no SAML.
+with that provider. Hacko uses the authorization code flow with
+PKCE and checks the id token signature (RS256 against the provider
+JWKS), issuer, audience, expiry and nonce. The client secret is
+encrypted at rest and never returned. Accounts are matched by
+provider subject, then by email, then created. There is no SAML.
 
-Plain http issuers are refused. `HACKO_OIDC_ALLOW_HTTP=1` allows them
-for local test providers only.
+Switch back with `{"mode": "builtin"}`, or turn the login button
+off with `{"mode": "off"}`. Turning it off only hides Hacko login
+SSO. Apps already set up against Hacko as a provider keep working
+until their client is deleted. Deleting the SSO config returns to
+built-in Hacko SSO.
+
+Plain http external issuers are refused.
+`HACKO_OIDC_ALLOW_HTTP=1` allows them for local test providers only.
 
 ## SCIM provisioning
 

@@ -188,3 +188,138 @@ static bool verifyRs256Jwt(const std::string& token, const Json& jwks,
   error.clear();
   return true;
 }
+
+// ---- Built-in provider signing helpers ----
+// RSA key generation, PEM storage form, JWK export and RS256 signing.
+// The private key PEM is encrypted by the caller before it is stored.
+#include <openssl/bio.h>
+#include <openssl/pem.h>
+
+struct RsaSigningKey {
+  std::string kid;
+  std::string privateKeyPem;
+  std::string modulus;   // raw bytes
+  std::string exponent;  // raw bytes
+};
+
+static std::string bnToBytes(const BIGNUM* bn) {
+  if (!bn) return "";
+  int size = BN_num_bytes(bn);
+  if (size <= 0) return "";
+  std::string out(static_cast<size_t>(size), '\0');
+  BN_bn2bin(bn, reinterpret_cast<unsigned char*>(&out[0]));
+  return out;
+}
+
+static bool rsaKeyParts(EVP_PKEY* pkey, std::string& modulus,
+                        std::string& exponent) {
+  BIGNUM* n = nullptr;
+  BIGNUM* e = nullptr;
+  bool ok = EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_N, &n) == 1 &&
+            EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_E, &e) == 1;
+  if (ok) {
+    modulus = bnToBytes(n);
+    exponent = bnToBytes(e);
+    ok = !modulus.empty() && !exponent.empty();
+  }
+  if (n) BN_free(n);
+  if (e) BN_free(e);
+  return ok;
+}
+
+static std::string rsaKidFor(const std::string& modulus,
+                             const std::string& exponent) {
+  return toHex(sha256("hacko-rsa:" + modulus + ":" + exponent)).substr(0, 32);
+}
+
+static bool generateRsaSigningKey(RsaSigningKey& out) {
+  EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
+  EVP_PKEY* pkey = nullptr;
+  bool ok = ctx && EVP_PKEY_keygen_init(ctx) == 1 &&
+            EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, 2048) > 0 &&
+            EVP_PKEY_keygen(ctx, &pkey) == 1 && pkey;
+  if (ctx) EVP_PKEY_CTX_free(ctx);
+  if (!ok) {
+    if (pkey) EVP_PKEY_free(pkey);
+    return false;
+  }
+  BIO* bio = BIO_new(BIO_s_mem());
+  ok = bio && PEM_write_bio_PrivateKey(bio, pkey, nullptr, nullptr, 0,
+                                       nullptr, nullptr) == 1;
+  if (ok) {
+    char* data = nullptr;
+    long size = BIO_get_mem_data(bio, &data);
+    if (size > 0 && data) out.privateKeyPem.assign(data, static_cast<size_t>(size));
+    else ok = false;
+  }
+  if (bio) BIO_free(bio);
+  if (ok) ok = rsaKeyParts(pkey, out.modulus, out.exponent);
+  EVP_PKEY_free(pkey);
+  if (!ok) return false;
+  out.kid = rsaKidFor(out.modulus, out.exponent);
+  return true;
+}
+
+// Loads a stored PEM and fills kid/modulus/exponent. The PEM itself is
+// kept in out.privateKeyPem.
+static bool loadRsaSigningKey(const std::string& pem, RsaSigningKey& out) {
+  BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+  if (!bio) return false;
+  EVP_PKEY* pkey = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+  BIO_free(bio);
+  if (!pkey) return false;
+  bool ok = EVP_PKEY_base_id(pkey) == EVP_PKEY_RSA &&
+            rsaKeyParts(pkey, out.modulus, out.exponent);
+  EVP_PKEY_free(pkey);
+  if (!ok) return false;
+  out.privateKeyPem = pem;
+  out.kid = rsaKidFor(out.modulus, out.exponent);
+  return true;
+}
+
+static Json rsaJwkJson(const RsaSigningKey& key) {
+  Json jwk = Json::object();
+  jwk.set("kty", Json::string("RSA"));
+  jwk.set("use", Json::string("sig"));
+  jwk.set("alg", Json::string("RS256"));
+  jwk.set("kid", Json::string(key.kid));
+  jwk.set("n", Json::string(b64UrlEncode(key.modulus)));
+  jwk.set("e", Json::string(b64UrlEncode(key.exponent)));
+  return jwk;
+}
+
+static bool signRs256Jwt(const RsaSigningKey& key, const Json& claims,
+                         std::string& token) {
+  Json header = Json::object();
+  header.set("alg", Json::string("RS256"));
+  header.set("typ", Json::string("JWT"));
+  header.set("kid", Json::string(key.kid));
+  std::string signingInput = b64UrlEncode(jsonStringify(header)) + "." +
+                             b64UrlEncode(jsonStringify(claims));
+  BIO* bio = BIO_new_mem_buf(key.privateKeyPem.data(),
+                             static_cast<int>(key.privateKeyPem.size()));
+  if (!bio) return false;
+  EVP_PKEY* pkey = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+  BIO_free(bio);
+  if (!pkey) return false;
+  EVP_MD_CTX* mdCtx = EVP_MD_CTX_new();
+  size_t sigSize = 0;
+  bool ok = mdCtx &&
+      EVP_DigestSignInit(mdCtx, nullptr, EVP_sha256(), nullptr, pkey) == 1 &&
+      EVP_DigestSignUpdate(mdCtx, signingInput.data(),
+                           signingInput.size()) == 1 &&
+      EVP_DigestSignFinal(mdCtx, nullptr, &sigSize) == 1 && sigSize > 0;
+  std::string signature;
+  if (ok) {
+    signature.assign(sigSize, '\0');
+    ok = EVP_DigestSignFinal(
+             mdCtx, reinterpret_cast<unsigned char*>(&signature[0]),
+             &sigSize) == 1;
+    signature.resize(sigSize);
+  }
+  if (mdCtx) EVP_MD_CTX_free(mdCtx);
+  EVP_PKEY_free(pkey);
+  if (!ok) return false;
+  token = signingInput + "." + b64UrlEncode(signature);
+  return true;
+}

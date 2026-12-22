@@ -10,7 +10,8 @@
     "start": "./hacko-server",
     "start:node": "node server.js",
     "test": "node test-cpp.js",
-    "test:node": "node test.js"
+    "test:node": "node test.js",
+    "test:sso": "node test-sso.js"
   },
   "version": "0.3.0"
 }
