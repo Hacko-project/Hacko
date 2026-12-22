@@ -204,3 +204,30 @@ Set `HACKO_ENCRYPTION_KEY` in the compose file or your shell first,
 or the generated key file lands in the data volume.
 
 sami9889
+
+
+## Account memory, passkeys, magic links and push
+
+Remember me keeps a session for 90 days instead of 7. Each remembered
+account gets its own cookies on that browser, so the login screen can
+show recent accounts and switch without a password while that session
+is still valid. Forget removes that session. Sign out everywhere
+revokes every session for the account. Trusted devices are listed in
+the app and can be removed.
+
+Passkeys use WebAuthn ES256. They need HTTPS in public, or localhost.
+Magic sign in links last 15 minutes and work once. There is no email
+sender built in: the link is written to the server log and listed for
+admins in the app under Memory and more, Admin. Code login shows a
+short code on the new device; a signed in device approves it under
+Approve a login. It is a code and link, no QR image is drawn.
+
+Web Push keys are made on first use and stored encrypted. Push needs
+HTTPS and browser permission. The PWA caches only the app shell,
+never API replies, and queues messages sent while offline.
+
+Admin sign in policy can require 2FA, cap session days, set password
+expiry, approved signup email domains and allowed upload file types.
+The owner is exempt from some lockout rules so the workspace cannot
+lock itself out. Slack export import takes the parsed export from the
+browser import tool. Workspace export is JSON or a zip.

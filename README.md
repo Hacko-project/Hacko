@@ -6,6 +6,27 @@ messages, slash commands, webhooks, canvas, tasks, events, bookmarks,
 custom emoji, invite links, roles, 2FA, voice notes, and voice/video
 calls with screen share.
 
+Account memory round: remember me for 90 days, recent accounts and
+account switcher, add another account, sign out everywhere, trusted
+devices, passkey login, magic sign in links, code login approved from
+a signed in device, remembered servers, installable PWA with offline
+message queue and push. More Slack parity: Connect directory and
+shared invites, recap and search answers with citations, local writing
+help and translate, workflow builder v2 with conditions, variables,
+form and reaction triggers and run history, canvas comments, versions,
+sharing and embeds, list fields, views and automations, clip
+transcripts, captions, comments and playlists, huddle thread,
+recording consent and settings, search v2 tabs and operators,
+notification inbox and focus time, profile photo and cover, working
+hours, calendar busy, pronunciation, admin analytics CSV, bulk
+actions, auth policy, audit stream, app installs, slash directory,
+interactive buttons and modals, app home, accessibility tools, Slack
+export import and workspace export. Open Memory and more in the app.
+Call check in the header shows secure context, mic and camera
+permission, devices, signaling, ICE state and the last error, with a
+copy button. If the mic is denied or the page is not a secure
+context, calls still ring and join with no media and a plain banner.
+
 Slack parity round: huddles, canvas docs, lists with board view,
 clips, workflow builder (manual, keyword and schedule triggers),
 local thread and channel summaries, activity, later with saved
@@ -64,6 +85,10 @@ node test.js
 node test-slack.js
 node test-real.js
 node test-sso.js
+node test-call.js
+node test-call-start.js
+node test-memory.js
+node test-memory-node.js
 ```
 
 sami9889

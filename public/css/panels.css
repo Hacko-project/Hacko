@@ -195,6 +195,25 @@ body.strong-focus :focus-visible { outline: 3px solid var(--text); outline-offse
 }
 .call-tile-state { color: #cccccc; }
 .call-actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+.call-banner {
+  border: 1px solid var(--border-strong); border-radius: 6px;
+  background: var(--bg-soft); color: var(--text);
+  padding: 9px 12px; margin: 8px 0; font-size: 14px; text-align: left;
+}
+.call-diagnostics {
+  border: 1px solid var(--border); border-radius: 6px;
+  margin: 12px 0 4px; padding: 10px 12px; text-align: left;
+  background: var(--bg);
+}
+.call-diagnostics-title { font-weight: bold; margin-bottom: 6px; }
+.call-diagnostics-text {
+  white-space: pre-wrap; word-break: break-word;
+  font-size: 12px; line-height: 1.45; max-height: 320px;
+  overflow: auto; margin: 0 0 10px; color: var(--text);
+}
+.call-diagnostics-actions {
+  display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-start;
+}
 .btn-call-accept {
   background: #15803d; color: #ffffff; border: none; border-radius: 6px;
   padding: 9px 16px; font-size: 15px; font-weight: bold;

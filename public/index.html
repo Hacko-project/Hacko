@@ -5,14 +5,24 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hacko</title>
 <meta name="description" content="Hacko, channels, direct messages and threads.">
+<meta name="theme-color" content="#111111">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Hacko">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
 <link rel="stylesheet" href="/css/base.css">
 <link rel="stylesheet" href="/css/layout.css">
 <link rel="stylesheet" href="/css/messages.css">
 <link rel="stylesheet" href="/css/modals.css">
 <link rel="stylesheet" href="/css/panels.css">
 <link rel="stylesheet" href="/css/slack.css">
+<link rel="stylesheet" href="/css/memory.css">
 </head>
 <body>
+<a class="mem-skip" href="#composer-input" id="mem-skip">Skip to messages</a>
+<div class="mem-live" id="mem-live" aria-live="polite" role="status"></div>
 <div id="auth" class="auth hidden">
   <section class="auth-brand">
     <div class="brand-lockup">
@@ -32,7 +42,7 @@
       <h2 id="auth-title">Log in to Hacko</h2>
       <p class="auth-sub" id="auth-sub">Log in</p>
       <label>Username
-        <input id="auth-username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+        <input id="auth-username" autocomplete="username webauthn" autocapitalize="none" spellcheck="false" enterkeyhint="next" required>
         <span class="field-error hidden" id="username-error"></span>
       </label>
       <label id="display-name-row" class="hidden">Display name
@@ -40,7 +50,7 @@
       </label>
       <label>Password
         <span class="password-wrap">
-          <input id="auth-password" type="password" autocomplete="current-password" minlength="8" required>
+          <input id="auth-password" type="password" autocomplete="current-password webauthn" enterkeyhint="go" minlength="8" required>
           <button type="button" class="show-password" id="show-password">Show</button>
         </span>
         <span class="field-error hidden" id="password-error"></span>
@@ -48,10 +58,29 @@
       <label id="totp-row" class="hidden">2FA code
         <input id="auth-totp" inputmode="numeric" autocomplete="one-time-code" maxlength="12" placeholder="123456">
       </label>
+      <label class="mem-remember"><input type="checkbox" id="auth-remember" checked> Remember me on this device</label>
+      <label>Device name <span class="optional">optional</span>
+        <input id="auth-device-name" autocomplete="off" maxlength="60" placeholder="This device">
+      </label>
+      <div class="mem-recent hidden" id="recent-accounts-wrap">
+        <h3>Recent accounts</h3>
+        <div id="recent-accounts"></div>
+      </div>
       <p id="auth-error" class="error hidden" role="alert"></p>
       <button type="submit" id="auth-submit" class="btn-primary">Log in</button>
       <button type="button" id="oidc-btn" class="btn-secondary hidden">Sign in with Hacko SSO</button>
       <p class="auth-switch"><span id="auth-switch-text">No account?</span> <a href="#" id="auth-switch-link">Sign up</a></p>
+      <div class="mem-auth-alt" id="auth-alt">
+        <h3>Other ways to log in</h3>
+        <label>Username or email for a magic link
+          <input id="magic-identity" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="Username or email">
+        </label>
+        <button type="button" id="magic-btn" class="btn-secondary">Email me a magic link</button>
+        <button type="button" id="passkey-login-btn" class="btn-secondary">Log in with a passkey</button>
+        <button type="button" id="qr-login-btn" class="btn-secondary">Log in with a code from another device</button>
+        <div id="qr-login-area"></div>
+        <p class="mem-note" id="auth-alt-note"></p>
+      </div>
     </form>
   </section>
 </div>
@@ -61,6 +90,7 @@
     <div class="rail-workspace" title="Hacko"><svg class="logo-mark rail-logo" viewBox="0 0 48 48" aria-hidden="true"><rect x="2" y="2" width="44" height="44" rx="9" fill="#111111"/><path d="M16 13v22M32 13v22" stroke="#ffffff" stroke-width="5.5" stroke-linecap="square"/><path d="M16 24h16" stroke="#555555" stroke-width="5.5" stroke-linecap="square"/></svg></div>
     <button class="rail-btn rail-search" id="open-search" type="button" title="Search (Ctrl K)" aria-label="Search">&#8981;<span class="rail-btn-label">Search</span><kbd id="search-kbd">Ctrl K</kbd></button>
     <button class="rail-btn" id="theme-btn" type="button" title="Light or dark" aria-label="Light or dark">&#9789;</button>
+    <button class="rail-btn mem-rail-btn" id="mem-rail-btn" type="button" title="Memory and more" aria-label="Memory and more">More</button>
     <div class="rail-spacer"></div>
     <button class="rail-me" id="rail-me" title="Profile" type="button"></button>
     <button class="topbar-avatar" id="topbar-avatar" title="Profile" aria-hidden="true" tabindex="-1" type="button"></button>
@@ -71,6 +101,11 @@
       <div class="sidebar-head">
         <div><div class="workspace-name" id="workspace-name">Hacko</div><div class="workspace-sub" id="workspace-sub">your workspace</div></div>
         <button class="icon-btn sidebar-close" id="sidebar-close" title="Close sidebar" type="button">&times;</button>
+      </div>
+      <div class="mem-switchers" id="mem-switchers">
+        <button type="button" id="account-switch-btn">Accounts</button>
+        <button type="button" id="workspace-switch-btn">Servers</button>
+        <button type="button" id="mem-more-btn">More</button>
       </div>
       <div class="sidebar-search"><input id="sidebar-filter" type="search" placeholder="Filter" aria-label="Filter"></div>
       <div class="sidebar-scroll">
@@ -102,7 +137,7 @@
       </footer>
     </aside>
 
-    <main class="main" id="main">
+    <main class="main" id="main" tabindex="-1">
       <header class="main-head">
         <button class="icon-btn menu-btn" id="menu-btn" title="Open sidebar" aria-label="Open sidebar" type="button">&#9776;</button>
         <div class="main-title-wrap"><div class="main-title" id="room-title">#general</div><div class="main-topic" id="room-topic"></div></div>
@@ -381,6 +416,7 @@
 <script src="/js/settings.js"></script>
 <script src="/js/call.js"></script>
 <script src="/js/slack.js"></script>
+<script src="/js/memory.js"></script>
 <script src="/js/app.js"></script>
 </body>
 </html>
