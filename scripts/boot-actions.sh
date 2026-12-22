@@ -45,15 +45,36 @@ PORT=3000 DATA_FILE="$PWD/data/hacko.db" UPLOAD_DIR="$PWD/data/uploads" ./hacko-
 SERVER_PID=$!
 trap "kill $SERVER_PID $TURN_PID 2>/dev/null" EXIT
 
+READY=""
 for i in $(seq 1 30); do
-  if curl -sf http://127.0.0.1:3000/ > /dev/null; then break; fi
+  if curl -sf http://127.0.0.1:3000/ > /dev/null; then READY=1; break; fi
+  if ! kill -0 "$SERVER_PID" 2> /dev/null; then break; fi
   sleep 1
 done
+if [ -z "$READY" ]; then
+  echo "Hacko did not start. The first error above this line is the reason."
+  echo "No tunnel was started, so there is no public URL for this run."
+  exit 1
+fi
 echo "Hacko running on http://127.0.0.1:3000"
 
-if [ "${HACKO_DB:-}" = "mysql" ] && command -v mysql > /dev/null 2>&1; then
-  echo "MySQL tables in ${HACKO_MYSQL_DATABASE:-hacko}:"
-  mysql -h "${HACKO_MYSQL_HOST:-127.0.0.1}" -P "${HACKO_MYSQL_PORT:-3306}" -u "${HACKO_MYSQL_USER:-hacko}" -p"${HACKO_MYSQL_PASSWORD:-}" "${HACKO_MYSQL_DATABASE:-hacko}" -e "SHOW TABLES;" || echo "Could not list tables yet."
+if [ "${HACKO_DB:-}" = "mysql" ]; then
+  if command -v mysql > /dev/null 2>&1; then
+    echo "MySQL tables in ${HACKO_MYSQL_DATABASE:-hacko}:"
+    TABLES=""
+    for i in 1 2 3 4 5; do
+      TABLES=$(MYSQL_PWD="${HACKO_MYSQL_PASSWORD:-}" mysql -N -h "${HACKO_MYSQL_HOST:-127.0.0.1}" -P "${HACKO_MYSQL_PORT:-3306}" -u "${HACKO_MYSQL_USER:-hacko}" "${HACKO_MYSQL_DATABASE:-hacko}" -e "SHOW TABLES;" 2> /dev/null) && [ -n "$TABLES" ] && break
+      sleep 1
+    done
+    if [ -n "$TABLES" ]; then
+      echo "$TABLES"
+      echo "Table count: $(printf '%s\n' "$TABLES" | wc -l | tr -d ' ')"
+    else
+      echo "Could not list tables. Hacko is running, so check sql_user and sql_password match the MySQL service."
+    fi
+  else
+    echo "MySQL is on, but this runner has no mysql client, so tables cannot be listed here."
+  fi
 fi
 
 if [ ! -x ./cloudflared ]; then
