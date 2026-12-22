@@ -24,7 +24,8 @@ echo "Starting tunnel. Your public URL prints below."
 TUNNEL_PID=$!
 URL=""
 for i in $(seq 1 45); do
-  URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -1 || true)
+  URL=$(grep -E 'Your quick Tunnel has been created|trycloudflare\.com' tunnel.log | grep -vE 'ERR|error|failed|Requesting' | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | head -1 || true)
+  if [ -n "$URL" ] && ! curl -sf -m 5 "$URL/" > /dev/null 2>&1; then URL=""; fi
   if [ -n "$URL" ]; then break; fi
   if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then break; fi
   sleep 1
