@@ -5,6 +5,9 @@ cd "$(dirname "$0")/.."
 make
 mkdir -p data/uploads
 
+# Empty key from a workflow secret that is not set must not kill the server.
+if [ -z "${HACKO_ENCRYPTION_KEY:-}" ]; then unset HACKO_ENCRYPTION_KEY; fi
+
 # TURN for calls. Honest limit: a GitHub Actions runner has no inbound
 # UDP and the tunnel below only carries HTTP, so a TURN server running
 # here cannot relay calls for outside users. TURN must run on a real
