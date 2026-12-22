@@ -1,7 +1,8 @@
 #pragma once
 // Data model and persistence. Single translation unit: hacko-server.cpp
 // includes this header once. g_dataFile is defined in hacko-server.cpp.
-// Persistence is SQLite (WAL, prepared statements only). Personal fields
+// Persistence is SQLite by default (WAL, prepared statements only), or
+// MySQL/MariaDB when HACKO_DB=mysql. Personal fields
 // and message text are AES-256-GCM encrypted before they reach SQL.
 #include <algorithm>
 #include <chrono>
@@ -610,7 +611,7 @@ static bool dbFromJson(const Json& root, Db& db) {
 }
 
 static const char* SCHEMA_SQL = R"SQL(
-CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS meta(`key` TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS users(
   id TEXT PRIMARY KEY, username_index TEXT NOT NULL,
   username_enc TEXT NOT NULL, display_name_enc TEXT NOT NULL,
@@ -783,10 +784,187 @@ CREATE INDEX IF NOT EXISTS idx_extras_kind_room ON extras(kind, room);
 CREATE INDEX IF NOT EXISTS idx_extras_owner ON extras(owner_id);
 )SQL";
 
+// Same tables for MySQL/MariaDB. Key columns are VARCHAR(191) so they can
+// be indexed under utf8mb4, long encrypted text is LONGTEXT, and the
+// binary collation keeps name uniqueness case sensitive like SQLite.
+static const char* MYSQL_SCHEMA_SQL = R"SQL(
+CREATE TABLE IF NOT EXISTS meta(`key` VARCHAR(191) PRIMARY KEY, value LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS users(
+  id VARCHAR(191) PRIMARY KEY, username_index VARCHAR(191) NOT NULL,
+  username_enc LONGTEXT NOT NULL, display_name_enc LONGTEXT NOT NULL,
+  email_enc LONGTEXT NOT NULL, bio_enc LONGTEXT NOT NULL, status_enc LONGTEXT NOT NULL,
+  pronouns_enc LONGTEXT NOT NULL, links_enc LONGTEXT NOT NULL,
+  salt VARCHAR(191) NOT NULL, pass_hash VARCHAR(191) NOT NULL, iterations BIGINT NOT NULL,
+  bot BIGINT NOT NULL, admin BIGINT NOT NULL, role VARCHAR(512) NOT NULL,
+  presence VARCHAR(512) NOT NULL, banned BIGINT NOT NULL, timeout_until BIGINT NOT NULL,
+  totp_secret_enc LONGTEXT NOT NULL, totp_enabled BIGINT NOT NULL,
+  timezone VARCHAR(512) NOT NULL, dnd BIGINT NOT NULL, status_emoji VARCHAR(512) NOT NULL,
+  avatar_color VARCHAR(512) NOT NULL, created BIGINT NOT NULL, last_seen BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_index ON users(username_index);
+CREATE TABLE IF NOT EXISTS sessions(
+  token_hash VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL REFERENCES users(id),
+  csrf_hash VARCHAR(191) NOT NULL, expires BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS channels(
+  id VARCHAR(191) PRIMARY KEY, name VARCHAR(191) NOT NULL, topic LONGTEXT NOT NULL,
+  description LONGTEXT NOT NULL, category VARCHAR(512) NOT NULL,
+  slow_mode_sec BIGINT NOT NULL, read_only BIGINT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL,
+  is_private BIGINT NOT NULL, archived BIGINT NOT NULL,
+  members_set BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_name ON channels(name);
+CREATE TABLE IF NOT EXISTS channel_members(
+  channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  user_id VARCHAR(191) NOT NULL REFERENCES users(id),
+  PRIMARY KEY(channel_id, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_channel_members_user ON channel_members(user_id);
+CREATE TABLE IF NOT EXISTS files(
+  id VARCHAR(191) PRIMARY KEY, name VARCHAR(512) NOT NULL, size BIGINT NOT NULL,
+  type VARCHAR(512) NOT NULL, stored_name VARCHAR(512) NOT NULL,
+  uploader_id VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_files_uploader ON files(uploader_id);
+CREATE TABLE IF NOT EXISTS messages(
+  id VARCHAR(191) PRIMARY KEY, room VARCHAR(191) NOT NULL, author_id VARCHAR(191) NOT NULL,
+  text_enc LONGTEXT NOT NULL, ts BIGINT NOT NULL, parent_id VARCHAR(191) NOT NULL,
+  quote_id VARCHAR(191) NOT NULL, edited BIGINT NOT NULL, deleted BIGINT NOT NULL,
+  type VARCHAR(512) NOT NULL, pinned BIGINT NOT NULL,
+  forwarded_room VARCHAR(191) NOT NULL, forwarded_author_enc LONGTEXT NOT NULL,
+  webhook_name_enc LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_messages_room_ts ON messages(room, ts);
+CREATE INDEX IF NOT EXISTS idx_messages_author ON messages(author_id);
+CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent_id);
+CREATE TABLE IF NOT EXISTS reactions(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), emoji VARCHAR(191) NOT NULL,
+  user_id VARCHAR(191) NOT NULL, PRIMARY KEY(message_id, emoji, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS message_attachments(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), idx BIGINT NOT NULL,
+  file_id VARCHAR(191) NOT NULL, name VARCHAR(512) NOT NULL, type VARCHAR(512) NOT NULL,
+  url LONGTEXT NOT NULL, size BIGINT NOT NULL, image BIGINT NOT NULL,
+  PRIMARY KEY(message_id, idx)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS pins(
+  message_id VARCHAR(191) PRIMARY KEY REFERENCES messages(id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS message_seen(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), user_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(message_id, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS message_history(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), idx BIGINT NOT NULL,
+  ts BIGINT NOT NULL, text_enc LONGTEXT NOT NULL,
+  PRIMARY KEY(message_id, idx)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS polls(
+  message_id VARCHAR(191) PRIMARY KEY REFERENCES messages(id),
+  question_enc LONGTEXT NOT NULL, anonymous BIGINT NOT NULL,
+  multiple BIGINT NOT NULL, closed BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS poll_options(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), idx BIGINT NOT NULL,
+  text LONGTEXT NOT NULL, PRIMARY KEY(message_id, idx)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS poll_votes(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id),
+  option_idx BIGINT NOT NULL, user_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(message_id, option_idx, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS saved_messages(
+  user_id VARCHAR(191) NOT NULL, message_id VARCHAR(191) NOT NULL, idx BIGINT NOT NULL,
+  PRIMARY KEY(user_id, message_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS `reads`(
+  user_id VARCHAR(191) NOT NULL, room VARCHAR(191) NOT NULL, ts BIGINT NOT NULL,
+  PRIMARY KEY(user_id, room)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS reminders(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, message_id VARCHAR(191) NOT NULL,
+  room VARCHAR(191) NOT NULL, text_enc LONGTEXT NOT NULL, fire_at BIGINT NOT NULL,
+  repeat_sec BIGINT NOT NULL, done BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_reminders_user ON reminders(user_id, fire_at);
+CREATE TABLE IF NOT EXISTS scheduled(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, room VARCHAR(191) NOT NULL,
+  text_enc LONGTEXT NOT NULL, parent_id VARCHAR(191) NOT NULL, quote_id VARCHAR(191) NOT NULL,
+  send_at BIGINT NOT NULL, repeat_sec BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_scheduled_send ON scheduled(send_at);
+CREATE TABLE IF NOT EXISTS scheduled_attachments(
+  scheduled_id VARCHAR(191) NOT NULL REFERENCES scheduled(id), idx BIGINT NOT NULL,
+  file_id VARCHAR(191) NOT NULL, name VARCHAR(512) NOT NULL, type VARCHAR(512) NOT NULL,
+  url LONGTEXT NOT NULL, size BIGINT NOT NULL, image BIGINT NOT NULL,
+  PRIMARY KEY(scheduled_id, idx)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS webhooks(
+  id VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  name VARCHAR(191) NOT NULL, token_hash VARCHAR(191) NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS audit(
+  idx BIGINT PRIMARY KEY, ts BIGINT NOT NULL, event VARCHAR(512) NOT NULL,
+  detail_enc LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS login_history(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, username_index VARCHAR(191) NOT NULL,
+  ip VARCHAR(512) NOT NULL, ts BIGINT NOT NULL, ok BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_login_history_user ON login_history(user_id, ts);
+CREATE TABLE IF NOT EXISTS blocks(
+  user_id VARCHAR(191) NOT NULL, target_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(user_id, target_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS user_mutes(
+  user_id VARCHAR(191) NOT NULL, target_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(user_id, target_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS drafts(
+  user_id VARCHAR(191) NOT NULL, room VARCHAR(191) NOT NULL, text_enc LONGTEXT NOT NULL,
+  updated BIGINT NOT NULL, PRIMARY KEY(user_id, room)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS room_prefs(
+  user_id VARCHAR(191) NOT NULL, room VARCHAR(191) NOT NULL, muted BIGINT NOT NULL,
+  notify_level VARCHAR(512) NOT NULL, starred BIGINT NOT NULL,
+  PRIMARY KEY(user_id, room)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS thread_follows(
+  user_id VARCHAR(191) NOT NULL, message_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(user_id, message_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS invites(
+  code VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  created_by VARCHAR(191) NOT NULL, max_uses BIGINT NOT NULL, uses BIGINT NOT NULL,
+  expires_at BIGINT NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS workspace(
+  id BIGINT PRIMARY KEY CHECK(id = 1), name VARCHAR(191) NOT NULL,
+  icon LONGTEXT NOT NULL, welcome_message LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS commands(
+  id VARCHAR(191) PRIMARY KEY, name VARCHAR(191) NOT NULL, response LONGTEXT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_commands_name ON commands(name);
+CREATE TABLE IF NOT EXISTS autoreplies(
+  id VARCHAR(191) PRIMARY KEY, keyword VARCHAR(512) NOT NULL, response LONGTEXT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS keyword_alerts(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, keyword VARCHAR(512) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_keyword_alerts_user ON keyword_alerts(user_id);
+CREATE TABLE IF NOT EXISTS canvas(
+  channel_id VARCHAR(191) PRIMARY KEY REFERENCES channels(id), text_enc LONGTEXT NOT NULL,
+  editor_id VARCHAR(191) NOT NULL, updated BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS tasks(
+  id VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  title VARCHAR(512) NOT NULL, assignee_id VARCHAR(191) NOT NULL, due_at BIGINT NOT NULL,
+  done BIGINT NOT NULL, created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_tasks_channel ON tasks(channel_id);
+CREATE TABLE IF NOT EXISTS events(
+  id VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  title VARCHAR(512) NOT NULL, starts_at BIGINT NOT NULL, description LONGTEXT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_events_channel ON events(channel_id);
+CREATE TABLE IF NOT EXISTS event_rsvps(
+  event_id VARCHAR(191) NOT NULL REFERENCES events(id), user_id VARCHAR(191) NOT NULL,
+  going VARCHAR(512) NOT NULL, PRIMARY KEY(event_id, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS bookmarks(
+  id VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  label VARCHAR(512) NOT NULL, url LONGTEXT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS custom_emoji(
+  name VARCHAR(191) PRIMARY KEY, file_id VARCHAR(191) NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS saved_searches(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, q LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS word_filter(word VARCHAR(191) PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS extras(
+  id VARCHAR(191) PRIMARY KEY, kind VARCHAR(512) NOT NULL, owner_id VARCHAR(191) NOT NULL,
+  room VARCHAR(191) NOT NULL, target_id VARCHAR(191) NOT NULL, data_enc LONGTEXT NOT NULL,
+  created BIGINT NOT NULL, updated BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_extras_kind_owner ON extras(kind, owner_id);
+CREATE INDEX IF NOT EXISTS idx_extras_kind_room ON extras(kind, room);
+CREATE INDEX IF NOT EXISTS idx_extras_owner ON extras(owner_id);
+)SQL";
+
 // Caller holds g_dbMutex. Syncs the whole in-memory model to SQL in one
 // transaction, prepared statements only.
 static bool saveDbLocked() {
-  if (!g_sqlite) return false;
+  if (!dbOpen()) return false;
   if (!sqlExec("BEGIN IMMEDIATE")) return false;
   bool ok = true;
   auto del = [&](const char* table) {
@@ -813,16 +991,16 @@ static bool saveDbLocked() {
     bindFn(st);
     if (!st.stepDone()) ok = false;
   };
-  run("INSERT INTO meta(key,value) VALUES(?1,?2)", [&](Stmt& st) {
+  run("INSERT INTO meta(`key`,value) VALUES(?1,?2)", [&](Stmt& st) {
     st.bind(1, "verifier"); st.bind(2, encryptField("hacko-ok"));
   });
-  run("INSERT INTO meta(key,value) VALUES(?1,?2)", [&](Stmt& st) {
+  run("INSERT INTO meta(`key`,value) VALUES(?1,?2)", [&](Stmt& st) {
     st.bind(1, "schema"); st.bind(2, "1");
   });
-  run("INSERT INTO meta(key,value) VALUES(?1,?2)", [&](Stmt& st) {
+  run("INSERT INTO meta(`key`,value) VALUES(?1,?2)", [&](Stmt& st) {
     st.bind(1, "wrapped_data_key"); st.bind(2, g_wrappedDataKey);
   });
-  run("INSERT INTO meta(key,value) VALUES(?1,?2)", [&](Stmt& st) {
+  run("INSERT INTO meta(`key`,value) VALUES(?1,?2)", [&](Stmt& st) {
     st.bind(1, "key_version");
     st.bind(2, std::to_string(g_keyVersion));
   });
@@ -1084,7 +1262,7 @@ static bool saveDbLocked() {
     sqlExec("ROLLBACK");
     return false;
   }
-  chmod(g_dbPath.c_str(), 0600);
+  if (!g_useMysql) chmod(g_dbPath.c_str(), 0600);
   return true;
 }
 
@@ -1457,28 +1635,72 @@ static bool loadDb() {
   g_startedAtSec = nowSec();
   g_dbPath = dbPathFor(g_dataFile);
   if (!initEncryptionKey(g_dbPath)) return false;
-  int rc = sqlite3_open_v2(g_dbPath.c_str(), &g_sqlite,
-                           SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
-                               SQLITE_OPEN_FULLMUTEX,
-                           nullptr);
-  if (rc != SQLITE_OK) {
-    std::cerr << "[hacko] could not open database: " << g_dbPath << "\n";
-    if (g_sqlite) { sqlite3_close(g_sqlite); g_sqlite = nullptr; }
+  const char* dbEnv = std::getenv("HACKO_DB");
+  std::string dbKind = dbEnv ? dbEnv : "sqlite";
+  for (auto& c : dbKind) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+  if (dbKind == "mysql" || dbKind == "mariadb") {
+    g_useMysql = true;
+    auto envOr = [](const char* name, const char* fallback) {
+      const char* v = std::getenv(name);
+      return std::string(v && *v ? v : fallback);
+    };
+    std::string host = envOr("HACKO_MYSQL_HOST", "127.0.0.1");
+    int port = std::atoi(envOr("HACKO_MYSQL_PORT", "3306").c_str());
+    std::string user = envOr("HACKO_MYSQL_USER", "hacko");
+    std::string database = envOr("HACKO_MYSQL_DATABASE", "hacko");
+    const char* password = std::getenv("HACKO_MYSQL_PASSWORD");
+    if (!password || !*password) {
+      std::cerr << "[hacko] HACKO_DB=mysql needs HACKO_MYSQL_PASSWORD set "
+                   "(plus HACKO_MYSQL_HOST/PORT/USER/DATABASE if not the "
+                   "defaults). Refusing to start.\n";
+      return false;
+    }
+    if (port <= 0 || port > 65535) {
+      std::cerr << "[hacko] HACKO_MYSQL_PORT is not a valid port.\n";
+      return false;
+    }
+    g_mysqlDesc = host + ":" + std::to_string(port) + "/" + database;
+    std::string err;
+    if (!g_mysql.connect(host, port, user, password, database, err)) {
+      std::cerr << "[hacko] could not connect to MySQL " << g_mysqlDesc
+                << ": " << err << "\n";
+      return false;
+    }
+    if (!sqlExec(MYSQL_SCHEMA_SQL)) {
+      std::cerr << "[hacko] MySQL database is not usable, refusing to "
+                   "start: " << g_mysqlDesc << "\n";
+      dbClose();
+      return false;
+    }
+    std::cerr << "[hacko] storage: MySQL " << g_mysqlDesc << "\n";
+  } else if (dbKind == "sqlite" || dbKind.empty()) {
+    int rc = sqlite3_open_v2(g_dbPath.c_str(), &g_sqlite,
+                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+                                 SQLITE_OPEN_FULLMUTEX,
+                             nullptr);
+    if (rc != SQLITE_OK) {
+      std::cerr << "[hacko] could not open database: " << g_dbPath << "\n";
+      if (g_sqlite) { dbClose(); }
+      return false;
+    }
+    chmod(g_dbPath.c_str(), 0600);
+    if (!sqlExec("PRAGMA journal_mode=WAL") ||
+        !sqlExec("PRAGMA foreign_keys=ON") ||
+        !sqlExec("PRAGMA synchronous=NORMAL") ||
+        !sqlExec("PRAGMA busy_timeout=5000") || !sqlExec(SCHEMA_SQL)) {
+      std::cerr << "[hacko] database is not usable, refusing to start: "
+                << g_dbPath << "\n";
+      dbClose();
+      return false;
+    }
+    chmod(g_dbPath.c_str(), 0600);
+    chmod((g_dbPath + "-wal").c_str(), 0600);
+    chmod((g_dbPath + "-shm").c_str(), 0600);
+  } else {
+    std::cerr << "[hacko] HACKO_DB must be sqlite or mysql, got: "
+              << dbKind << "\n";
     return false;
   }
-  chmod(g_dbPath.c_str(), 0600);
-  if (!sqlExec("PRAGMA journal_mode=WAL") ||
-      !sqlExec("PRAGMA foreign_keys=ON") ||
-      !sqlExec("PRAGMA synchronous=NORMAL") ||
-      !sqlExec("PRAGMA busy_timeout=5000") || !sqlExec(SCHEMA_SQL)) {
-    std::cerr << "[hacko] database is not usable, refusing to start: "
-              << g_dbPath << "\n";
-    sqlite3_close(g_sqlite); g_sqlite = nullptr;
-    return false;
-  }
-  chmod(g_dbPath.c_str(), 0600);
-  chmod((g_dbPath + "-wal").c_str(), 0600);
-  chmod((g_dbPath + "-shm").c_str(), 0600);
   // Envelope keys. Read meta before touching any data. A wrapped data
   // key means the master key only unwraps it. No wrapped key but a
   // verifier means an old database encrypted straight with the master
@@ -1486,14 +1708,15 @@ static bool loadDb() {
   // a fresh database: make a data key now.
   std::map<std::string, std::string> meta;
   {
-    Stmt st("SELECT key,value FROM meta");
+    Stmt st("SELECT `key`,value FROM meta");
     while (st.ok() && st.stepRow()) meta[st.text(0)] = st.text(1);
   }
   bool migrateDirectKey = false;
   auto refuseWrongKey = [&]() {
-    std::cerr << "[hacko] wrong encryption key for " << g_dbPath
+    std::cerr << "[hacko] wrong encryption key for "
+              << (g_useMysql ? g_mysqlDesc : g_dbPath)
               << ". Refusing to start, database left untouched.\n";
-    sqlite3_close(g_sqlite); g_sqlite = nullptr;
+    dbClose();
     return false;
   };
   if (!meta["wrapped_data_key"].empty()) {
@@ -1543,7 +1766,7 @@ static bool loadDb() {
       if (!readWholeFile(path, raw) || raw.empty()) continue;
       if (raw.size() > 64 * 1024 * 1024) {
         std::cerr << "[hacko] legacy data file too large, refusing to start\n";
-        sqlite3_close(g_sqlite); g_sqlite = nullptr;
+        dbClose();
         return false;
       }
       Json root;
@@ -1552,7 +1775,7 @@ static bool loadDb() {
       if (!parser.parse(root) || !dbFromJson(root, fresh)) {
         std::cerr << "[hacko] legacy data file is corrupt, refusing to "
                      "overwrite it: " << path << "\n";
-        sqlite3_close(g_sqlite); g_sqlite = nullptr;
+        dbClose();
         return false;
       }
       g_db = fresh;
@@ -1568,7 +1791,7 @@ static bool loadDb() {
   if (!loadFromSql()) {
     std::cerr << "[hacko] could not decrypt database (wrong encryption key?) "
               << g_dbPath << ". Refusing to start, database left untouched.\n";
-    sqlite3_close(g_sqlite); g_sqlite = nullptr;
+    dbClose();
     return false;
   }
   if (migrateDirectKey) {
@@ -1622,7 +1845,7 @@ static bool loadDb() {
     if (!saveDbLocked()) {
       std::cerr << "[hacko] could not migrate database to envelope keys. "
                    "Refusing to start.\n";
-      sqlite3_close(g_sqlite); g_sqlite = nullptr;
+      dbClose();
       return false;
     }
     std::cerr << "[hacko] migrated database to envelope keys, key version 1\n";
@@ -1641,7 +1864,7 @@ static User* findUserMutLocked(const std::string& id) {
 // plaintext username is never needed to find or de-duplicate an account.
 // Caller holds g_dbMutex. Returns the user id, or "" when absent.
 static std::string userIdByUsernameIndexLocked(const std::string& username) {
-  if (!g_sqlite) return "";
+  if (!dbOpen()) return "";
   Stmt st("SELECT id FROM users WHERE username_index=?1");
   if (!st.ok()) return "";
   st.bind(1, usernameIndex(username));

@@ -92,3 +92,10 @@ node test-memory-node.js
 ```
 
 sami9889
+
+## Database
+
+SQLite by default, zero setup. Set `HACKO_DB=mysql` plus
+`HACKO_MYSQL_HOST`, `HACKO_MYSQL_PORT`, `HACKO_MYSQL_USER`,
+`HACKO_MYSQL_PASSWORD` and `HACKO_MYSQL_DATABASE` to use MySQL or
+MariaDB instead. Docker and phpMyAdmin setup is in SERVER.md.

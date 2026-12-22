@@ -40,5 +40,80 @@ services:
       HACKO_TURN_RELAY_MAX: 49451
       HACKO_TURN_REALM: ${HACKO_TURN_REALM:-hacko}
 
+  # MySQL/MariaDB storage instead of SQLite. Off unless you ask for it.
+  # First copy .env.example to .env and fill it in once. Compose reads
+  # .env by itself, so this then works in any new terminal:
+  #   docker compose --profile mysql up -d hacko-mysql mysql
+  # Never commit .env. Use the same encryption key on every restart.
+  # Hacko then runs on http://localhost:3000 with data in MariaDB.
+  # The plain `hacko` service above stays SQLite, do not run both on
+  # the same port. See SERVER.md, MySQL storage.
+  mysql:
+    profiles: ["mysql", "phpmyadmin"]
+    image: mariadb:11.4
+    container_name: hacko-mysql-db
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${HACKO_MYSQL_DATABASE:-hacko}
+      MARIADB_USER: ${HACKO_MYSQL_USER:-hacko}
+      MARIADB_PASSWORD: ${HACKO_MYSQL_PASSWORD:?set HACKO_MYSQL_PASSWORD}
+      MARIADB_ROOT_PASSWORD: ${HACKO_MYSQL_ROOT_PASSWORD:?set HACKO_MYSQL_ROOT_PASSWORD}
+    volumes:
+      - hacko-mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  hacko-mysql:
+    profiles: ["mysql"]
+    build:
+      context: .
+      target: hacko
+    container_name: hacko-mysql
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "${HACKO_PORT:-3000}:3000"
+    environment:
+      PORT: 3000
+      DATA_FILE: /app/data/hacko.db
+      UPLOAD_DIR: /app/data/uploads
+      HACKO_DB: mysql
+      HACKO_MYSQL_HOST: mysql
+      HACKO_MYSQL_PORT: 3306
+      HACKO_MYSQL_USER: ${HACKO_MYSQL_USER:-hacko}
+      HACKO_MYSQL_PASSWORD: ${HACKO_MYSQL_PASSWORD:?set HACKO_MYSQL_PASSWORD}
+      HACKO_MYSQL_DATABASE: ${HACKO_MYSQL_DATABASE:-hacko}
+      HACKO_ENCRYPTION_KEY: ${HACKO_ENCRYPTION_KEY:?set HACKO_ENCRYPTION_KEY, see SERVER.md}
+      HACKO_TURN_URL: ${HACKO_TURN_URL:-}
+      HACKO_TURN_SECRET: ${HACKO_TURN_SECRET:-}
+    volumes:
+      - hacko-data:/app/data
+
+  # phpMyAdmin to look at the database in a browser. Localhost only,
+  # never put this on the public internet:
+  #   docker compose --profile phpmyadmin up -d phpmyadmin mysql
+  # then open http://127.0.0.1:8081 and log in as the Hacko user.
+  # Usernames and message text are encrypted, so those columns look
+  # like random text. That is the encryption working.
+  phpmyadmin:
+    profiles: ["phpmyadmin"]
+    image: phpmyadmin:5
+    container_name: hacko-phpmyadmin
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8081:80"
+    environment:
+      PMA_HOST: mysql
+      PMA_PORT: 3306
+
 volumes:
   hacko-data:
+  hacko-mysql-data:

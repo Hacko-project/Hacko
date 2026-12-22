@@ -14,7 +14,8 @@
     "test:sso": "node test-sso.js",
     "test:sso-proxy": "node test-sso-proxy.js",
     "test:call": "node test-call.js",
-    "test:turn": "node test-turn.js"
+    "test:turn": "node test-turn.js",
+    "test:mysql": "node test-mysql.js"
   },
   "version": "0.3.0"
 }

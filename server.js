@@ -10,6 +10,14 @@ const dns = require('dns').promises;
 const net = require('net');
 const zlib = require('zlib');
 const { DatabaseSync } = require('node:sqlite');
+// MySQL storage lives in the C++ server (HACKO_DB=mysql there). The Node
+// fallback is SQLite only, say so plainly instead of silently using a
+// different database than the one that was asked for.
+if (['mysql', 'mariadb'].includes(String(process.env.HACKO_DB || '').toLowerCase())) {
+  console.error('Hacko: HACKO_DB=mysql needs the C++ server ' +
+    '(make && ./hacko-server). The Node fallback only supports SQLite.');
+  process.exit(1);
+}
 
 const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '0.0.0.0';

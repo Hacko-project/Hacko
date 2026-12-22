@@ -18,8 +18,9 @@ sudo systemctl enable --now hacko
 curl http://127.0.0.1:3000
 ```
 
-Data is a SQLite file at `/opt/hacko/data/hacko.db`. Uploads are in
-`/opt/hacko/data/uploads`.
+Data is a SQLite file at `/opt/hacko/data/hacko.db` by default, or
+in MySQL/MariaDB if you turn that on below. Uploads are in
+`/opt/hacko/data/uploads` either way.
 
 ## Encryption key
 
@@ -60,6 +61,106 @@ longer opens the database. If the key came from the env var, set
 `HACKO_ENCRYPTION_KEY` to the new key before restart. If it came from
 the key file, Hacko updates the file itself. `GET /api/admin/ekm`
 shows the version and where the key came from.
+
+## MySQL storage
+
+SQLite is the default and needs no setup. To store everything in
+MySQL or MariaDB instead, set `HACKO_DB=mysql` on the C++ server.
+The Node fallback is SQLite only and refuses to start with
+`HACKO_DB=mysql`, so there is no silent mix-up.
+
+Hacko talks to MySQL itself, no client library to install. It uses
+prepared statements for every value, and usernames, emails and
+message text stay encrypted in the rows exactly like SQLite. The
+username lookup uses the same hashed blind index column.
+
+### With Docker
+
+Make a `.env` file next to `docker-compose.yml` once, copying
+`.env.example`. Docker Compose reads `.env` by itself, so the
+commands below then work in any new terminal:
+
+```
+HACKO_MYSQL_PASSWORD=pick-a-password
+HACKO_MYSQL_ROOT_PASSWORD=pick-a-different-password
+HACKO_ENCRYPTION_KEY=paste-the-key-here
+```
+
+Generate the encryption key once with `openssl rand -hex 32` and
+paste the result into `.env`. Use the same `.env` on every restart.
+Do not generate a fresh key for a restart, and never commit `.env`,
+it holds your passwords and key. `.env` is in `.gitignore`.
+
+Then start it:
+
+```
+docker compose --profile mysql up -d hacko-mysql mysql
+```
+
+Hacko runs on http://localhost:3000, data lives in MariaDB in the
+`hacko-mysql-data` volume. Back up `.env` somewhere safe. Losing
+the encryption key loses the encrypted data.
+
+To look at the database in a browser with phpMyAdmin:
+
+```
+docker compose --profile phpmyadmin up -d phpmyadmin mysql
+```
+
+Open http://127.0.0.1:8081 and log in with the Hacko database user
+and password. It only listens on localhost. Do not expose it to the
+internet. Encrypted columns look like random text, that is normal.
+
+### By hand
+
+Install MariaDB or MySQL 8, then make the database and user:
+
+```
+sudo mariadb
+CREATE DATABASE hacko CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+CREATE USER 'hacko'@'127.0.0.1' IDENTIFIED BY 'pick-a-password';
+GRANT ALL PRIVILEGES ON hacko.* TO 'hacko'@'127.0.0.1';
+FLUSH PRIVILEGES;
+```
+
+Add this to `/opt/hacko/hacko.env` (mode 600, it holds passwords):
+
+```
+HACKO_DB=mysql
+HACKO_MYSQL_HOST=127.0.0.1
+HACKO_MYSQL_PORT=3306
+HACKO_MYSQL_USER=hacko
+HACKO_MYSQL_PASSWORD=pick-a-password
+HACKO_MYSQL_DATABASE=hacko
+HACKO_ENCRYPTION_KEY=paste-the-key-here
+```
+
+Restart Hacko. It creates the tables itself on first start. The
+schema is also in `scripts/mysql-schema.sql` if you want to look.
+
+The database connection is not TLS yet. Keep MySQL on localhost or
+a private network, do not open port 3306 to the internet.
+
+### Moving from SQLite to MySQL
+
+Stop Hacko first, then:
+
+```
+node scripts/migrate-sqlite-to-mysql.js /opt/hacko/data/hacko.db > hacko-mysql.sql
+mysql -h 127.0.0.1 -u hacko -p hacko < hacko-mysql.sql
+```
+
+Keep the same `HACKO_ENCRYPTION_KEY`, or keep the `hacko.db.key`
+file where it is. Then set `HACKO_DB=mysql` and start Hacko.
+
+### MySQL backup
+
+The admin backup download only works for SQLite. For MySQL use
+mysqldump, and back up the encryption key with it:
+
+```
+mysqldump -h 127.0.0.1 -u hacko -p hacko > hacko-backup.sql
+```
 
 ## Single sign on (SSO)
 

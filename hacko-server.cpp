@@ -12447,6 +12447,9 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
   }
   if (route == "/api/admin/backup" && method == "GET") {
     if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (g_useMysql)
+      return featErr(out, 501,
+                     "MySQL backup is done with mysqldump, see SERVER.md.");
     std::string bytes;
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);

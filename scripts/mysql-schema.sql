@@ -1,0 +1,176 @@
+-- Hacko MySQL/MariaDB schema. Hacko creates these tables itself on
+-- first start with HACKO_DB=mysql, this file is for looking at the
+-- shape or creating them by hand in phpMyAdmin.
+-- sami9889
+
+CREATE TABLE IF NOT EXISTS meta(`key` VARCHAR(191) PRIMARY KEY, value LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS users(
+  id VARCHAR(191) PRIMARY KEY, username_index VARCHAR(191) NOT NULL,
+  username_enc LONGTEXT NOT NULL, display_name_enc LONGTEXT NOT NULL,
+  email_enc LONGTEXT NOT NULL, bio_enc LONGTEXT NOT NULL, status_enc LONGTEXT NOT NULL,
+  pronouns_enc LONGTEXT NOT NULL, links_enc LONGTEXT NOT NULL,
+  salt VARCHAR(191) NOT NULL, pass_hash VARCHAR(191) NOT NULL, iterations BIGINT NOT NULL,
+  bot BIGINT NOT NULL, admin BIGINT NOT NULL, role VARCHAR(512) NOT NULL,
+  presence VARCHAR(512) NOT NULL, banned BIGINT NOT NULL, timeout_until BIGINT NOT NULL,
+  totp_secret_enc LONGTEXT NOT NULL, totp_enabled BIGINT NOT NULL,
+  timezone VARCHAR(512) NOT NULL, dnd BIGINT NOT NULL, status_emoji VARCHAR(512) NOT NULL,
+  avatar_color VARCHAR(512) NOT NULL, created BIGINT NOT NULL, last_seen BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_index ON users(username_index);
+CREATE TABLE IF NOT EXISTS sessions(
+  token_hash VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL REFERENCES users(id),
+  csrf_hash VARCHAR(191) NOT NULL, expires BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS channels(
+  id VARCHAR(191) PRIMARY KEY, name VARCHAR(191) NOT NULL, topic LONGTEXT NOT NULL,
+  description LONGTEXT NOT NULL, category VARCHAR(512) NOT NULL,
+  slow_mode_sec BIGINT NOT NULL, read_only BIGINT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL,
+  is_private BIGINT NOT NULL, archived BIGINT NOT NULL,
+  members_set BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_name ON channels(name);
+CREATE TABLE IF NOT EXISTS channel_members(
+  channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  user_id VARCHAR(191) NOT NULL REFERENCES users(id),
+  PRIMARY KEY(channel_id, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_channel_members_user ON channel_members(user_id);
+CREATE TABLE IF NOT EXISTS files(
+  id VARCHAR(191) PRIMARY KEY, name VARCHAR(512) NOT NULL, size BIGINT NOT NULL,
+  type VARCHAR(512) NOT NULL, stored_name VARCHAR(512) NOT NULL,
+  uploader_id VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_files_uploader ON files(uploader_id);
+CREATE TABLE IF NOT EXISTS messages(
+  id VARCHAR(191) PRIMARY KEY, room VARCHAR(191) NOT NULL, author_id VARCHAR(191) NOT NULL,
+  text_enc LONGTEXT NOT NULL, ts BIGINT NOT NULL, parent_id VARCHAR(191) NOT NULL,
+  quote_id VARCHAR(191) NOT NULL, edited BIGINT NOT NULL, deleted BIGINT NOT NULL,
+  type VARCHAR(512) NOT NULL, pinned BIGINT NOT NULL,
+  forwarded_room VARCHAR(191) NOT NULL, forwarded_author_enc LONGTEXT NOT NULL,
+  webhook_name_enc LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_messages_room_ts ON messages(room, ts);
+CREATE INDEX IF NOT EXISTS idx_messages_author ON messages(author_id);
+CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent_id);
+CREATE TABLE IF NOT EXISTS reactions(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), emoji VARCHAR(191) NOT NULL,
+  user_id VARCHAR(191) NOT NULL, PRIMARY KEY(message_id, emoji, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS message_attachments(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), idx BIGINT NOT NULL,
+  file_id VARCHAR(191) NOT NULL, name VARCHAR(512) NOT NULL, type VARCHAR(512) NOT NULL,
+  url LONGTEXT NOT NULL, size BIGINT NOT NULL, image BIGINT NOT NULL,
+  PRIMARY KEY(message_id, idx)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS pins(
+  message_id VARCHAR(191) PRIMARY KEY REFERENCES messages(id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS message_seen(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), user_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(message_id, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS message_history(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), idx BIGINT NOT NULL,
+  ts BIGINT NOT NULL, text_enc LONGTEXT NOT NULL,
+  PRIMARY KEY(message_id, idx)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS polls(
+  message_id VARCHAR(191) PRIMARY KEY REFERENCES messages(id),
+  question_enc LONGTEXT NOT NULL, anonymous BIGINT NOT NULL,
+  multiple BIGINT NOT NULL, closed BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS poll_options(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), idx BIGINT NOT NULL,
+  text LONGTEXT NOT NULL, PRIMARY KEY(message_id, idx)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS poll_votes(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id),
+  option_idx BIGINT NOT NULL, user_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(message_id, option_idx, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS saved_messages(
+  user_id VARCHAR(191) NOT NULL, message_id VARCHAR(191) NOT NULL, idx BIGINT NOT NULL,
+  PRIMARY KEY(user_id, message_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS `reads`(
+  user_id VARCHAR(191) NOT NULL, room VARCHAR(191) NOT NULL, ts BIGINT NOT NULL,
+  PRIMARY KEY(user_id, room)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS reminders(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, message_id VARCHAR(191) NOT NULL,
+  room VARCHAR(191) NOT NULL, text_enc LONGTEXT NOT NULL, fire_at BIGINT NOT NULL,
+  repeat_sec BIGINT NOT NULL, done BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_reminders_user ON reminders(user_id, fire_at);
+CREATE TABLE IF NOT EXISTS scheduled(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, room VARCHAR(191) NOT NULL,
+  text_enc LONGTEXT NOT NULL, parent_id VARCHAR(191) NOT NULL, quote_id VARCHAR(191) NOT NULL,
+  send_at BIGINT NOT NULL, repeat_sec BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_scheduled_send ON scheduled(send_at);
+CREATE TABLE IF NOT EXISTS scheduled_attachments(
+  scheduled_id VARCHAR(191) NOT NULL REFERENCES scheduled(id), idx BIGINT NOT NULL,
+  file_id VARCHAR(191) NOT NULL, name VARCHAR(512) NOT NULL, type VARCHAR(512) NOT NULL,
+  url LONGTEXT NOT NULL, size BIGINT NOT NULL, image BIGINT NOT NULL,
+  PRIMARY KEY(scheduled_id, idx)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS webhooks(
+  id VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  name VARCHAR(191) NOT NULL, token_hash VARCHAR(191) NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS audit(
+  idx BIGINT PRIMARY KEY, ts BIGINT NOT NULL, event VARCHAR(512) NOT NULL,
+  detail_enc LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS login_history(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, username_index VARCHAR(191) NOT NULL,
+  ip VARCHAR(512) NOT NULL, ts BIGINT NOT NULL, ok BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_login_history_user ON login_history(user_id, ts);
+CREATE TABLE IF NOT EXISTS blocks(
+  user_id VARCHAR(191) NOT NULL, target_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(user_id, target_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS user_mutes(
+  user_id VARCHAR(191) NOT NULL, target_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(user_id, target_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS drafts(
+  user_id VARCHAR(191) NOT NULL, room VARCHAR(191) NOT NULL, text_enc LONGTEXT NOT NULL,
+  updated BIGINT NOT NULL, PRIMARY KEY(user_id, room)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS room_prefs(
+  user_id VARCHAR(191) NOT NULL, room VARCHAR(191) NOT NULL, muted BIGINT NOT NULL,
+  notify_level VARCHAR(512) NOT NULL, starred BIGINT NOT NULL,
+  PRIMARY KEY(user_id, room)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS thread_follows(
+  user_id VARCHAR(191) NOT NULL, message_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(user_id, message_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS invites(
+  code VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  created_by VARCHAR(191) NOT NULL, max_uses BIGINT NOT NULL, uses BIGINT NOT NULL,
+  expires_at BIGINT NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS workspace(
+  id BIGINT PRIMARY KEY CHECK(id = 1), name VARCHAR(191) NOT NULL,
+  icon LONGTEXT NOT NULL, welcome_message LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS commands(
+  id VARCHAR(191) PRIMARY KEY, name VARCHAR(191) NOT NULL, response LONGTEXT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_commands_name ON commands(name);
+CREATE TABLE IF NOT EXISTS autoreplies(
+  id VARCHAR(191) PRIMARY KEY, keyword VARCHAR(512) NOT NULL, response LONGTEXT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS keyword_alerts(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, keyword VARCHAR(512) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_keyword_alerts_user ON keyword_alerts(user_id);
+CREATE TABLE IF NOT EXISTS canvas(
+  channel_id VARCHAR(191) PRIMARY KEY REFERENCES channels(id), text_enc LONGTEXT NOT NULL,
+  editor_id VARCHAR(191) NOT NULL, updated BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS tasks(
+  id VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  title VARCHAR(512) NOT NULL, assignee_id VARCHAR(191) NOT NULL, due_at BIGINT NOT NULL,
+  done BIGINT NOT NULL, created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_tasks_channel ON tasks(channel_id);
+CREATE TABLE IF NOT EXISTS events(
+  id VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  title VARCHAR(512) NOT NULL, starts_at BIGINT NOT NULL, description LONGTEXT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_events_channel ON events(channel_id);
+CREATE TABLE IF NOT EXISTS event_rsvps(
+  event_id VARCHAR(191) NOT NULL REFERENCES events(id), user_id VARCHAR(191) NOT NULL,
+  going VARCHAR(512) NOT NULL, PRIMARY KEY(event_id, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS bookmarks(
+  id VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  label VARCHAR(512) NOT NULL, url LONGTEXT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS custom_emoji(
+  name VARCHAR(191) PRIMARY KEY, file_id VARCHAR(191) NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS saved_searches(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, q LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS word_filter(word VARCHAR(191) PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS extras(
+  id VARCHAR(191) PRIMARY KEY, kind VARCHAR(512) NOT NULL, owner_id VARCHAR(191) NOT NULL,
+  room VARCHAR(191) NOT NULL, target_id VARCHAR(191) NOT NULL, data_enc LONGTEXT NOT NULL,
+  created BIGINT NOT NULL, updated BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_extras_kind_owner ON extras(kind, owner_id);
+CREATE INDEX IF NOT EXISTS idx_extras_kind_room ON extras(kind, room);
+CREATE INDEX IF NOT EXISTS idx_extras_owner ON extras(owner_id);
