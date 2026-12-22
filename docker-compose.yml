@@ -7,8 +7,9 @@ services:
       - "3000:3000"
     environment:
       PORT: 3000
-      DATA_FILE: /app/data/data.json
+      DATA_FILE: /app/data/hacko.db
       UPLOAD_DIR: /app/data/uploads
+      # HACKO_ENCRYPTION_KEY: set a 64 hex char key, see SERVER.md
     volumes:
       - hacko-data:/app/data
 

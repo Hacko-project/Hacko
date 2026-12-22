@@ -5,44 +5,62 @@
   var esc = H.esc;
   H.OVERLAYS = ['search-overlay', 'modal', 'dm-modal', 'members-modal',
     'channel-settings-modal', 'forward-modal', 'remind-modal', 'poll-modal',
-    'help-modal', 'user-modal', 'profile-modal', 'confirm-modal'];
+    'help-modal', 'user-modal', 'profile-modal', 'confirm-modal',
+    'panel-modal', 'settings-modal'];
 
   H.openOverlay = function (id) {
     H.closeOverlays();
-    $(id).classList.remove('hidden');
+    if ($(id)) $(id).classList.remove('hidden');
   };
   H.closeOverlays = function () {
-    H.OVERLAYS.forEach(function (id) { $(id).classList.add('hidden'); });
+    H.OVERLAYS.forEach(function (id) { if ($(id)) $(id).classList.add('hidden'); });
     H.hideEmojiPicker();
+    var menu = document.getElementById('menu-pop');
+    if (menu) menu.remove();
   };
 
   // Emoji picker, shared by composers and message reactions.
   H.buildEmojiPicker = function () {
     var picker = $('emoji-picker');
+    var custom = (state.customEmoji || []).filter(function (e) {
+      return e && e.name && (e.url || (e.file && e.file.url));
+    });
     picker.innerHTML = '<div class="emoji-grid">' +
       H.EMOJIS.map(function (e) {
         return '<button type="button" data-emoji="' + e + '" title="' + e + '">' + e + '</button>';
-      }).join('') + '</div>';
-    picker.addEventListener('click', async function (e) {
-      var button = e.target.closest('button[data-emoji]');
-      if (!button) return;
-      var emoji = button.dataset.emoji;
-      H.hideEmojiPicker();
-      if (state.reactTargetId) {
-        var id = state.reactTargetId;
-        state.reactTargetId = null;
-        await H.reactToMessage(id, emoji);
-        return;
-      }
-      var input = state.emojiTarget;
-      if (input) {
-        var start = input.selectionStart;
-        input.value = input.value.slice(0, start) + emoji + input.value.slice(input.selectionEnd);
-        input.focus();
-        input.setSelectionRange(start + emoji.length, start + emoji.length);
-        input.dispatchEvent(new Event('input'));
-      }
-    });
+      }).join('') + '</div>' +
+      (custom.length
+        ? '<div class="emoji-custom-head">Custom</div><div class="emoji-grid">' +
+          custom.map(function (e) {
+            var url = e.url || e.file.url;
+            return '<button type="button" data-emoji=":' + esc(e.name) +
+              ':" title=":' + esc(e.name) + ':"><img src="' + esc(url) +
+              '" alt=":' + esc(e.name) + ':"></button>';
+          }).join('') + '</div>'
+        : '');
+    if (!picker.dataset.wired) {
+      picker.dataset.wired = '1';
+      picker.addEventListener('click', async function (e) {
+        var button = e.target.closest('button[data-emoji]');
+        if (!button) return;
+        var emoji = button.dataset.emoji;
+        H.hideEmojiPicker();
+        if (state.reactTargetId) {
+          var id = state.reactTargetId;
+          state.reactTargetId = null;
+          await H.reactToMessage(id, emoji);
+          return;
+        }
+        var input = state.emojiTarget;
+        if (input) {
+          var start = input.selectionStart;
+          input.value = input.value.slice(0, start) + emoji + input.value.slice(input.selectionEnd);
+          input.focus();
+          input.setSelectionRange(start + emoji.length, start + emoji.length);
+          input.dispatchEvent(new Event('input'));
+        }
+      });
+    }
   };
   H.showEmojiPicker = function (anchor, targetInput, reactId) {
     var picker = $('emoji-picker');
@@ -61,13 +79,13 @@
 
   function peopleItemHtml(user, sub) {
     return H.avatarHtml(user.displayName, true, user, user.id) +
-      '<span class="presence-dot' + (H.isOnline(user) ? ' online' : '') +
-      (user.dnd ? ' dnd' : '') + '"></span>' +
+      '<span class="presence-dot ' + H.presenceOf(user) + '"></span>' +
       '<span class="people-text"><span class="people-name">' +
       esc((user.statusEmoji ? user.statusEmoji + ' ' : '') + user.displayName) +
-      (user.bot ? ' (bot)' : '') + (user.admin ? ' (admin)' : '') +
-      (user.dnd ? ' (DND)' : '') + '</span><br><span class="people-status">' +
-      esc(sub || user.status || (H.isOnline(user) ? 'Active now' : H.lastSeenLabel(user) || 'Away')) +
+      (user.bot ? ' (bot)' : '') +
+      (user.role ? ' (' + esc(user.role) + ')' : user.admin ? ' (admin)' : '') +
+      (user.banned ? ' (banned)' : '') + '</span><br><span class="people-status">' +
+      esc(sub || user.status || H.presenceLabel(user)) +
       '</span></span>';
   }
 
@@ -161,8 +179,14 @@
     var manage = canManageChannel(channel);
     $('settings-name').value = channel.name;
     $('settings-topic').value = channel.topic || '';
-    $('settings-name').disabled = !manage;
-    $('settings-topic').disabled = !manage;
+    $('settings-description').value = channel.description || '';
+    $('settings-category').value = channel.category || '';
+    $('settings-slow').value = channel.slowModeSec || 0;
+    $('settings-readonly').checked = !!channel.readOnly;
+    ['settings-name', 'settings-topic', 'settings-description',
+     'settings-category', 'settings-slow', 'settings-readonly'].forEach(function (id) {
+      $(id).disabled = !manage;
+    });
     $('settings-save-btn').classList.toggle('hidden', !manage);
     $('settings-archive-btn').classList.toggle('hidden', !manage);
     $('settings-archive-btn').textContent = channel.archived ? 'Unarchive' : 'Archive';
@@ -266,9 +290,12 @@
       rows.push(['Status', ((user.statusEmoji || '') + ' ' + (user.status || '')).trim()]);
     }
     if (user.bio) rows.push(['Bio', user.bio]);
+    if (user.pronouns) rows.push(['Pronouns', user.pronouns]);
+    if (user.email) rows.push(['Email', user.email]);
+    if (user.role) rows.push(['Role', user.role]);
+    if (user.banned) rows.push(['Account', 'Banned']);
     if (user.timezone) rows.push(['Timezone', user.timezone + (localTime ? ' - ' + localTime + ' there' : '')]);
-    rows.push(['Presence', user.dnd ? 'Do not disturb'
-      : H.isOnline(user) ? 'Active now' : H.lastSeenLabel(user) || 'Away']);
+    rows.push(['Presence', H.presenceLabel(user)]);
     $('user-profile-body').innerHTML =
       '<div class="user-profile-head">' + H.avatarHtml(user.displayName, false, user) +
       '<div><div class="user-profile-name">' + esc(user.displayName) + '</div>' +
@@ -277,9 +304,57 @@
       rows.map(function (row) {
         return '<div class="profile-row"><span>' + esc(row[0]) + '</span><span>' +
           esc(row[1]) + '</span></div>';
-      }).join('');
+      }).join('') +
+      H.linkList(user.links).map(function (link) {
+        return '<div class="profile-row"><span>Link</span><span><a href="' +
+          esc(link.url) + '" target="_blank" rel="noopener noreferrer">' +
+          esc(link.label) + '</a></span></div>';
+      }).join('') +
+      (user.id !== state.me.id
+        ? '<div class="modal-actions">' +
+          '<button type="button" class="btn-secondary small-btn" id="user-call-btn">Call</button>' +
+          '<button type="button" class="btn-secondary small-btn" id="user-video-btn">Video</button>' +
+          '<button type="button" class="btn-secondary small-btn" id="user-block-btn">' +
+          (state.blockedIds.has(user.id) ? 'Unblock' : 'Block') + '</button>' +
+          '<button type="button" class="btn-secondary small-btn" id="user-mute-btn">' +
+          (state.mutedUserIds.has(user.id) ? 'Unmute' : 'Mute') + '</button></div>'
+        : '');
     $('user-dm-btn').classList.toggle('hidden', user.id === state.me.id);
     H.openOverlay('user-modal');
+    var callBtn = $('user-call-btn');
+    if (callBtn) callBtn.onclick = function () {
+      H.closeOverlays();
+      if (H.startCall) H.startCall(user, { video: false });
+    };
+    var videoBtn = $('user-video-btn');
+    if (videoBtn) videoBtn.onclick = function () {
+      H.closeOverlays();
+      if (H.startCall) H.startCall(user, { video: true });
+    };
+    var blockBtn = $('user-block-btn');
+    if (blockBtn) blockBtn.onclick = async function () {
+      var next = !state.blockedIds.has(user.id);
+      try {
+        await H.api('/api/block', { method: 'POST',
+          body: { userId: user.id, blocked: next } });
+        if (next) state.blockedIds.add(user.id); else state.blockedIds.delete(user.id);
+        H.toast(next ? 'Blocked ' + user.displayName : 'Unblocked ' + user.displayName);
+        H.rerenderLists();
+        H.openUserProfile(user.id);
+      } catch (err) { H.toast(err.message); }
+    };
+    var muteBtn = $('user-mute-btn');
+    if (muteBtn) muteBtn.onclick = async function () {
+      var next = !state.mutedUserIds.has(user.id);
+      try {
+        await H.api('/api/mute-user', { method: 'POST',
+          body: { userId: user.id, muted: next } });
+        if (next) state.mutedUserIds.add(user.id); else state.mutedUserIds.delete(user.id);
+        H.toast(next ? 'Muted ' + user.displayName : 'Unmuted ' + user.displayName);
+        H.rerenderLists();
+        H.openUserProfile(user.id);
+      } catch (err) { H.toast(err.message); }
+    };
   };
 
   function renderChoiceRows() {
@@ -312,6 +387,13 @@
     $('profile-display').value = state.me.displayName;
     $('profile-status-input').value = state.me.status || '';
     $('profile-bio').value = state.me.bio || '';
+    $('profile-email').value = state.me.email || '';
+    $('profile-pronouns').value = state.me.pronouns || '';
+    $('profile-links').value = H.linkList(state.me.links)
+      .map(function (l) { return l.label === l.url ? l.url : l.label + ' ' + l.url; })
+      .join('\n');
+    $('profile-presence').value = H.presenceOf(state.me) === 'offline'
+      ? 'online' : H.presenceOf(state.me);
     state.statusEmoji = state.me.statusEmoji || '';
     state.avatarColor = state.me.avatarColor || '';
     $('profile-dnd').checked = !!state.me.dnd;
@@ -362,6 +444,8 @@
           body: {
             name: $('channel-name').value,
             topic: $('channel-topic').value,
+            category: $('channel-category').value,
+            description: $('channel-description').value,
             private: $('channel-private').checked,
             memberIds: memberIds
           }
@@ -374,6 +458,8 @@
         H.closeOverlays();
         $('channel-name').value = '';
         $('channel-topic').value = '';
+        $('channel-category').value = '';
+        $('channel-description').value = '';
         await H.openRoom(channel.id, 'channel');
       } catch (err) {
         var el = $('channel-error');
@@ -403,15 +489,20 @@
       var channel = H.channelById(state.room);
       if (!channel) return;
       try {
+        var patch = {
+          name: $('settings-name').value, topic: $('settings-topic').value,
+          description: $('settings-description').value,
+          category: $('settings-category').value,
+          slowModeSec: Math.max(0, Number($('settings-slow').value) || 0),
+          readOnly: $('settings-readonly').checked
+        };
         var data = await H.api('/api/channels/' + encodeURIComponent(channel.id), {
-          method: 'PATCH',
-          body: { name: $('settings-name').value, topic: $('settings-topic').value }
+          method: 'PATCH', body: patch
         });
         if (data.channel) Object.assign(channel, H.normalizeChannel(data.channel));
-        else {
-          channel.name = $('settings-name').value.trim().toLowerCase();
-          channel.topic = $('settings-topic').value;
-        }
+        else Object.assign(channel, patch, {
+          name: patch.name.trim().toLowerCase()
+        });
         H.closeOverlays();
         H.renderSidebar();
         H.renderHeader();
@@ -483,9 +574,10 @@
           var seconds = btn.dataset.remindTomorrow
             ? H.tomorrowSeconds()
             : Number(btn.dataset.remindSeconds);
+          var repeatSec = Number(($('remind-repeat') || {}).value) || 0;
           H.closeOverlays();
           try {
-            await H.setReminder(state.actionMessageId, seconds);
+            await H.setReminder(state.actionMessageId, seconds, repeatSec);
           } catch (err) { H.toast(err.message); }
         });
       });
@@ -502,7 +594,10 @@
         return;
       }
       try {
-        await H.createPoll(question, options);
+        await H.createPoll(question, options, {
+          multiple: $('poll-multiple').checked,
+          anonymous: $('poll-anonymous').checked
+        });
         H.closeOverlays();
       } catch (err) {
         var errorEl = $('poll-error');
@@ -520,8 +615,13 @@
             displayName: $('profile-display').value,
             status: $('profile-status-input').value,
             bio: $('profile-bio').value,
+            email: $('profile-email').value.trim(),
+            pronouns: $('profile-pronouns').value.trim(),
+            links: $('profile-links').value.split('\n')
+              .map(function (l) { return l.trim(); }).filter(Boolean),
+            presence: $('profile-presence').value,
             timezone: $('profile-timezone').value,
-            dnd: $('profile-dnd').checked,
+            dnd: $('profile-dnd').checked || $('profile-presence').value === 'dnd',
             statusEmoji: state.statusEmoji,
             avatarColor: state.avatarColor
           }
@@ -531,6 +631,9 @@
           var idx = state.users.findIndex(function (u) { return u.id === state.me.id; });
           if (idx >= 0) state.users[idx] = Object.assign({}, state.users[idx], data.me);
         }
+        state.me.presence = $('profile-presence').value;
+        H.api('/api/presence', { method: 'POST',
+          body: { presence: state.me.presence } }).catch(function () {});
         H.closeOverlays();
         H.renderSidebar();
         H.renderHeader();

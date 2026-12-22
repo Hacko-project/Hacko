@@ -28,6 +28,14 @@
       var known = state.users.some(function (u) { return u.username === name.toLowerCase(); });
       return known ? before + '<span class="mention">@' + name + '</span>' : m;
     });
+    html = html.replace(/:([a-z0-9_-]{2,32}):/gi, function (m, name) {
+      var found = (state.customEmoji || []).find(function (e) {
+        return e && String(e.name || '').toLowerCase() === name.toLowerCase();
+      });
+      var url = found && (found.url || (found.file && found.file.url));
+      return url ? '<img class="custom-emoji-img" src="' + esc(url) + '" alt=":' +
+        esc(name) + ':" title=":' + esc(name) + ':">' : m;
+    });
     html = html.replace(/\u0001(\d+)\u0002/g, function (m, i) { return codeSpans[Number(i)]; });
     return html;
   }
@@ -134,12 +142,16 @@
     var emoji = state.me.statusEmoji ? state.me.statusEmoji + ' ' : '';
     $('profile-name').textContent = emoji + state.me.displayName +
       (state.me.dnd ? ' (DND)' : '');
-    $('profile-status').textContent = state.me.dnd
-      ? 'Do not disturb'
-      : (state.me.status || 'Active');
+    $('profile-status').textContent = state.me.status || H.presenceLabel(state.me);
+    if (state.workspace && state.workspace.name) {
+      $('workspace-name').textContent = state.workspace.name;
+      if (state.workspace.welcomeMessage) {
+        $('workspace-sub').textContent = state.workspace.welcomeMessage;
+      }
+    }
     $('profile-avatar').innerHTML = H.avatarHtml(state.me.displayName, true,
       { avatarColor: state.me.avatarColor });
-    $('profile-dot').className = 'presence-dot profile-dot' + (state.me.dnd ? ' dnd' : ' online');
+    $('profile-dot').className = 'presence-dot profile-dot ' + H.presenceOf(state.me);
     var initial = state.me.displayName.charAt(0).toUpperCase();
     ['rail-me', 'topbar-avatar'].forEach(function (id) {
       var el = $(id);
@@ -164,10 +176,14 @@
 
     var views = [
       { id: 'saved', label: 'Saved', count: state.saved.length },
+      { id: 'threads', label: 'Threads', count: 0 },
       { id: 'reminders', label: 'Reminders', count: state.reminders.length },
       { id: 'scheduled', label: 'Scheduled', count: state.scheduled.length }
     ];
-    if (state.me.admin) views.push({ id: 'audit', label: 'Audit', count: 0 });
+    if (H.isAdmin()) {
+      views.push({ id: 'audit', label: 'Audit', count: 0 });
+      views.push({ id: 'admin', label: 'Admin', count: 0 });
+    }
     $('view-list').innerHTML = views.map(function (view) {
       var active = state.roomKind === 'view' && state.view === view.id;
       return '<li class="room-item' + (active ? ' active' : '') + '" data-view="' +
@@ -175,7 +191,11 @@
         (view.count ? '<span class="badge">' + esc(view.count) + '</span>' : '') + '</li>';
     }).join('');
     $('view-list').querySelectorAll('[data-view]').forEach(function (el) {
-      el.onclick = function () { H.openView(el.dataset.view); H.closeSidebarMobile(); };
+      el.onclick = function () {
+        if (el.dataset.view === 'admin' && H.openSettings) H.openSettings('admin');
+        else H.openView(el.dataset.view);
+        H.closeSidebarMobile();
+      };
     });
 
     var channelList = $('channel-list');
@@ -184,25 +204,39 @@
     var channels = state.channels.slice().sort(function (a, b) {
       return (a.archived === b.archived ? 0 : a.archived ? 1 : -1) ||
         a.name.localeCompare(b.name);
+    }).filter(function (channel) {
+      return !filter || channel.name.toLowerCase().includes(filter) ||
+        String(channel.category || '').toLowerCase().includes(filter) ||
+        String(channel.description || '').toLowerCase().includes(filter);
     });
-    channels.forEach(function (channel) {
-      if (filter && !channel.name.toLowerCase().includes(filter)) return;
+    function addGroup(label) {
+      var li = document.createElement('li');
+      li.className = 'room-group';
+      li.textContent = label;
+      channelList.appendChild(li);
+    }
+    function addChannel(channel) {
       shownChannels++;
       var joined = H.isJoined(channel);
       var li = document.createElement('li');
       li.className = 'room-item' +
         (state.roomKind === 'channel' && state.room === channel.id ? ' active' : '') +
-        (joined && channel.unread && !state.me.dnd ? ' unread' : '') +
-        (channel.archived ? ' archived' : '') + (joined ? '' : ' not-joined');
+        (joined && channel.unread && !state.me.dnd && !channel.muted ? ' unread' : '') +
+        (channel.archived ? ' archived' : '') + (joined ? '' : ' not-joined') +
+        (channel.muted ? ' muted-room' : '');
       var badge = '';
-      if (joined && channel.mentions) badge = badgeHtml(channel.mentions, true);
-      else if (joined && channel.unread) badge = badgeHtml(channel.unread, false);
+      if (joined && channel.mentions && !channel.muted) badge = badgeHtml(channel.mentions, true);
+      else if (joined && channel.unread && !channel.muted) badge = badgeHtml(channel.unread, false);
+      var draft = H.hasDraft && H.hasDraft(channel.id)
+        ? '<span class="room-draft">Draft</span>' : '';
       li.innerHTML = '<span class="room-hash">' + (channel.private ? '🔒' : '#') + '</span>' +
         '<span class="room-name">' + esc(channel.name) +
-        (channel.archived ? ' (archived)' : '') + '</span>' + badge +
+        (channel.archived ? ' (archived)' : '') + (channel.muted ? ' (muted)' : '') +
+        '</span>' + (channel.starred ? '<span class="room-star" title="Starred">★</span>' : '') +
+        draft + badge +
         (joined ? '' : '<button type="button" class="join-btn" data-join="' +
           esc(channel.id) + '">Join</button>');
-      li.title = channel.topic || '#' + channel.name;
+      li.title = channel.description || channel.topic || '#' + channel.name;
       li.onclick = function (e) {
         if (e.target.closest('[data-join]')) return;
         if (!joined) { H.toast('Join #' + channel.name + ' to open it.'); return; }
@@ -217,7 +251,38 @@
         };
       }
       channelList.appendChild(li);
+    }
+    var recentIds = H.recentRooms ? H.recentRooms() : [];
+    var starred = channels.filter(function (c) { return c.starred && H.isJoined(c); });
+    var recent = recentIds.map(function (id) {
+      return channels.find(function (c) { return c.id === id; });
+    }).filter(function (c) { return c && H.isJoined(c) && !c.starred; }).slice(0, 5);
+    var placed = new Set();
+    if (!filter && starred.length) {
+      addGroup('Starred');
+      starred.forEach(function (c) { placed.add(c.id); addChannel(c); });
+    }
+    if (!filter && recent.length) {
+      addGroup('Recent');
+      recent.forEach(function (c) { placed.add(c.id); addChannel(c); });
+    }
+    var rest = channels.filter(function (c) { return !placed.has(c.id); });
+    var categories = [];
+    rest.forEach(function (c) {
+      if (c.category && categories.indexOf(c.category) < 0) categories.push(c.category);
     });
+    categories.sort();
+    if (categories.length) {
+      categories.forEach(function (cat) {
+        var inCat = rest.filter(function (c) { return c.category === cat; });
+        if (inCat.length) { addGroup(cat); inCat.forEach(addChannel); }
+      });
+      var uncategorised = rest.filter(function (c) { return !c.category; });
+      if (uncategorised.length) { addGroup('Channels'); uncategorised.forEach(addChannel); }
+    } else {
+      if ((starred.length || recent.length) && !filter && rest.length) addGroup('Channels');
+      rest.forEach(addChannel);
+    }
     $('channel-empty').classList.toggle('hidden', shownChannels > 0);
 
     var dmList = $('dm-list');
@@ -238,13 +303,14 @@
       li.className = 'room-item' +
         (state.roomKind === 'dm' && state.room === room ? ' active' : '') +
         (unread && !state.me.dnd ? ' unread' : '');
-      li.innerHTML = '<span class="presence-dot' + (H.isOnline(user) ? ' online' : '') +
-        (user.dnd ? ' dnd' : '') + '"></span>' +
+      li.innerHTML = '<span class="presence-dot ' + H.presenceOf(user) + '"></span>' +
         '<span class="room-name">' +
         esc((user.statusEmoji ? user.statusEmoji + ' ' : '') + user.displayName) +
-        (user.bot ? ' (bot)' : '') + (user.dnd ? ' (DND)' : '') + '</span>' +
+        (user.bot ? ' (bot)' : '') + (user.banned ? ' (banned)' : '') +
+        (H.presenceOf(user) === 'dnd' ? ' (DND)' : '') + '</span>' +
+        (H.hasDraft && H.hasDraft(room) ? '<span class="room-draft">Draft</span>' : '') +
         badgeHtml(unread, true);
-      li.title = user.status || (H.isOnline(user) ? 'Active now' : H.lastSeenLabel(user) || 'Away');
+      li.title = user.status || H.presenceLabel(user);
       li.onclick = function () { H.openRoom(room, 'dm', user); H.closeSidebarMobile(); };
       dmList.appendChild(li);
     });
@@ -259,7 +325,7 @@
 
   H.roomTitleText = function () {
     if (state.roomKind === 'view') {
-      return { saved: 'Saved', reminders: 'Reminders', scheduled: 'Scheduled', audit: 'Audit' }[state.view] || 'Hacko';
+      return { saved: 'Saved', threads: 'Threads', reminders: 'Reminders', scheduled: 'Scheduled', audit: 'Audit' }[state.view] || 'Hacko';
     }
     if (state.roomKind === 'channel') {
       var channel = H.channelById(state.room);
@@ -277,16 +343,19 @@
     if (state.roomKind === 'view') {
       $('room-topic').textContent = '';
     } else if (channel) {
-      $('room-topic').textContent = (channel.topic || 'Channel') +
-        (channel.archived ? ' (archived)' : '') + (channel.private ? ' (private)' : '');
+      var bits2 = [channel.description || channel.topic || 'Channel'];
+      if (channel.archived) bits2.push('archived');
+      if (channel.private) bits2.push('private');
+      if (channel.readOnly) bits2.push('read only');
+      if (channel.slowModeSec) bits2.push('slow mode ' + channel.slowModeSec + 's');
+      if (channel.muted) bits2.push('muted');
+      $('room-topic').textContent = bits2.join(' - ');
     } else if (isDm && state.dmUser) {
       var user = H.userById(state.dmUser.id) || state.dmUser;
       var bits = [];
       if (user.statusEmoji || user.status) bits.push(((user.statusEmoji || '') + ' ' + (user.status || '')).trim());
-      if (user.dnd) bits.push('Do not disturb');
-      else if (H.isOnline(user)) bits.push('Active now');
-      else if (user.lastSeen) bits.push(H.lastSeenLabel(user));
-      else bits.push('Away');
+      if (user.pronouns) bits.push(user.pronouns);
+      bits.push(H.presenceLabel(user));
       $('room-topic').textContent = bits.join(' - ');
     }
     $('pins-btn').classList.toggle('hidden', !(isChannel || isDm));
@@ -299,20 +368,28 @@
     }
     $('members-btn').classList.toggle('hidden', !(isChannel || isDm));
     $('channel-settings-btn').classList.toggle('hidden', !isChannel);
+    var callBtn = $('call-btn');
+    if (callBtn) callBtn.classList.toggle('hidden', !(isDm || isChannel));
+    var videoCallBtn = $('video-call-btn');
+    if (videoCallBtn) videoCallBtn.classList.toggle('hidden', !(isDm || isChannel));
+    var menuBtn = $('room-menu-btn');
+    if (menuBtn) menuBtn.classList.toggle('hidden', !(isChannel || isDm));
+    if (H.renderBookmarksBar) H.renderBookmarksBar();
     $('composer').classList.toggle('hidden', state.roomKind === 'view');
     var input = $('composer-input');
     if (channel) {
-      input.placeholder = channel.archived
-        ? 'Archived channel'
+      var readOnly = channel.readOnly && !H.canManageChannel(channel);
+      input.placeholder = channel.archived ? 'Archived channel'
+        : readOnly ? 'Read only channel'
         : 'Message #' + channel.name;
-      input.disabled = !!channel.archived || !H.isJoined(channel);
+      input.disabled = !!channel.archived || !H.isJoined(channel) || readOnly;
     } else if (isDm && state.dmUser) {
       input.placeholder = 'Message ' + state.dmUser.displayName;
       input.disabled = false;
     }
     var composerOff = state.roomKind === 'view' || input.disabled;
-    ['attach-btn', 'poll-btn', 'schedule-btn'].forEach(function (id) {
-      $(id).disabled = composerOff;
+    ['attach-btn', 'poll-btn', 'schedule-btn', 'voice-btn'].forEach(function (id) {
+      if ($(id)) $(id).disabled = composerOff;
     });
     if (H.refreshComposer) H.refreshComposer();
     H.renderProfile();

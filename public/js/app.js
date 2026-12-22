@@ -8,7 +8,7 @@
     try { localStorage.setItem('hacko-theme', theme); } catch (e) {}
     $('theme-light').classList.toggle('active', theme === 'light');
     $('theme-dark').classList.toggle('active', theme === 'dark');
-    $('theme-btn').innerHTML = theme === 'dark' ? '&#9728;' : '&#9789;';
+    $('theme-btn').innerHTML = theme === 'light' ? '&#9789;' : '&#9728;';
   };
   function initTheme() {
     var theme = 'light';
@@ -16,7 +16,8 @@
       theme = localStorage.getItem('hacko-theme') ||
         (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
     } catch (e) {}
-    H.applyTheme(theme === 'dark' ? 'dark' : 'light');
+    H.applyTheme(['dark', 'contrast'].indexOf(theme) >= 0 ? theme : 'light');
+    if (H.applyAppearance) H.applyAppearance();
   }
   function toggleTheme() {
     H.applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
@@ -34,6 +35,7 @@
     if (general) H.openRoom(general.id, 'channel');
     else H.renderHeader();
     H.connectEvents();
+    if (H.onShowApp) H.onShowApp();
   };
   H.showAuth = function () {
     $('app').classList.add('hidden');
@@ -54,6 +56,7 @@
     $('auth-error').classList.add('hidden');
     $('username-error').classList.add('hidden');
     $('password-error').classList.add('hidden');
+    if (signup) $('totp-row').classList.add('hidden');
   }
   function validateAuth() {
     var username = $('auth-username').value.trim().toLowerCase();
@@ -114,13 +117,16 @@
       submit.disabled = true;
       submit.textContent = state.authMode === 'signup' ? 'Creating account...' : 'Logging in...';
       try {
+        var authBody = {
+          username: $('auth-username').value,
+          password: $('auth-password').value,
+          displayName: $('auth-display').value
+        };
+        if (!$('totp-row').classList.contains('hidden') && $('auth-totp').value.trim()) {
+          authBody.totp = $('auth-totp').value.trim();
+        }
         var data = await H.api(state.authMode === 'signup' ? '/api/signup' : '/api/login', {
-          method: 'POST',
-          body: {
-            username: $('auth-username').value,
-            password: $('auth-password').value,
-            displayName: $('auth-display').value
-          }
+          method: 'POST', body: authBody
         });
         H.applyState(data);
         H.showApp();
@@ -129,6 +135,10 @@
         var el = $('auth-error');
         el.textContent = err.message;
         el.classList.remove('hidden');
+        if (/2fa|totp|two.factor|authenticator|verification code/i.test(err.message)) {
+          $('totp-row').classList.remove('hidden');
+          $('auth-totp').focus();
+        }
       } finally {
         submit.disabled = false;
         submit.textContent = state.authMode === 'signup' ? 'Create account' : 'Log in';
@@ -153,6 +163,14 @@
     });
     $('dm-filter').addEventListener('input', H.renderPeopleList);
     $('profile-btn').addEventListener('click', H.openProfile);
+    if ($('settings-btn') && H.openSettings) {
+      $('settings-btn').addEventListener('click', function () { H.openSettings(); });
+    }
+    if ($('profile-open-settings') && H.openSettings) {
+      $('profile-open-settings').addEventListener('click', function () { H.openSettings(); });
+    }
+    if (H.wirePanels) H.wirePanels();
+    if (H.wireCall) H.wireCall();
     $('rail-me').addEventListener('click', H.openProfile);
     $('topbar-avatar').addEventListener('click', H.openProfile);
     $('theme-btn').addEventListener('click', toggleTheme);

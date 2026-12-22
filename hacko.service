@@ -7,7 +7,8 @@ Type=simple
 User=hacko
 WorkingDirectory=/opt/hacko
 Environment=PORT=3000
-Environment=DATA_FILE=/opt/hacko/data/data.json
+Environment=DATA_FILE=/opt/hacko/data/hacko.db
+EnvironmentFile=-/opt/hacko/hacko.env
 Environment=UPLOAD_DIR=/opt/hacko/data/uploads
 Environment=COOKIE_SECURE=1
 ExecStart=/opt/hacko/hacko-server

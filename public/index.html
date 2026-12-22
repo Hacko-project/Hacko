@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="/css/layout.css">
 <link rel="stylesheet" href="/css/messages.css">
 <link rel="stylesheet" href="/css/modals.css">
+<link rel="stylesheet" href="/css/panels.css">
 </head>
 <body>
 <div id="auth" class="auth hidden">
@@ -43,6 +44,9 @@
         </span>
         <span class="field-error hidden" id="password-error"></span>
       </label>
+      <label id="totp-row" class="hidden">2FA code
+        <input id="auth-totp" inputmode="numeric" autocomplete="one-time-code" maxlength="12" placeholder="123456">
+      </label>
       <p id="auth-error" class="error hidden" role="alert"></p>
       <button type="submit" id="auth-submit" class="btn-primary">Log in</button>
       <p class="auth-switch"><span id="auth-switch-text">No account?</span> <a href="#" id="auth-switch-link">Sign up</a></p>
@@ -63,7 +67,7 @@
     <div class="sidebar-backdrop hidden" id="sidebar-backdrop"></div>
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-head">
-        <div><div class="workspace-name">Hacko</div><div class="workspace-sub">your workspace</div></div>
+        <div><div class="workspace-name" id="workspace-name">Hacko</div><div class="workspace-sub" id="workspace-sub">your workspace</div></div>
         <button class="icon-btn sidebar-close" id="sidebar-close" title="Close sidebar" type="button">&times;</button>
       </div>
       <div class="sidebar-search"><input id="sidebar-filter" type="search" placeholder="Filter" aria-label="Filter"></div>
@@ -72,7 +76,7 @@
         <section class="sidebar-section" id="channels-section">
           <div class="sidebar-section-head">
             <button class="section-toggle" id="channels-toggle" type="button"><span class="chevron">&#9662;</span> Channels</button>
-            <button class="icon-btn" id="add-channel-btn" title="Create channel" aria-label="Create channel" type="button">+</button>
+            <span><button class="browse-btn" id="browse-channels-btn" type="button">Browse</button><button class="icon-btn" id="add-channel-btn" title="Create channel" aria-label="Create channel" type="button">+</button></span>
           </div>
           <ul class="room-list" id="channel-list"></ul>
           <p class="sidebar-empty hidden" id="channel-empty">No channels match.</p>
@@ -91,6 +95,7 @@
           <span class="profile-avatar-wrap"><span id="profile-avatar"></span><span class="presence-dot online profile-dot" id="profile-dot"></span></span>
           <span class="profile-text"><span class="profile-name" id="profile-name"></span><span class="profile-status" id="profile-status">Active</span></span>
         </button>
+        <button class="icon-btn" id="settings-btn" title="Settings" type="button">Settings</button>
         <button class="icon-btn" id="logout-btn" title="Log out" type="button">Log out</button>
       </footer>
     </aside>
@@ -102,8 +107,12 @@
         <button class="head-btn hidden" id="pins-btn" type="button">Pins</button>
         <button class="head-btn hidden" id="members-btn" type="button">Members</button>
         <button class="head-btn hidden" id="channel-settings-btn" type="button">Settings</button>
+        <button class="head-btn hidden" id="call-btn" type="button">Call</button>
+        <button class="head-btn hidden" id="video-call-btn" type="button">Video</button>
+        <button class="head-btn hidden" id="room-menu-btn" type="button">More</button>
         <div class="member-count" id="member-count" title="People in this workspace"></div>
       </header>
+      <div class="bookmarks-bar hidden" id="bookmarks-bar"></div>
       <div class="pins-panel hidden" id="pins-panel">
         <div class="pins-head"><span>Pinned messages</span><button class="icon-btn" id="pins-close" type="button" title="Close pins">&times;</button></div>
         <div class="pins-list" id="pins-list"></div>
@@ -116,9 +125,11 @@
       <form class="composer" id="composer">
         <div class="composer-box" id="composer-box">
           <div class="attachment-chips hidden" id="attachment-chips"></div>
+          <div class="quote-bar hidden" id="quote-bar"><span id="quote-text"></span><button type="button" id="quote-cancel" title="Cancel quote">&times;</button></div>
           <textarea id="composer-input" rows="1" placeholder="Message #general" maxlength="4000"></textarea>
           <div class="schedule-row hidden" id="schedule-row">
             <label>Send at <input type="datetime-local" id="schedule-at"></label>
+            <label>Repeat <select id="schedule-repeat"><option value="0">Never</option><option value="3600">Every hour</option><option value="86400">Every day</option><option value="604800">Every week</option></select></label>
             <button type="button" class="btn-primary small-btn" id="schedule-send-btn">Schedule</button>
             <button type="button" class="btn-secondary small-btn" id="schedule-cancel-btn">Cancel</button>
           </div>
@@ -131,6 +142,7 @@
             <button type="button" class="tool-btn" id="attach-btn" title="Attach file">Attach</button>
             <button type="button" class="tool-btn" id="poll-btn" title="Create poll">Poll</button>
             <button type="button" class="tool-btn" id="schedule-btn" title="Schedule send">Schedule</button>
+            <button type="button" class="tool-btn" id="voice-btn" title="Voice note">Voice</button>
             <input type="file" id="file-input" class="hidden" multiple>
             <span class="composer-hint">Enter to send</span>
             <span class="toolbar-spacer"></span>
@@ -144,7 +156,8 @@
     <aside class="thread hidden" id="thread">
       <div class="thread-head">
         <div><div class="thread-title">Thread</div><div class="thread-room" id="thread-room"></div></div>
-        <button class="icon-btn thread-close" id="thread-close" title="Close thread" type="button">&times;</button>
+        <span><button class="btn-secondary small-btn thread-follow" id="thread-follow-btn" type="button">Follow</button>
+        <button class="icon-btn thread-close" id="thread-close" title="Close thread" type="button">&times;</button></span>
       </div>
       <div class="thread-messages" id="thread-messages"></div>
       <div class="typing" id="thread-typing"></div>
@@ -168,6 +181,15 @@
 <div id="search-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Search">
   <div class="search-card">
     <div class="search-input-wrap"><span class="search-icon">&#8981;</span><input id="search-input" placeholder="Search messages" autocomplete="off"><kbd>Esc</kbd></div>
+    <div class="search-filters">
+      <input type="text" id="search-from" placeholder="From user" aria-label="From user">
+      <select id="search-in" aria-label="In channel"><option value="">Anywhere</option></select>
+      <select id="search-has" aria-label="Has"><option value="">Has anything</option><option value="link">Has link</option><option value="file">Has file</option><option value="image">Has image</option><option value="pin">Pinned</option></select>
+      <input type="date" id="search-after" aria-label="After date" title="After">
+      <input type="date" id="search-before" aria-label="Before date" title="Before">
+      <button type="button" class="btn-secondary small-btn" id="search-save-btn">Save search</button>
+    </div>
+    <div class="saved-searches" id="saved-searches"></div>
     <div class="search-results" id="search-results"><p class="search-empty">Search messages.</p></div>
   </div>
 </div>
@@ -178,6 +200,8 @@
     <form id="channel-form">
       <label>Name <input id="channel-name" placeholder="project-updates" maxlength="40" required></label>
       <label>Topic <span class="optional">optional</span> <input id="channel-topic" placeholder="Topic" maxlength="120"></label>
+      <label>Category <span class="optional">optional</span> <input id="channel-category" placeholder="Category" maxlength="40"></label>
+      <label>Description <span class="optional">optional</span> <input id="channel-description" placeholder="Description" maxlength="200"></label>
       <label class="check-row"><input type="checkbox" id="channel-private"> Private channel</label>
       <div class="field-label">Members</div>
       <div class="check-list" id="channel-members"></div>
@@ -213,6 +237,10 @@
     <form id="channel-settings-form">
       <label>Name <input id="settings-name" maxlength="40"></label>
       <label>Topic <input id="settings-topic" maxlength="120" placeholder="Topic"></label>
+      <label>Description <textarea id="settings-description" rows="2" maxlength="500" placeholder="Description"></textarea></label>
+      <label>Category <input id="settings-category" maxlength="40" placeholder="Category"></label>
+      <label>Slow mode (seconds, 0 is off) <input id="settings-slow" type="number" min="0" max="3600" step="1"></label>
+      <label class="check-row"><input type="checkbox" id="settings-readonly"> Read only</label>
       <p class="modal-sub" id="settings-meta"></p>
       <p id="settings-error" class="error hidden"></p>
       <div class="modal-actions">
@@ -250,6 +278,7 @@
       <button type="button" class="btn-secondary" data-remind-seconds="3600">In 1 hour</button>
       <button type="button" class="btn-secondary" data-remind-tomorrow="1">Tomorrow</button>
     </div>
+    <label>Repeat <select id="remind-repeat"><option value="0">Never</option><option value="3600">Every hour</option><option value="86400">Every day</option><option value="604800">Every week</option></select></label>
   </div>
 </div>
 
@@ -259,6 +288,8 @@
     <form id="poll-form">
       <label>Question <input id="poll-question" maxlength="200" required></label>
       <label>Options <span class="optional">one per line</span> <textarea id="poll-options" rows="4" placeholder="Yes&#10;No"></textarea></label>
+      <label class="check-row"><input type="checkbox" id="poll-multiple"> Allow more than one choice</label>
+      <label class="check-row"><input type="checkbox" id="poll-anonymous"> Anonymous votes</label>
       <p id="poll-error" class="error hidden"></p>
       <div class="modal-actions"><button type="button" class="btn-secondary" data-close-modal>Cancel</button><button type="submit" class="btn-primary">Create poll</button></div>
     </form>
@@ -298,6 +329,10 @@
       <div class="field-label">Status emoji</div>
       <div class="choice-row" id="status-emoji-row"></div>
       <label>Bio <textarea id="profile-bio" rows="3" maxlength="300" placeholder="Bio"></textarea></label>
+      <label>Email <input id="profile-email" type="email" maxlength="120" placeholder="Email"></label>
+      <label>Pronouns <input id="profile-pronouns" maxlength="40" placeholder="Pronouns"></label>
+      <label>Links <span class="optional">one per line</span> <textarea id="profile-links" rows="2" placeholder="https://example.com"></textarea></label>
+      <label>Presence <select id="profile-presence"><option value="online">Online</option><option value="away">Away</option><option value="dnd">Do not disturb</option><option value="invisible">Invisible</option></select></label>
       <label>Timezone <select id="profile-timezone"></select></label>
       <label class="check-row"><input type="checkbox" id="profile-dnd"> Do not disturb</label>
       <div class="field-label">Avatar colour</div>
@@ -306,6 +341,7 @@
         <div><div class="setting-name">Theme</div><div class="setting-sub">Saved on this device.</div></div>
         <div class="theme-toggle" role="group" aria-label="Theme"><button type="button" id="theme-light">Light</button><button type="button" id="theme-dark">Dark</button></div>
       </div>
+      <p class="modal-sub">More in <button type="button" class="browse-btn" id="profile-open-settings">Settings</button></p>
       <div class="shortcuts">
         <div class="setting-name">Keyboard shortcuts</div>
         <ul>
@@ -339,6 +375,9 @@
 <script src="/js/composer.js"></script>
 <script src="/js/modals.js"></script>
 <script src="/js/search.js"></script>
+<script src="/js/panels.js"></script>
+<script src="/js/settings.js"></script>
+<script src="/js/call.js"></script>
 <script src="/js/app.js"></script>
 </body>
 </html>

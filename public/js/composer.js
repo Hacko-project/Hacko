@@ -8,6 +8,7 @@
   H.sendMessage = async function (text, parentId, attachments) {
     var body = { room: state.room, text: text, parentId: parentId || null };
     if (attachments && attachments.length) body.attachments = attachments;
+    if (state.quote && state.quote.id) body.quoteId = state.quote.id;
     var data = await H.api('/api/messages', { method: 'POST', body: body });
     if (data.message) {
       if (parentId) {
@@ -18,6 +19,10 @@
         H.upsertMessage(state.messages, data.message);
         H.renderMessages(true);
       }
+    }
+    if (state.quote) {
+      state.quote = null;
+      if (H.renderQuoteBar) H.renderQuoteBar();
     }
     return data.message;
   };
@@ -76,20 +81,20 @@
       reader.readAsDataURL(file);
     });
   }
+  H.uploadOne = async function (file) {
+    if (file.size > MAX_FILE) throw new Error(file.name + ' is over 5 MB.');
+    var dataBase64 = await readFileBase64(file);
+    var data = await H.api('/api/upload', {
+      method: 'POST',
+      body: { name: file.name, type: file.type || 'application/octet-stream', dataBase64: dataBase64 }
+    });
+    return data.file || null;
+  };
   H.uploadFiles = async function (files) {
     for (var i = 0; i < files.length; i++) {
-      var file = files[i];
-      if (file.size > MAX_FILE) {
-        H.toast(file.name + ' is over 5 MB.');
-        continue;
-      }
       try {
-        var dataBase64 = await readFileBase64(file);
-        var data = await H.api('/api/upload', {
-          method: 'POST',
-          body: { name: file.name, type: file.type || 'application/octet-stream', dataBase64: dataBase64 }
-        });
-        if (data.file) state.attachments.push(data.file);
+        var uploaded = await H.uploadOne(files[i]);
+        if (uploaded) state.attachments.push(uploaded);
       } catch (err) {
         H.toast(err.message);
       }
@@ -188,14 +193,23 @@
       await H.setReminder(target.id, parsed.seconds);
       return true;
     }
+    var custom = (state.customCommands || []).find(function (c) {
+      return String(c.name || '').replace(/^\//, '').toLowerCase() === command;
+    });
+    if (custom && custom.response) {
+      await H.sendMessage(String(custom.response) + (rest ? ' ' + rest : ''), null, []);
+      return true;
+    }
     H.toast('Unknown command /' + command + '. Try /help.');
     return 'unknown';
   };
 
-  H.createPoll = async function (question, options) {
+  H.createPoll = async function (question, options, opts) {
+    opts = opts || {};
     var data = await H.api('/api/polls', {
       method: 'POST',
-      body: { room: state.room, question: question, options: options }
+      body: { room: state.room, question: question, options: options,
+        anonymous: !!opts.anonymous, multiple: !!opts.multiple }
     });
     if (data.message) {
       H.upsertMessage(state.messages, data.message);
@@ -225,10 +239,19 @@
     }
     input.addEventListener('input', function () {
       refresh();
+      if (H.draftChanged) {
+        H.draftChanged(isMain ? state.room
+          : state.room + ':thread:' + (state.threadParent || ''), input.value);
+      }
       var now = Date.now();
       if (now - lastTypingSent > 2000 && state.room && input.value.trim()) {
         lastTypingSent = now;
-        H.api('/api/typing', { method: 'POST', body: { room: state.room } })
+        var typingBody = { room: state.room };
+        if (!isMain && state.threadParent) {
+          typingBody.parentId = state.threadParent;
+          typingBody.threadId = state.threadParent;
+        }
+        H.api('/api/typing', { method: 'POST', body: typingBody })
           .catch(function () {});
       }
     });
@@ -300,6 +323,10 @@
       refresh();
       try {
         await H.sendMessage(text, getParentId(), attachments.map(function (f) { return f.id; }));
+        if (H.clearDraft) {
+          H.clearDraft(isMain ? state.room
+            : state.room + ':thread:' + (state.threadParent || ''));
+        }
       } catch (err) {
         H.toast(err.message);
         input.value = text;
@@ -363,12 +390,13 @@
       var sendAt = new Date(when).getTime();
       if (!sendAt || sendAt <= Date.now()) { H.toast('Pick a time in the future.'); return; }
       try {
-        var data = await H.api('/api/messages', {
-          method: 'POST',
-          body: { room: state.room, text: text, sendAt: sendAt }
-        });
+        var repeatSec = Number(($('schedule-repeat') || {}).value) || 0;
+        var schedBody = { room: state.room, text: text, sendAt: sendAt };
+        if (repeatSec) schedBody.repeatSec = repeatSec;
+        var data = await H.api('/api/messages', { method: 'POST', body: schedBody });
         if (data.scheduled) state.scheduled.push(data.scheduled);
         input.value = '';
+        if (H.clearDraft) H.clearDraft(state.room);
         $('schedule-row').classList.add('hidden');
         H.renderSidebar();
         H.refreshComposer();

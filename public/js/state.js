@@ -11,7 +11,10 @@
     pendingDeleteId: null, emojiTarget: null, reactTargetId: null,
     actionMessageId: null, profileUserId: null,
     attachments: [], members: [], webhooks: [],
-    statusEmoji: '', avatarColor: '', events: null, refreshTimer: null
+    statusEmoji: '', avatarColor: '', events: null, refreshTimer: null,
+    workspace: null, quote: null, drafts: {}, blockedIds: new Set(),
+    mutedUserIds: new Set(), customEmoji: [], threads: [],
+    unreadDividerId: null, remindRepeatSec: 0, threadFollowing: {}
   };
   var state = H.state;
   H.$ = function (id) { return document.getElementById(id); };
@@ -63,7 +66,37 @@
   };
   H.userById = function (id) { return state.users.find(function (u) { return u.id === id; }); };
   H.channelById = function (id) { return state.channels.find(function (c) { return c.id === id; }); };
-  H.isOnline = function (user) { return !!(user && (user.bot || user.online || state.online.has(user.id))); };
+  H.presenceOf = function (user) {
+    if (!user) return 'offline';
+    if (user.dnd || user.presence === 'dnd') return 'dnd';
+    if (user.presence) return user.presence;
+    return (user.bot || user.online || state.online.has(user.id)) ? 'online' : 'offline';
+  };
+  H.isOnline = function (user) {
+    var p = H.presenceOf(user);
+    return p === 'online' || p === 'away' || p === 'dnd';
+  };
+  H.presenceLabel = function (user) {
+    var p = H.presenceOf(user);
+    if (p === 'dnd') return 'Do not disturb';
+    if (p === 'away') return 'Away';
+    if (p === 'online') return 'Active now';
+    return H.lastSeenLabel(user) || 'Away';
+  };
+  H.isAdmin = function () {
+    return !!(state.me && (state.me.admin || state.me.role === 'admin' ||
+      state.me.role === 'owner'));
+  };
+  H.linkList = function (links) {
+    if (!links) return [];
+    var list = Array.isArray(links) ? links : String(links).split(/\n|,/);
+    return list.map(function (l) {
+      if (l && typeof l === 'object') return { label: l.label || l.url || '', url: l.url || '' };
+      var text = String(l || '').trim();
+      var m = text.match(/^(.*?)\s+(https?:\/\/\S+)$/);
+      return m ? { label: m[1], url: m[2] } : { label: text, url: text };
+    }).filter(function (l) { return /^https?:\/\//i.test(l.url); });
+  };
   H.mentionsMe = function (text) {
     return !!(state.me && String(text || '').toLowerCase().includes('@' + state.me.username));
   };
@@ -79,6 +112,13 @@
     out.unread = out.unread || 0;
     out.mentions = out.mentions || 0;
     out.pinnedCount = out.pinnedCount || 0;
+    out.description = out.description || '';
+    out.category = out.category || '';
+    out.slowModeSec = Number(out.slowModeSec) || 0;
+    out.readOnly = !!out.readOnly;
+    out.starred = !!out.starred;
+    out.muted = !!out.muted;
+    out.notifyLevel = out.notifyLevel || 'all';
     return out;
   };
   H.applyState = function (data) {
@@ -90,6 +130,9 @@
     if (data.saved) state.saved = data.saved.slice();
     if (data.reminders) state.reminders = data.reminders.slice();
     if (data.scheduled) state.scheduled = data.scheduled.slice();
+    if (data.workspace) state.workspace = data.workspace;
+    if (data.emoji) state.customEmoji = data.emoji;
+    if (data.customEmoji) state.customEmoji = data.customEmoji;
     state.online = new Set(state.users.filter(function (u) { return u.online; })
       .map(function (u) { return u.id; }));
     if (state.dmUser) state.dmUser = H.userById(state.dmUser.id) || state.dmUser;

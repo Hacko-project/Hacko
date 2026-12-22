@@ -7,7 +7,8 @@ const path = require('path');
 
 const PORT = 3458;
 const BASE = 'http://127.0.0.1:' + PORT;
-const dataFile = path.join(os.tmpdir(), 'hacko-cpp-test-' + Date.now() + '.json');
+const dataFile = path.join(os.tmpdir(), 'hacko-cpp-test-' + Date.now() + '.db');
+const ENC_KEY = Array.from({length: 32}, (_, i) => i.toString(16).padStart(2, '0')).join('');
 const uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hacko-cpp-uploads-'));
 
 let passed = 0;
@@ -113,17 +114,43 @@ function sseWait(client, needle, timeoutMs) {
   return { promise, cancel: () => { if (cancel) cancel(); } };
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+function totpCode(secret) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0, value = 0;
+  const bytes = [];
+  for (const c of secret.replace(/=+$/, '')) {
+    value = (value << 5) | alphabet.indexOf(c);
+    bits += 5;
+    if (bits >= 8) { bits -= 8; bytes.push((value >> bits) & 0xff); }
+  }
+  const counter = Math.floor(Date.now() / 30000);
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(counter));
+  const hash = crypto.createHmac('sha1', Buffer.from(bytes)).update(msg).digest();
+  const offset = hash[19] & 0x0f;
+  const binary = ((hash[offset] & 0x7f) << 24) | (hash[offset + 1] << 16) |
+    (hash[offset + 2] << 8) | hash[offset + 3];
+  return String(binary % 1000000).padStart(6, '0');
+}
+async function signupUser(username, password, extra) {
+  const client = makeClient();
+  await client.call('GET', '/');
+  const res = await client.call('POST', '/api/signup',
+    Object.assign({ username, password, displayName: username }, extra || {}));
+  return { client, res };
+}
 
 async function main() {
   try {
     execFileSync('make', [], { cwd: __dirname, stdio: 'inherit' });
   } catch (e) {
     execFileSync('g++', ['-O2', '-std=c++17', '-pthread', '-Wall', '-Wextra',
-      '-o', 'hacko-server', 'hacko-server.cpp'], { cwd: __dirname, stdio: 'inherit' });
+      '-o', 'hacko-server', 'hacko-server.cpp', '-l:libsqlite3.so.0', '-lcrypto'],
+      { cwd: __dirname, stdio: 'inherit' });
   }
   const server = spawn('./hacko-server', [], {
     cwd: __dirname,
-    env: Object.assign({}, process.env, { PORT: String(PORT), DATA_FILE: dataFile, HOST: '127.0.0.1', UPLOAD_DIR: uploadDir }),
+    env: Object.assign({}, process.env, { PORT: String(PORT), DATA_FILE: dataFile, HOST: '127.0.0.1', UPLOAD_DIR: uploadDir, HACKO_ENCRYPTION_KEY: ENC_KEY }),
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let serverLog = '';
@@ -138,7 +165,7 @@ async function main() {
       home.text.includes('Ctrl K') &&
       home.text.includes('logo-mark') && home.text.includes('Channels, DMs and threads'));
     let allJs = '';
-    for (const name of ['api', 'state', 'render', 'messages', 'composer', 'modals', 'search', 'app']) {
+    for (const name of ['api', 'state', 'render', 'messages', 'composer', 'modals', 'search', 'app', 'panels', 'settings', 'call']) {
       const js = await alice.call('GET', '/js/' + name + '.js');
       check('static /js/' + name + '.js served as javascript',
         js.status === 200 && (js.headers.get('content-type') || '').includes('javascript'));
@@ -148,7 +175,7 @@ async function main() {
       allJs.includes('openSearch') &&
       allJs.includes('hacko-theme') && allJs.includes('renderText'));
     let allCss = '';
-    for (const name of ['base', 'layout', 'messages', 'modals']) {
+    for (const name of ['base', 'layout', 'messages', 'modals', 'panels']) {
       const css = await alice.call('GET', '/css/' + name + '.css');
       check('static /css/' + name + '.css served as css',
         css.status === 200 && (css.headers.get('content-type') || '').includes('text/css'));
@@ -713,8 +740,8 @@ async function main() {
     const cppSource = await rawRequest('GET', '/hacko-server.cpp');
     check('server source not served', cppSource.status === 404);
 
-    const put = await rawRequest('PUT', '/api/messages', { 'Content-Length': '2' }, '{}');
-    check('method whitelist rejects PUT', put.status === 405);
+    const put = await rawRequest('OPTIONS', '/api/messages', { 'Content-Length': '2' }, '{}');
+    check('method whitelist rejects OPTIONS', put.status === 405);
     const bigBody = JSON.stringify({ room, text: 'x'.repeat(70000) });
     const oversized = await rawRequest('POST', '/api/messages', {
       'Content-Type': 'application/json',
@@ -730,6 +757,677 @@ async function main() {
     const controlMsg = await alice.call('POST', '/api/messages',
       { room, text: 'bad\u0007bell' });
     check('control characters rejected', controlMsg.status === 400);
+
+    // --- SQLite, encryption and newer features ---
+    const health = await alice.call('GET', '/api/health');
+    check('health endpoint', health.status === 200 && health.data.ok === true &&
+      health.data.users >= 3 && health.data.channels >= 3 &&
+      health.data.messages > 0 && health.data.uptimeSec >= 0);
+    check('rate limit headers present',
+      health.headers.get('x-ratelimit-limit') === '900' &&
+      health.headers.get('x-ratelimit-remaining') !== null);
+    const metrics = await alice.call('GET', '/api/metrics');
+    check('admin metrics with db bytes', metrics.status === 200 &&
+      metrics.data.dbBytes > 0 && metrics.data.messages > 0);
+    const bobMetrics = await bob.call('GET', '/api/metrics');
+    check('metrics admin only', bobMetrics.status === 403);
+    check('first user is owner', (await alice.call('GET', '/api/me')).data.me.role === 'owner');
+    const dupe = makeClient();
+    await dupe.call('GET', '/');
+    const dupeSignup = await dupe.call('POST', '/api/signup',
+      { username: 'alice', password: 'alicepassword2' });
+    check('duplicate username rejected via index', dupeSignup.status === 409);
+
+    const profile3 = await alice.call('PATCH', '/api/profile', {
+      email: 'alice@example.com', pronouns: 'she/her',
+      links: ['https://example.com/alice'], presence: 'away'
+    });
+    check('profile email pronouns links presence', profile3.status === 200 &&
+      profile3.data.me.email === 'alice@example.com' &&
+      profile3.data.me.pronouns === 'she/her' &&
+      profile3.data.me.links[0] === 'https://example.com/alice' &&
+      profile3.data.me.presence === 'away');
+    const bobSeesAlice = (await bob.call('GET', '/api/me')).data.users
+      .find(u => u.username === 'alice');
+    check('email hidden from other users', bobSeesAlice.email === undefined &&
+      bobSeesAlice.pronouns === 'she/her' && bobSeesAlice.role === 'owner');
+    const badEmail = await alice.call('PATCH', '/api/profile', { email: 'nope' });
+    check('bad email rejected', badEmail.status === 400);
+    const presence = await bob.call('POST', '/api/presence', { presence: 'busy' });
+    check('presence endpoint', presence.status === 200 &&
+      (await bob.call('GET', '/api/me')).data.me.presence === 'busy');
+    await bob.call('POST', '/api/presence', { presence: 'online' });
+    await alice.call('PATCH', '/api/profile', { presence: 'online' });
+
+    // Sessions, login history, password, export.
+    const alice2 = makeClient();
+    await alice2.call('GET', '/');
+    await alice2.call('POST', '/api/login',
+      { username: 'alice', password: 'alicepassword' });
+    const sessionList = await alice.call('GET', '/api/sessions');
+    check('sessions list with current flag', sessionList.status === 200 &&
+      sessionList.data.sessions.length >= 2 &&
+      sessionList.data.sessions.some(s => s.current) &&
+      sessionList.data.sessions.every(s => s.id.length === 12));
+    let revoked = null;
+    for (const otherSession of sessionList.data.sessions.filter(s => !s.current)) {
+      revoked = await alice.call('POST', '/api/sessions/revoke',
+        { id: otherSession.id });
+    }
+    check('revoke one session', revoked.status === 200);
+    const alice2Me = await alice2.call('GET', '/api/me');
+    check('revoked session no longer works', alice2Me.status === 401);
+    const alice3 = makeClient();
+    await alice3.call('GET', '/');
+    await alice3.call('POST', '/api/login',
+      { username: 'alice', password: 'alicepassword' });
+    const revokeOthers = await alice.call('POST', '/api/sessions/revoke-others', {});
+    check('revoke other sessions', revokeOthers.status === 200 &&
+      (await alice3.call('GET', '/api/me')).status === 401 &&
+      (await alice.call('GET', '/api/me')).status === 200);
+    const loginHistory = await alice.call('GET', '/api/login-history');
+    check('login history records success and failure',
+      loginHistory.status === 200 &&
+      loginHistory.data.history.some(h => h.ok === true) &&
+      loginHistory.data.history.some(h => h.ok === false));
+    const exportMe = await alice.call('GET', '/api/export/me');
+    check('export own data', exportMe.status === 200 &&
+      exportMe.data.me.username === 'alice' &&
+      Array.isArray(exportMe.data.messages) &&
+      exportMe.data.messages.length > 0 &&
+      !JSON.stringify(exportMe.data).includes('passHash'));
+    const wrongCurrent = await carol.call('POST', '/api/password',
+      { current: 'wrongpassword', password: 'carolnewpassword' });
+    check('password change needs current password', wrongCurrent.status === 401);
+    const changedPw = await carol.call('POST', '/api/password',
+      { current: 'carolpassword', password: 'carolnewpassword' });
+    check('password change works', changedPw.status === 200);
+    const carolRelogin = makeClient();
+    await carolRelogin.call('GET', '/');
+    const carolNewLogin = await carolRelogin.call('POST', '/api/login',
+      { username: 'carol', password: 'carolnewpassword' });
+    check('login with new password', carolNewLogin.status === 200);
+
+    // TOTP.
+    const totpSetup = await bob.call('POST', '/api/totp/setup', {});
+    check('totp setup returns secret and otpauth', totpSetup.status === 200 &&
+      totpSetup.data.secret.length >= 16 &&
+      totpSetup.data.otpauth.startsWith('otpauth://totp/'));
+    const totpBad = await bob.call('POST', '/api/totp/verify', { code: '000000' });
+    check('totp bad code rejected', totpBad.status === 400 ||
+      totpCode(totpSetup.data.secret) === '000000');
+    const totpVerify = await bob.call('POST', '/api/totp/verify',
+      { code: totpCode(totpSetup.data.secret) });
+    check('totp verify enables', totpVerify.status === 200 &&
+      (await bob.call('GET', '/api/me')).data.me.totpEnabled === true);
+    const bobNoTotp = makeClient();
+    await bobNoTotp.call('GET', '/');
+    const bobLoginNoCode = await bobNoTotp.call('POST', '/api/login',
+      { username: 'bob', password: 'bobpassword' });
+    check('login without 2FA code asks for it', bobLoginNoCode.status === 401 &&
+      bobLoginNoCode.data.error === 'Enter your 2FA code.');
+    const bobWithTotp = makeClient();
+    await bobWithTotp.call('GET', '/');
+    const bobLoginCode = await bobWithTotp.call('POST', '/api/login', {
+      username: 'bob', password: 'bobpassword',
+      totp: totpCode(totpSetup.data.secret)
+    });
+    check('login with 2FA code works', bobLoginCode.status === 200);
+    const totpDisable = await bob.call('POST', '/api/totp/disable',
+      { password: 'bobpassword' });
+    check('totp disable works', totpDisable.status === 200 &&
+      (await bob.call('GET', '/api/me')).data.me.totpEnabled === false);
+
+    // Block and mute filtering.
+    await bob.call('POST', '/api/block', { userId: aliceId, blocked: true });
+    const blockList = await bob.call('GET', '/api/blocks');
+    check('blocks list', blockList.data.blocks.includes(aliceId));
+    await alice.call('POST', '/api/messages',
+      { room: dmRoom, text: 'blocked dm xyz' });
+    const bobDmAfterBlock = await bob.call('GET',
+      '/api/messages?room=' + encodeURIComponent(dmRoom));
+    check('DM from blocked user hidden',
+      !bobDmAfterBlock.data.messages.some(m => m.text === 'blocked dm xyz'));
+    const bobSearchBlocked = await bob.call('GET',
+      '/api/search?q=' + encodeURIComponent('blocked dm xyz'));
+    check('search hides blocked author', bobSearchBlocked.data.results.length === 0);
+    await bob.call('POST', '/api/block', { userId: aliceId, blocked: false });
+    const carolId = (await carol.call('GET', '/api/me')).data.me.id;
+    await bob.call('POST', '/api/mute-user', { userId: carolId, muted: true });
+    await carol.call('POST', '/api/messages',
+      { room: 'c_general', text: 'muted author xyz' });
+    const bobGeneral = await bob.call('GET', '/api/messages?room=c_general');
+    check('muted author filtered from messages',
+      !bobGeneral.data.messages.some(m => m.text === 'muted author xyz'));
+    const aliceGeneral = await alice.call('GET', '/api/messages?room=c_general');
+    check('muted author still visible to others',
+      aliceGeneral.data.messages.some(m => m.text === 'muted author xyz'));
+    await bob.call('POST', '/api/mute-user', { userId: carolId, muted: false });
+
+    // Drafts, mark unread, room mute, star, browse, stats.
+    await alice.call('POST', '/api/drafts', { room, text: 'draft text xyz' });
+    const drafts = await alice.call('GET', '/api/drafts');
+    check('drafts save and list', drafts.data.drafts.some(
+      d => d.room === room && d.text === 'draft text xyz'));
+    await alice.call('DELETE', '/api/drafts?room=' + encodeURIComponent(room));
+    const draftsAfter = await alice.call('GET', '/api/drafts');
+    check('draft delete works',
+      !draftsAfter.data.drafts.some(d => d.room === room));
+    const markUnread = await bob.call('POST',
+      '/api/messages/' + pinId + '/mark-unread', {});
+    check('mark unread works', markUnread.status === 200);
+    const bobChanUnread = (await bob.call('GET', '/api/me')).data.channels
+      .find(c => c.id === room);
+    check('mark unread shows unread', bobChanUnread.unread >= 1);
+    const roomMute = await bob.call('POST', '/api/rooms/mute',
+      { room, muted: true, notifyLevel: 'mentions' });
+    check('room mute works', roomMute.status === 200 && roomMute.data.muted === true);
+    const bobChanMuted = (await bob.call('GET', '/api/me')).data.channels
+      .find(c => c.id === room);
+    check('channel list shows muted and notify level',
+      bobChanMuted.muted === true && bobChanMuted.notifyLevel === 'mentions');
+    await bob.call('POST', '/api/rooms/mute',
+      { room, muted: false, notifyLevel: 'all' });
+    const starred = await alice.call('POST', '/api/channels/' + room + '/star',
+      { starred: true });
+    check('channel star works', starred.status === 200 &&
+      starred.data.channel.starred === true);
+    const browse = await carol.call('GET', '/api/channels/browse');
+    check('browse public channels', browse.status === 200 &&
+      browse.data.channels.some(c => c.name === 'general' && c.joined === true) &&
+      browse.data.channels.every(c => c.private === false) &&
+      browse.data.channels.every(c => typeof c.memberCount === 'number'));
+    const stats = await alice.call('GET', '/api/channels/' + room + '/stats');
+    check('channel stats', stats.status === 200 && stats.data.messages > 0 &&
+      stats.data.members >= 2 && Array.isArray(stats.data.topPosters) &&
+      stats.data.topPosters.length > 0);
+    const chanPatch = await alice.call('PATCH', '/api/channels/' + room,
+      { description: 'A test channel', category: 'Testing' });
+    check('channel description and category patch', chanPatch.status === 200 &&
+      chanPatch.data.channel.description === 'A test channel' &&
+      chanPatch.data.channel.category === 'Testing');
+
+    // Slow mode, read only, word filter.
+    const slowCreated = await alice.call('POST', '/api/channels',
+      { name: 'slow-room' });
+    const slowRoom = slowCreated.data.channel.id;
+    await bob.call('POST', '/api/channels/' + slowRoom + '/join', {});
+    await alice.call('PATCH', '/api/channels/' + slowRoom, { slowModeSec: 60 });
+    const slowFirst = await bob.call('POST', '/api/messages',
+      { room: slowRoom, text: 'first slow post' });
+    check('slow mode first post ok', slowFirst.status === 201);
+    const slowSecond = await bob.call('POST', '/api/messages',
+      { room: slowRoom, text: 'second slow post' });
+    check('slow mode blocks fast second post', slowSecond.status === 429);
+    await alice.call('PATCH', '/api/channels/' + slowRoom,
+      { slowModeSec: 0, readOnly: true });
+    const readOnlyPost = await bob.call('POST', '/api/messages',
+      { room: slowRoom, text: 'read only post' });
+    check('read only blocks member post', readOnlyPost.status === 403);
+    const readOnlyAdmin = await alice.call('POST', '/api/messages',
+      { room: slowRoom, text: 'admin read only post' });
+    check('read only allows admin post', readOnlyAdmin.status === 201);
+    await alice.call('PATCH', '/api/channels/' + slowRoom, { readOnly: false });
+    const bobWordfilter = await bob.call('POST', '/api/admin/wordfilter',
+      { word: 'blockedwordxyz' });
+    check('word filter mod only', bobWordfilter.status === 403);
+    await alice.call('POST', '/api/admin/wordfilter', { word: 'blockedwordxyz' });
+    const wordList = await alice.call('GET', '/api/admin/wordfilter');
+    check('word filter list', wordList.data.words.includes('blockedwordxyz'));
+    const filteredPost = await bob.call('POST', '/api/messages',
+      { room, text: 'this has blockedwordxyz in it' });
+    check('word filter blocks post', filteredPost.status === 400);
+    await alice.call('DELETE', '/api/admin/wordfilter', { word: 'blockedwordxyz' });
+    const unfilteredPost = await bob.call('POST', '/api/messages',
+      { room, text: 'blockedwordxyz is fine now' });
+    check('word filter removal allows post', unfilteredPost.status === 201);
+
+    // Roles, timeout, ban.
+    const erin = await signupUser('erin', 'erinpassword');
+    const erinId = erin.res.data.me.id;
+    const bobRole = await bob.call('POST', '/api/admin/role',
+      { userId: erinId, role: 'mod' });
+    check('role change admin only', bobRole.status === 403);
+    const timeout = await alice.call('POST', '/api/admin/timeout',
+      { userId: erinId, minutes: 5 });
+    check('timeout set', timeout.status === 200 && timeout.data.timeoutUntil > Date.now());
+    const timeoutPost = await erin.client.call('POST', '/api/messages',
+      { room: 'c_general', text: 'timed out post' });
+    check('timeout blocks posting', timeoutPost.status === 403);
+    await alice.call('POST', '/api/admin/timeout', { userId: erinId, minutes: 0 });
+    const afterTimeout = await erin.client.call('POST', '/api/messages',
+      { room: 'c_general', text: 'timeout over post' });
+    check('timeout clear allows posting', afterTimeout.status === 201);
+    await alice.call('POST', '/api/admin/ban', { userId: erinId, banned: true });
+    const bannedPost = await erin.client.call('POST', '/api/messages',
+      { room: 'c_general', text: 'banned post' });
+    check('ban blocks posting', bannedPost.status === 403);
+    await alice.call('POST', '/api/admin/ban', { userId: erinId, banned: false });
+    const roleSet = await alice.call('POST', '/api/admin/role',
+      { userId: erinId, role: 'mod' });
+    check('role set to mod', roleSet.status === 200 &&
+      roleSet.data.user.role === 'mod' && roleSet.data.user.admin === false);
+    check('mod sees own role',
+      (await erin.client.call('GET', '/api/me')).data.me.role === 'mod');
+    await alice.call('POST', '/api/admin/role', { userId: erinId, role: 'member' });
+
+    // Threads, quote, edit history, search filters, around.
+    const rootPost = await alice.call('POST', '/api/messages',
+      { room, text: 'thread root xyz' });
+    const rootId = rootPost.data.message.id;
+    await bob.call('POST', '/api/messages',
+      { room, text: 'thread reply xyz', parentId: rootId });
+    const bobThreads = await bob.call('GET', '/api/threads');
+    check('threads list participated', bobThreads.data.threads.some(
+      t => t.id === rootId));
+    const follow = await carol.call('POST',
+      '/api/threads/' + rootId + '/follow', { following: true });
+    check('thread follow works', follow.status === 200);
+    const carolThreads = await carol.call('GET', '/api/threads');
+    check('threads list followed', carolThreads.data.threads.some(
+      t => t.id === rootId && t.following === true));
+    await carol.call('POST', '/api/threads/' + rootId + '/follow',
+      { following: false });
+    const quoted = await bob.call('POST', '/api/messages',
+      { room, text: 'quoting that', quoteId: rootId });
+    check('quote post includes quoted snippet', quoted.status === 201 &&
+      quoted.data.message.quoteId === rootId &&
+      quoted.data.message.quote.text.includes('thread root xyz'));
+    await alice.call('PATCH', '/api/messages/' + rootId,
+      { text: 'thread root edited xyz' });
+    const historyRes = await alice.call('GET',
+      '/api/messages/' + rootId + '/history');
+    check('edit history for author', historyRes.status === 200 &&
+      historyRes.data.history.some(h => h.text === 'thread root xyz'));
+    const bobHistory = await bob.call('GET',
+      '/api/messages/' + rootId + '/history');
+    check('edit history hidden from member', bobHistory.status === 403);
+    await alice.call('POST', '/api/messages',
+      { room, text: 'filtertarget http://example.com/page' });
+    const searchFrom = await alice.call('GET',
+      '/api/search?q=filtertarget&from=alice&in=test-channel&has=link');
+    check('search filters from in has link', searchFrom.data.results.length >= 1);
+    const searchWrongFrom = await alice.call('GET',
+      '/api/search?q=filtertarget&from=bob');
+    check('search from filter excludes', searchWrongFrom.data.results.length === 0);
+    const searchAfter = await alice.call('GET',
+      '/api/search?q=filtertarget&after=1');
+    check('search after filter', searchAfter.data.results.length >= 1);
+    const searchBefore = await alice.call('GET',
+      '/api/search?q=filtertarget&before=1');
+    check('search before filter excludes', searchBefore.data.results.length === 0);
+    const searchImage = await alice.call('GET',
+      '/api/search?q=pic&in=secret-room&has=image');
+    check('search has image filter', searchImage.data.results.length >= 1);
+    await alice.call('POST', '/api/messages/' + rootId + '/pin', { pinned: true });
+    const searchPin = await alice.call('GET', '/api/search?q=thread&has=pin');
+    check('search has pin filter', searchPin.data.results.some(
+      r => r.id === rootId));
+    const around = await alice.call('GET', '/api/messages?room=' +
+      encodeURIComponent(room) + '&around=' + rootPost.data.message.ts);
+    check('messages around timestamp', around.data.messages.some(
+      m => m.id === rootId));
+
+    // Files list, gallery, storage, audio uploads.
+    const filesList = await alice.call('GET',
+      '/api/files?room=' + encodeURIComponent(privRoom));
+    check('files list by room', filesList.data.files.some(f => f.id === fileId));
+    const gallery = await alice.call('GET', '/api/files/gallery');
+    check('files gallery images only', gallery.data.files.length >= 1 &&
+      gallery.data.files.every(f => f.image === true));
+    const filesSearch = await alice.call('GET', '/api/files?q=pic');
+    check('files search', filesSearch.data.files.some(f => f.id === fileId));
+    const storage = await alice.call('GET', '/api/storage');
+    check('storage quota fields', storage.data.usedBytes > 0 &&
+      storage.data.quotaBytes === 100 * 1024 * 1024 && storage.data.files >= 1);
+    const wavBytes = Buffer.concat([
+      Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WAVEfmt '),
+      Buffer.alloc(32)]);
+    const wavUpload = await alice.call('POST', '/api/upload', {
+      name: 'voice.wav', dataBase64: wavBytes.toString('base64') });
+    check('wav voice upload', wavUpload.status === 201 &&
+      wavUpload.data.file.type === 'audio/wav');
+    const webmUpload = await alice.call('POST', '/api/upload', {
+      name: 'voice.webm',
+      dataBase64: Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4]).toString('base64') });
+    check('webm voice upload', webmUpload.status === 201 &&
+      webmUpload.data.file.type === 'audio/webm');
+    const oggUpload = await alice.call('POST', '/api/upload', {
+      name: 'voice.ogg',
+      dataBase64: Buffer.from('OggS12345678').toString('base64') });
+    check('ogg voice upload', oggUpload.status === 201 &&
+      oggUpload.data.file.type === 'audio/ogg');
+    const m4aUpload = await alice.call('POST', '/api/upload', {
+      name: 'voice.m4a',
+      dataBase64: Buffer.concat([Buffer.alloc(4), Buffer.from('ftypM4A '),
+        Buffer.alloc(16)]).toString('base64') });
+    check('m4a voice upload', m4aUpload.status === 201 &&
+      m4aUpload.data.file.type === 'audio/mp4');
+    const fakeWav = await alice.call('POST', '/api/upload', {
+      name: 'fake.wav',
+      dataBase64: Buffer.from('not a wav file').toString('base64') });
+    check('fake wav rejected', fakeWav.status === 400);
+
+    // Poll anonymous, multiple, close.
+    const anonPoll = await alice.call('POST', '/api/polls', {
+      room, question: 'Anonymous pick?', options: ['One', 'Two'],
+      anonymous: true, multiple: true });
+    check('anonymous multiple poll created', anonPoll.status === 201 &&
+      anonPoll.data.message.poll.anonymous === true &&
+      anonPoll.data.message.poll.multiple === true);
+    const anonPollId = anonPoll.data.message.id;
+    const multiVote = await bob.call('POST',
+      '/api/polls/' + anonPollId + '/vote', { options: [0, 1] });
+    check('multiple vote counted, voters hidden', multiVote.status === 200 &&
+      multiVote.data.message.poll.options[0].count === 1 &&
+      multiVote.data.message.poll.options[1].count === 1 &&
+      multiVote.data.message.poll.options[0].votes.length === 0);
+    const bobClose = await bob.call('POST',
+      '/api/messages/' + anonPollId + '/poll/close', {});
+    check('poll close creator only', bobClose.status === 403);
+    const closedPoll = await alice.call('POST',
+      '/api/messages/' + anonPollId + '/poll/close', {});
+    check('poll close works', closedPoll.status === 200 &&
+      closedPoll.data.message.poll.closed === true);
+    const voteClosed = await bob.call('POST',
+      '/api/polls/' + anonPollId + '/vote', { option: 0 });
+    check('vote on closed poll blocked', voteClosed.status === 403);
+
+    // Reminder snooze and recurring, scheduled recurring.
+    const recurringReminder = await bob.call('POST', '/api/reminders', {
+      messageId: pinId, seconds: 3600, repeatSec: 3600 });
+    check('recurring reminder field', recurringReminder.status === 201 &&
+      recurringReminder.data.reminder.repeatSec === 3600);
+    const snoozed = await bob.call('POST',
+      '/api/reminders/' + recurringReminder.data.reminder.id + '/snooze',
+      { minutes: 30 });
+    check('reminder snooze works', snoozed.status === 200 &&
+      snoozed.data.reminder.fireAt > Date.now() + 25 * 60000 &&
+      snoozed.data.reminder.fireAt < Date.now() + 35 * 60000);
+    const recurringScheduled = await alice.call('POST', '/api/messages', {
+      room, text: 'recurring scheduled xyz',
+      sendAt: Date.now() + 3600000, repeatSec: 86400 });
+    check('recurring scheduled field', recurringScheduled.status === 201 &&
+      recurringScheduled.data.scheduled.repeatSec === 86400);
+    await alice.call('DELETE',
+      '/api/scheduled/' + recurringScheduled.data.scheduled.id);
+
+    // Invites.
+    const invite = await alice.call('POST', '/api/invites',
+      { channelId: privRoom, maxUses: 1, expiresHours: 1 });
+    check('invite created with code and url', invite.status === 201 &&
+      !!invite.data.code && invite.data.url.includes(invite.data.code));
+    const inviteList = await alice.call('GET', '/api/invites');
+    check('invite list mine', inviteList.data.invites.some(
+      i => i.code === invite.data.code));
+    const bobInviteList = await bob.call('GET', '/api/invites');
+    check('invite list hides others from member',
+      !bobInviteList.data.invites.some(i => i.code === invite.data.code));
+    const carolJoinInvite = await carol.call('POST',
+      '/api/invites/' + invite.data.code + '/join', {});
+    check('invite join works', carolJoinInvite.status === 200 &&
+      carolJoinInvite.data.channel.joined === true);
+    const frank = await signupUser('frank', 'frankpassword');
+    const frankJoin = await frank.client.call('POST',
+      '/api/invites/' + invite.data.code + '/join', {});
+    check('invite max uses enforced', frankJoin.status === 403);
+    const expiring = await alice.call('POST', '/api/invites',
+      { channelId: privRoom, maxUses: 0, expiresHours: 0.000001 });
+    await sleep(30);
+    const expiredJoin = await frank.client.call('POST',
+      '/api/invites/' + expiring.data.code + '/join', {});
+    check('invite expiry enforced', expiredJoin.status === 403);
+    const bobDeleteInvite = await bob.call('DELETE',
+      '/api/invites/' + invite.data.code);
+    check('invite delete creator only', bobDeleteInvite.status === 403);
+    const deleteInvite = await alice.call('DELETE',
+      '/api/invites/' + invite.data.code);
+    check('invite delete works', deleteInvite.status === 200);
+    await carol.call('POST', '/api/channels/' + privRoom + '/leave', {});
+
+    // Workspace and welcome message.
+    const bobWorkspace = await bob.call('PATCH', '/api/workspace',
+      { name: 'Nope' });
+    check('workspace patch admin only', bobWorkspace.status === 403);
+    const workspacePatch = await alice.call('PATCH', '/api/workspace', {
+      name: 'Hacko HQ', icon: 'star', welcomeMessage: 'Welcome aboard xyz' });
+    check('workspace patch works', workspacePatch.status === 200 &&
+      workspacePatch.data.workspace.name === 'Hacko HQ');
+    const workspaceGet = await bob.call('GET', '/api/workspace');
+    check('workspace get works', workspaceGet.data.name === 'Hacko HQ' &&
+      workspaceGet.data.welcomeMessage === 'Welcome aboard xyz');
+    const welcomeCreated = await alice.call('POST', '/api/channels',
+      { name: 'welcome-room' });
+    const welcomeRoom = welcomeCreated.data.channel.id;
+    await bob.call('POST', '/api/channels/' + welcomeRoom + '/join', {});
+    const welcomeHistory = await bob.call('GET',
+      '/api/messages?room=' + encodeURIComponent(welcomeRoom));
+    check('welcome bot message on join', welcomeHistory.data.messages.some(
+      m => m.text === 'Welcome aboard xyz' && m.authorId === 'u_hacko'));
+    const grace = await signupUser('grace', 'gracepassword');
+    const graceId = grace.res.data.me.id;
+    const graceDmRoom = 'dm.' + ['u_hacko', graceId].sort().join('.');
+    const graceDm = await grace.client.call('GET',
+      '/api/messages?room=' + encodeURIComponent(graceDmRoom));
+    check('welcome bot message on signup', graceDm.data.messages.some(
+      m => m.text === 'Welcome aboard xyz'));
+    await alice.call('PATCH', '/api/workspace',
+      { name: 'Hacko', icon: '', welcomeMessage: '' });
+
+    // Commands, autoreplies, keyword alerts.
+    const bobCommand = await bob.call('POST', '/api/commands',
+      { name: 'hello', response: 'Hello from the bot xyz' });
+    check('command create mod only', bobCommand.status === 403);
+    const command = await alice.call('POST', '/api/commands',
+      { name: 'hello', response: 'Hello from the bot xyz' });
+    check('command created', command.status === 201);
+    const commandList = await bob.call('GET', '/api/commands');
+    check('command list', commandList.data.commands.some(c => c.name === 'hello'));
+    await bob.call('POST', '/api/messages', { room, text: '/hello' });
+    const afterCommand = await alice.call('GET',
+      '/api/messages?room=' + encodeURIComponent(room));
+    check('slash command bot reply', afterCommand.data.messages.some(
+      m => m.text === 'Hello from the bot xyz' && m.authorId === 'u_hacko'));
+    await alice.call('DELETE', '/api/commands', { id: command.data.command.id });
+    const commandAfterDelete = await alice.call('GET', '/api/commands');
+    check('command delete works',
+      !commandAfterDelete.data.commands.some(c => c.name === 'hello'));
+    const autoreply = await alice.call('POST', '/api/autoreplies',
+      { keyword: 'autoreplytrigger', response: 'Autoreply fired xyz' });
+    check('autoreply created', autoreply.status === 201);
+    await bob.call('POST', '/api/messages',
+      { room, text: 'please autoreplytrigger now' });
+    const afterAutoreply = await alice.call('GET',
+      '/api/messages?room=' + encodeURIComponent(room));
+    check('autoreply bot reply', afterAutoreply.data.messages.some(
+      m => m.text === 'Autoreply fired xyz' && m.authorId === 'u_hacko'));
+    await alice.call('DELETE', '/api/autoreplies',
+      { id: autoreply.data.autoreply.id });
+    const keywordAlert = await bob.call('POST', '/api/keyword-alerts',
+      { keyword: 'keywordpingxyz' });
+    check('keyword alert created', keywordAlert.status === 201);
+    const keywordSse = sseWait(bob, 'event: keyword_alert');
+    await sleep(300);
+    await alice.call('POST', '/api/messages',
+      { room, text: 'say keywordpingxyz please' });
+    const keywordEvent = await keywordSse.promise;
+    keywordSse.cancel();
+    check('keyword alert SSE fires', !!keywordEvent &&
+      keywordEvent.includes('keywordpingxyz'));
+    await bob.call('DELETE', '/api/keyword-alerts',
+      { id: keywordAlert.data.alert.id });
+
+    // Canvas, tasks, events, bookmarks.
+    const canvasPut = await bob.call('PUT', '/api/channels/' + room + '/canvas',
+      { text: 'canvas notes xyz' });
+    check('canvas write works', canvasPut.status === 200 &&
+      canvasPut.data.editorId === bobId);
+    const canvasGet = await alice.call('GET', '/api/channels/' + room + '/canvas');
+    check('canvas read works', canvasGet.data.text === 'canvas notes xyz' &&
+      canvasGet.data.updated > 0);
+    const carolCanvas = await carol.call('GET',
+      '/api/channels/' + privRoom + '/canvas');
+    check('canvas member only', carolCanvas.status === 403);
+    const task = await alice.call('POST', '/api/channels/' + room + '/tasks',
+      { title: 'Ship it xyz', assigneeId: bobId, dueAt: Date.now() + 86400000 });
+    check('task created', task.status === 201);
+    const taskPatch = await bob.call('PATCH', '/api/tasks/' + task.data.task.id,
+      { done: true });
+    check('task patch done', taskPatch.status === 200 &&
+      taskPatch.data.task.done === true);
+    const taskList = await alice.call('GET', '/api/channels/' + room + '/tasks');
+    check('task list', taskList.data.tasks.some(t => t.id === task.data.task.id));
+    const taskDelete = await alice.call('DELETE', '/api/tasks/' + task.data.task.id);
+    check('task delete works', taskDelete.status === 200);
+    const event = await alice.call('POST', '/api/channels/' + room + '/events', {
+      title: 'Launch xyz', startsAt: Date.now() + 86400000,
+      description: 'Big day' });
+    check('event created', event.status === 201);
+    const rsvp = await bob.call('POST',
+      '/api/events/' + event.data.event.id + '/rsvp', { going: 'yes' });
+    check('event rsvp works', rsvp.status === 200 &&
+      rsvp.data.event.rsvps[bobId] === 'yes');
+    const eventList = await alice.call('GET',
+      '/api/channels/' + room + '/events');
+    check('event list', eventList.data.events.some(
+      e => e.id === event.data.event.id));
+    const eventDelete = await alice.call('DELETE',
+      '/api/events/' + event.data.event.id);
+    check('event delete works', eventDelete.status === 200);
+    const bookmark = await alice.call('POST',
+      '/api/channels/' + room + '/bookmarks',
+      { label: 'Docs xyz', url: 'https://example.com/docs' });
+    check('bookmark created', bookmark.status === 201);
+    const bookmarkList = await bob.call('GET',
+      '/api/channels/' + room + '/bookmarks');
+    check('bookmark list', bookmarkList.data.bookmarks.some(
+      b => b.id === bookmark.data.bookmark.id));
+    const bookmarkDelete = await alice.call('DELETE',
+      '/api/channels/' + room + '/bookmarks',
+      { id: bookmark.data.bookmark.id });
+    check('bookmark delete works', bookmarkDelete.status === 200);
+
+    // Custom emoji, saved searches, unfurl, call signal, backup, export.
+    const emoji = await alice.call('POST', '/api/emoji',
+      { name: 'hackoheart', fileId });
+    check('custom emoji created', emoji.status === 201);
+    const emojiList = await bob.call('GET', '/api/emoji');
+    check('custom emoji list', emojiList.data.emoji.some(
+      e => e.name === 'hackoheart'));
+    const emojiReact = await bob.call('POST',
+      '/api/messages/' + pinId + '/react', { emoji: ':hackoheart:' });
+    check('custom emoji reaction works', emojiReact.status === 200 &&
+      (emojiReact.data.message.reactions[':hackoheart:'] || []).includes(bobId));
+    const unknownEmoji = await bob.call('POST',
+      '/api/messages/' + pinId + '/react', { emoji: ':nope:' });
+    check('unknown custom emoji rejected', unknownEmoji.status === 400);
+    const bobEmojiDelete = await bob.call('DELETE', '/api/emoji/hackoheart');
+    check('emoji delete creator or admin only', bobEmojiDelete.status === 403);
+    const emojiDelete = await alice.call('DELETE', '/api/emoji/hackoheart');
+    check('emoji delete works', emojiDelete.status === 200);
+    const savedSearch = await alice.call('POST', '/api/saved-searches',
+      { q: 'filtertarget' });
+    check('saved search created', savedSearch.status === 201);
+    const savedSearchList = await alice.call('GET', '/api/saved-searches');
+    check('saved search list', savedSearchList.data.searches.some(
+      s => s.q === 'filtertarget'));
+    const savedSearchDelete = await alice.call('DELETE', '/api/saved-searches',
+      { id: savedSearch.data.search.id });
+    check('saved search delete works', savedSearchDelete.status === 200);
+    const unfurlHttps = await alice.call('POST', '/api/unfurl',
+      { url: 'https://example.com/' });
+    check('unfurl https rejected plain', unfurlHttps.status === 400);
+    const unfurlPrivate = await alice.call('POST', '/api/unfurl',
+      { url: 'http://127.0.0.1/' });
+    check('unfurl loopback blocked', unfurlPrivate.status === 400);
+    const unfurlPrivate2 = await alice.call('POST', '/api/unfurl',
+      { url: 'http://10.0.0.1/admin' });
+    check('unfurl private IP blocked', unfurlPrivate2.status === 400);
+    const callSse = sseWait(bob, 'event: call_signal');
+    await sleep(300);
+    const callSignal = await alice.call('POST', '/api/call/signal', {
+      toUserId: bobId, kind: 'ring', data: { note: 'hi' } });
+    check('call signal accepted', callSignal.status === 200);
+    const callEvent = await callSse.promise;
+    callSse.cancel();
+    check('call signal relayed over SSE', !!callEvent &&
+      callEvent.includes('ring') && callEvent.includes(aliceId));
+    const badCall = await alice.call('POST', '/api/call/signal', {
+      toUserId: bobId, kind: 'explode', data: {} });
+    check('bad call kind rejected', badCall.status === 400);
+    const callConfig = await alice.call('GET', '/api/call/config');
+    check('call config has STUN', callConfig.status === 200 &&
+      JSON.stringify(callConfig.data.iceServers).includes('stun:'));
+    for (const kind of ['accept', 'decline', 'join', 'leave', 'end',
+                        'screen-start', 'screen-stop', 'offer', 'answer',
+                        'ice', 'hangup']) {
+      const sig = await alice.call('POST', '/api/call/signal',
+        { toUserId: bobId, kind, room: 'c_general', data: {} });
+      check('call kind ' + kind + ' relayed for member', sig.status === 200);
+    }
+    const carolCall = await carol.call('POST', '/api/call/signal',
+      { toUserId: aliceId, kind: 'ring', room: privRoom, data: {} });
+    check('group call signal blocked for non member',
+      carolCall.status === 403);
+    const wrongDm = await alice.call('POST', '/api/call/signal',
+      { toUserId: bobId, kind: 'ring', room: 'dm.' + aliceId + '.' + carolId,
+        data: {} });
+    check('dm call signal blocked for wrong room', wrongDm.status === 403);
+    const anonCall = await anon.call('POST', '/api/call/signal',
+      { toUserId: bobId, kind: 'ring', data: {} });
+    check('call signal needs login', anonCall.status === 401);
+    const bobBackup = await bob.call('GET', '/api/admin/backup');
+    check('backup admin only', bobBackup.status === 403);
+    const backup = await alice.call('GET', '/api/admin/backup');
+    check('backup downloads sqlite file', backup.status === 200 &&
+      backup.text.startsWith('SQLite format 3'));
+    const channelExport = await alice.call('GET',
+      '/api/channels/' + room + '/export');
+    check('channel export works', channelExport.status === 200 &&
+      channelExport.data.messages.length > 0);
+    const carolExport = await carol.call('GET',
+      '/api/channels/' + privRoom + '/export');
+    check('channel export member only', carolExport.status === 403);
+
+    // Account delete anonymises messages.
+    const temp = await signupUser('tempuser', 'temppassword');
+    await temp.client.call('POST', '/api/messages',
+      { room: 'c_general', text: 'temp user message xyz' });
+    const deleteWrong = await temp.client.call('POST', '/api/account/delete',
+      { password: 'wrongpassword' });
+    check('account delete needs password', deleteWrong.status === 401);
+    const deleteAccount = await temp.client.call('POST', '/api/account/delete',
+      { password: 'temppassword' });
+    check('account delete works', deleteAccount.status === 200);
+    check('deleted account session gone',
+      (await temp.client.call('GET', '/api/me')).status === 401);
+    const generalAfterDelete = await alice.call('GET',
+      '/api/messages?room=c_general');
+    const anonMsg = generalAfterDelete.data.messages.find(
+      m => m.text === 'temp user message xyz');
+    check('deleted user messages anonymised', !!anonMsg &&
+      anonMsg.authorId === 'u_deleted');
+
+    // Plaintext must not appear in the raw database or WAL.
+    const unique = await signupUser('uniqueplainuser', 'uniqueplainpassword', {
+      displayName: 'Unique Plain Name', email: 'uniqueplain@example.com' });
+    await unique.client.call('PATCH', '/api/profile',
+      { bio: 'uniqueplainbio123', status: 'uniqueplainstatus123' });
+    await unique.client.call('POST', '/api/messages',
+      { room: 'c_general', text: 'uniqueplainmessage123' });
+    const rawDb = Buffer.concat([
+      fs.readFileSync(dataFile),
+      fs.existsSync(dataFile + '-wal') ? fs.readFileSync(dataFile + '-wal')
+                                        : Buffer.alloc(0)]);
+    check('username not plaintext in db', !rawDb.includes('uniqueplainuser'));
+    check('email not plaintext in db', !rawDb.includes('uniqueplain@example.com'));
+    check('message text not plaintext in db',
+      !rawDb.includes('uniqueplainmessage123'));
+    check('bio and status not plaintext in db',
+      !rawDb.includes('uniqueplainbio123') &&
+      !rawDb.includes('uniqueplainstatus123'));
+    check('display name not plaintext in db',
+      !rawDb.includes('Unique Plain Name'));
 
     // Lockout: five failures locks the account even for the right password.
     const dave = makeClient();
@@ -749,20 +1447,48 @@ async function main() {
       { username: 'dave', password: 'davepassword' });
     check('account locked after failures', locked.status === 429);
 
-    // Stored data checks.
-    const raw = fs.readFileSync(dataFile, 'utf8');
-    check('password not stored in plaintext', !raw.includes('alicepassword'));
-    check('raw session token not stored', !raw.includes(aliceToken));
-    const stored = JSON.parse(raw);
-    const storedAlice = stored.users.find(u => u.username === 'alice');
-    const expected = crypto.pbkdf2Sync('alicepassword',
-      Buffer.from(storedAlice.salt, 'hex'), storedAlice.iterations, 32, 'sha256')
-      .toString('hex');
-    check('PBKDF2-HMAC-SHA256 hash verifies', expected === storedAlice.passHash);
-    check('high PBKDF2 iteration count', storedAlice.iterations >= 600000);
+    // Stored data checks: real SQLite file, encrypted fields, PBKDF2.
+    const rawBytes = fs.readFileSync(dataFile);
+    check('data file is sqlite', rawBytes.subarray(0, 15).toString() ===
+      'SQLite format 3');
+    const rawAll = Buffer.concat([rawBytes,
+      fs.existsSync(dataFile + '-wal') ? fs.readFileSync(dataFile + '-wal')
+                                        : Buffer.alloc(0)]);
+    check('password not stored in plaintext', !rawAll.includes('alicepassword'));
+    check('raw session token not stored', !rawAll.includes(aliceToken));
+    check('webhook token not stored in plaintext', !rawAll.includes(webhookToken));
+    const { DatabaseSync } = require('node:sqlite');
+    const sqlDb = new DatabaseSync(dataFile, { readOnly: true });
+    const tableNames = sqlDb.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table'").all()
+      .map(r => r.name);
+    check('sql tables exist', ['users', 'sessions', 'channels',
+      'channel_members', 'messages', 'reactions', 'message_attachments',
+      'pins', 'saved_messages', 'polls', 'poll_options', 'poll_votes',
+      'reminders', 'scheduled', 'webhooks', 'files', 'reads', 'audit',
+      'invites', 'tasks', 'events', 'canvas', 'custom_emoji']
+      .every(t => tableNames.includes(t)));
+    const journalMode = sqlDb.prepare('PRAGMA journal_mode').get();
+    check('wal mode on', Object.values(journalMode)[0] === 'wal');
+    const aliceRow = sqlDb.prepare(
+      'SELECT * FROM users WHERE username_index IS NOT NULL').all()
+      .find(r => {
+        const expected = crypto.pbkdf2Sync('alicepassword',
+          Buffer.from(r.salt || '', 'hex'), r.iterations || 1, 32, 'sha256')
+          .toString('hex');
+        return expected === r.pass_hash;
+      });
+    check('PBKDF2-HMAC-SHA256 hash verifies in sql', !!aliceRow);
+    check('high PBKDF2 iteration count', aliceRow.iterations >= 600000);
+    check('username stored encrypted', !!aliceRow &&
+      !String(aliceRow.username_enc).includes('alice') &&
+      String(aliceRow.username_index).length === 64);
+    const messageRows = sqlDb.prepare('SELECT text_enc FROM messages').all();
+    check('message text stored encrypted',
+      messageRows.every(r => !String(r.text_enc).includes('hello from alice')));
+    sqlDb.close();
     const mode = fs.statSync(dataFile).mode & 0o777;
     check('data file permissions 0600', mode === 0o600);
-    check('webhook token not stored in plaintext', !raw.includes(webhookToken));
     check('audit log has no passwords', !serverLog.includes('alicepassword') &&
       !serverLog.includes(aliceToken));
 
@@ -827,11 +1553,171 @@ async function main() {
           m.type === 'text' && m.pinned === false && Array.isArray(m.seenBy)));
     } finally {
       legacyServer.kill();
+      const legacyDb = legacyFile.replace(/\.json$/, '.db');
+      check('legacy json imported into sqlite db',
+        fs.existsSync(legacyDb) &&
+        fs.readFileSync(legacyDb).subarray(0, 15).toString() ===
+          'SQLite format 3');
+      for (const suffix of ['', '-wal', '-shm', '.key']) {
+        try { fs.unlinkSync(legacyDb + suffix); } catch (e) {}
+      }
       try { fs.unlinkSync(legacyFile); } catch (e) {}
+    }
+    // Restart with the same key: data and login survive.
+    server.kill();
+    await sleep(400);
+    const restarted = spawn('./hacko-server', [], {
+      cwd: __dirname,
+      env: Object.assign({}, process.env, {
+        PORT: String(PORT), DATA_FILE: dataFile, HOST: '127.0.0.1',
+        UPLOAD_DIR: uploadDir, HACKO_ENCRYPTION_KEY: ENC_KEY }),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    try {
+      await waitForServer();
+      const afterRestart = makeClient();
+      await afterRestart.call('GET', '/');
+      const restartLogin = await afterRestart.call('POST', '/api/login',
+        { username: 'alice', password: 'alicepassword' });
+      check('login works after restart', restartLogin.status === 200 &&
+        restartLogin.data.me.username === 'alice' &&
+        restartLogin.data.me.email === 'alice@example.com');
+      const restartHistory = await afterRestart.call('GET',
+        '/api/messages?room=' + encodeURIComponent(room));
+      check('messages survive restart', restartHistory.data.messages.some(
+        m => m.text === 'thread root edited xyz'));
+    } finally {
+      restarted.kill();
+      await sleep(300);
+    }
+    // Wrong key refuses to start and leaves the database alone.
+    const sizeBeforeWrongKey = fs.statSync(dataFile).size;
+    const wrongKey = spawn('./hacko-server', [], {
+      cwd: __dirname,
+      env: Object.assign({}, process.env, {
+        PORT: String(PORT), DATA_FILE: dataFile, HOST: '127.0.0.1',
+        UPLOAD_DIR: uploadDir,
+        HACKO_ENCRYPTION_KEY: Array.from({ length: 32 },
+          (_, i) => (255 - i).toString(16).padStart(2, '0')).join('') }),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let wrongKeyLog = '';
+    wrongKey.stderr.on('data', d => { wrongKeyLog += d; });
+    const wrongKeyExit = await new Promise(resolve => {
+      const timer = setTimeout(() => { wrongKey.kill(); resolve(null); }, 8000);
+      wrongKey.on('exit', code => { clearTimeout(timer); resolve(code); });
+    });
+    check('wrong key server refuses to start', wrongKeyExit !== 0 &&
+      wrongKeyExit !== null && wrongKeyLog.includes('wrong encryption key'));
+    check('wrong key leaves database in place',
+      fs.existsSync(dataFile) && fs.statSync(dataFile).size >= sizeBeforeWrongKey - 4096);
+    // Invalid key refuses too.
+    const badKey = spawn('./hacko-server', [], {
+      cwd: __dirname,
+      env: Object.assign({}, process.env, {
+        PORT: String(PORT), DATA_FILE: dataFile, HOST: '127.0.0.1',
+        UPLOAD_DIR: uploadDir, HACKO_ENCRYPTION_KEY: 'short' }),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const badKeyExit = await new Promise(resolve => {
+      const timer = setTimeout(() => { badKey.kill(); resolve(null); }, 8000);
+      badKey.on('exit', code => { clearTimeout(timer); resolve(code); });
+    });
+    check('invalid key server refuses to start',
+      badKeyExit !== 0 && badKeyExit !== null);
+
+    // Base64 form of the same key also opens the database.
+    const b64KeyServer = spawn('./hacko-server', [], {
+      cwd: __dirname,
+      env: Object.assign({}, process.env, {
+        PORT: String(PORT), DATA_FILE: dataFile, HOST: '127.0.0.1',
+        UPLOAD_DIR: uploadDir,
+        HACKO_ENCRYPTION_KEY: Buffer.from(ENC_KEY, 'hex').toString('base64') }),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    try {
+      await waitForServer();
+      const b64Client = makeClient();
+      await b64Client.call('GET', '/');
+      const b64Login = await b64Client.call('POST', '/api/login',
+        { username: 'alice', password: 'alicepassword' });
+      check('base64 encryption key works', b64Login.status === 200);
+    } finally {
+      b64KeyServer.kill();
+      await sleep(300);
+    }
+
+    // Migration: legacy data-cpp.json next to a fresh .db, generated key file.
+    const migrateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hacko-migrate-'));
+    const migrateSalt = crypto.randomBytes(16);
+    const migrateHash = crypto.pbkdf2Sync('migratepassword', migrateSalt,
+      600000, 32, 'sha256');
+    fs.writeFileSync(path.join(migrateDir, 'data-cpp.json'), JSON.stringify({
+      users: [
+        { id: 'u_hacko', username: 'hacko', displayName: 'Hacko', status: '',
+          salt: '', passHash: '', iterations: 600000, bot: true, created: 1 },
+        { id: 'u_migrate', username: 'migrateuser', displayName: 'Migrate',
+          status: '', salt: migrateSalt.toString('hex'),
+          passHash: migrateHash.toString('hex'), iterations: 600000,
+          bot: false, created: 2 }
+      ],
+      channels: [
+        { id: 'c_general', name: 'general', topic: 'General',
+          createdBy: 'u_hacko', created: 1 }
+      ],
+      messages: [
+        { id: 'm_mig', room: 'c_general', authorId: 'u_hacko',
+          text: 'migrated hello xyz', ts: 3, parentId: null, edited: false,
+          deleted: false, reactions: {} }
+      ],
+      sessions: [], reads: {}
+    }));
+    const migrateDb = path.join(migrateDir, 'hacko.db');
+    const migrateEnv = Object.assign({}, process.env, {
+      PORT: '3460', DATA_FILE: migrateDb, HOST: '127.0.0.1',
+      UPLOAD_DIR: uploadDir });
+    delete migrateEnv.HACKO_ENCRYPTION_KEY;
+    const migrateBase = 'http://127.0.0.1:3460';
+    let migrateServer = spawn('./hacko-server', [],
+      { cwd: __dirname, env: migrateEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+      await waitForServer(migrateBase);
+      const migrateClient = makeClient(migrateBase);
+      await migrateClient.call('GET', '/');
+      const migrateLogin = await migrateClient.call('POST', '/api/login',
+        { username: 'migrateuser', password: 'migratepassword' });
+      check('migration from data-cpp.json login works',
+        migrateLogin.status === 200);
+      const migrateHistory = await migrateClient.call('GET',
+        '/api/messages?room=c_general');
+      check('migration keeps old messages', migrateHistory.data.messages.some(
+        m => m.text === 'migrated hello xyz'));
+      check('migration creates sqlite db',
+        fs.readFileSync(migrateDb).subarray(0, 15).toString() ===
+          'SQLite format 3');
+      check('generated key file is 0600',
+        fs.existsSync(migrateDb + '.key') &&
+        (fs.statSync(migrateDb + '.key').mode & 0o777) === 0o600);
+      migrateServer.kill();
+      await sleep(300);
+      migrateServer = spawn('./hacko-server', [],
+        { cwd: __dirname, env: migrateEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+      await waitForServer(migrateBase);
+      const migrateClient2 = makeClient(migrateBase);
+      await migrateClient2.call('GET', '/');
+      const migrateLogin2 = await migrateClient2.call('POST', '/api/login',
+        { username: 'migrateuser', password: 'migratepassword' });
+      check('generated key file reused after restart',
+        migrateLogin2.status === 200);
+    } finally {
+      migrateServer.kill();
+      try { fs.rmSync(migrateDir, { recursive: true, force: true }); } catch (e) {}
     }
   } finally {
     server.kill();
-    try { fs.unlinkSync(dataFile); } catch (e) {}
+    for (const suffix of ['', '-wal', '-shm', '.key']) {
+      try { fs.unlinkSync(dataFile + suffix); } catch (e) {}
+    }
     try { fs.rmSync(uploadDir, { recursive: true, force: true }); } catch (e) {}
   }
 

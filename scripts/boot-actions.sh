@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 
 make
 mkdir -p data/uploads
-PORT=3000 DATA_FILE="$PWD/data/data.json" UPLOAD_DIR="$PWD/data/uploads" ./hacko-server &
+PORT=3000 DATA_FILE="$PWD/data/hacko.db" UPLOAD_DIR="$PWD/data/uploads" ./hacko-server &
 SERVER_PID=$!
 trap "kill $SERVER_PID" EXIT
 

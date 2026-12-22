@@ -12,6 +12,12 @@
     if (!msg.attachments || !msg.attachments.length) return '';
     return '<div class="attachments">' + msg.attachments.map(function (file) {
       var url = esc(file.url || '');
+      var isAudio = /^audio\//.test(file.type || '') ||
+        /\.(webm|mp3|wav|ogg|m4a)$/i.test(file.name || '');
+      if (isAudio && file.url) {
+        return '<audio class="voice-audio" controls preload="metadata" src="' + url +
+          '"></audio><span class="msg-label">Voice note - ' + esc(file.name) + '</span>';
+      }
       if (file.image) {
         return '<a class="attachment-image" href="' + url + '" target="_blank" ' +
           'rel="noopener noreferrer"><img src="' + url + '" alt="' + esc(file.name) +
@@ -27,21 +33,39 @@
     if (msg.type !== 'poll' || !msg.poll) return '';
     var options = msg.poll.options || [];
     var total = options.reduce(function (sum, o) { return sum + ((o.votes || []).length); }, 0);
+    var closed = !!msg.poll.closed;
+    var meta = [];
+    if (msg.poll.multiple) meta.push('Pick more than one');
+    if (msg.poll.anonymous) meta.push('Anonymous');
+    if (closed) meta.push('Closed');
     var html = '<div class="poll"><div class="poll-question">' +
-      esc(msg.poll.question || msg.text || 'Poll') + '</div>';
+      esc(msg.poll.question || msg.text || 'Poll') + '</div>' +
+      (meta.length ? '<div class="poll-meta">' + esc(meta.join(' - ')) + '</div>' : '');
     options.forEach(function (option, idx) {
       var votes = (option.votes || []).length;
       var pct = total ? Math.round(votes * 100 / total) : 0;
       var barClass = 'pct-' + Math.round(pct / 5) * 5;
       var mine = state.me && (option.votes || []).indexOf(state.me.id) >= 0;
       html += '<button type="button" class="poll-option' + (mine ? ' mine' : '') +
-        '" data-act="poll-vote" data-option="' + idx + '">' +
+        '" data-act="poll-vote" data-option="' + idx + '"' + (closed ? ' disabled' : '') + '>' +
         '<span class="poll-bar ' + barClass + '"></span>' +
         '<span class="poll-label">' + esc(option.text) + (mine ? ' (your vote)' : '') + '</span>' +
         '<span class="poll-count">' + votes + ' - ' + pct + '%</span></button>';
+      if (!msg.poll.anonymous && votes) {
+        var names = (option.votes || []).map(function (id) {
+          var u = H.userById(id);
+          return u ? u.displayName : 'Someone';
+        });
+        html += '<div class="poll-voters">' + esc(names.join(', ')) + '</div>';
+      }
     });
-    html += '<div class="poll-total">' + total + (total === 1 ? ' vote' : ' votes') + '</div></div>';
-    return html;
+    html += '<div class="poll-total">' + total + (total === 1 ? ' vote' : ' votes') + '</div>';
+    var canClose = !closed && state.me &&
+      (msg.authorId === state.me.id || H.isAdmin());
+    if (canClose) {
+      html += '<button type="button" class="btn-secondary small-btn" data-act="poll-close">Close poll</button>';
+    }
+    return html + '</div>';
   }
 
   H.messageHtml = function (msg, inThread, grouped, opts) {
@@ -66,6 +90,9 @@
           (H.isSaved(msg) ? 'Unsave' : 'Save') + '</button>' +
         '<button type="button" data-act="remind" class="action-label">Remind</button>' +
         '<button type="button" data-act="forward" class="action-label">Forward</button>' +
+        '<button type="button" data-act="quote" class="action-label">Quote</button>' +
+        '<button type="button" data-act="mark-unread" class="action-label">Unread</button>' +
+        (msg.edited ? '<button type="button" data-act="history" class="action-label">History</button>' : '') +
         (opts.goTo ? '<button type="button" data-act="goto" class="action-label">Go to</button>' : '') +
         (mine && msg.type !== 'poll'
           ? '<button type="button" data-act="edit" class="action-label">Edit</button>' : '') +
@@ -95,8 +122,24 @@
         esc(msg.forwardedFrom.authorName || 'someone') +
         (msg.forwardedFrom.room ? ' in ' + esc(H.roomName(msg.forwardedFrom.room)) : '') + '</div>';
     }
+    if (msg.quoted && (msg.quoted.text || msg.quoted.authorName)) {
+      labels += '<div class="msg-quote"><b>' + esc(msg.quoted.authorName || 'Someone') +
+        '</b><br>' + esc(msg.quoted.text || '') + '</div>';
+    } else if (msg.quoteId) {
+      var quotedMsg = findMessage(msg.quoteId, inThread);
+      if (quotedMsg) {
+        labels += '<div class="msg-quote"><b>' + esc(quotedMsg.author || 'Someone') +
+          '</b><br>' + esc(quotedMsg.text || 'Attachment') + '</div>';
+      }
+    }
+    var isBlocked = !mine && state.blockedIds && state.blockedIds.has(msg.authorId);
+    var isMutedUser = !mine && state.mutedUserIds && state.mutedUserIds.has(msg.authorId);
     var body;
-    if (msg.deleted) {
+    if (isBlocked) {
+      body = '<div class="msg-text deleted">Message from a blocked user.</div>';
+    } else if (isMutedUser) {
+      body = '<div class="msg-text deleted">Message from a muted user.</div>';
+    } else if (msg.deleted) {
       body = '<div class="msg-text deleted">This message was deleted.</div>';
     } else if (msg.type === 'poll' && msg.poll) {
       body = pollHtml(msg) + attachmentsHtml(msg);
@@ -113,7 +156,9 @@
     var tag = '';
     if (msg.webhookName) tag = ' <span class="msg-tag">webhook</span>';
     else if (authorUser && authorUser.bot) tag = ' <span class="msg-tag">bot</span>';
-    else if (authorUser && authorUser.admin) tag = ' <span class="msg-tag">admin</span>';
+    else if (authorUser && (authorUser.admin || authorUser.role)) {
+      tag = ' <span class="msg-tag">' + esc(authorUser.role || 'admin') + '</span>';
+    }
     var head = grouped ? ''
       : '<div class="msg-head">' +
         (msg.webhookName
@@ -141,6 +186,10 @@
     var lastDay = '';
     var prev = null;
     messages.forEach(function (msg) {
+      if (opts.unreadDivider && state.unreadDividerId === msg.id) {
+        html += '<div class="unread-divider"><span>New</span></div>';
+        prev = null;
+      }
       var day = H.dayLabel(msg.ts);
       if (day !== lastDay) {
         html += '<div class="day-divider"><span>' + esc(day) + '</span></div>';
@@ -178,7 +227,9 @@
     var container = $('messages');
     var nearBottom = H.isNearBottom(container);
     H.renderMessageList(container, state.messages, false,
-      'This is the start of ' + H.roomTitleText(), 'No messages yet.');
+      'This is the start of ' + H.roomTitleText(), 'No messages yet.',
+      { unreadDivider: true });
+    if (H.enhanceUnfurls) H.enhanceUnfurls(container);
     if (forceScroll || nearBottom) {
       H.scrollToBottom(container, false);
       $('jump-bottom').classList.add('hidden');
@@ -190,6 +241,7 @@
     var container = $('thread-messages');
     var nearBottom = H.isNearBottom(container);
     H.renderMessageList(container, state.threadMessages, true, 'No replies yet', 'Reply below.');
+    if (H.enhanceUnfurls) H.enhanceUnfurls(container);
     if (nearBottom) H.scrollToBottom(container, false);
   };
   H.upsertMessage = function (list, msg) {
@@ -222,6 +274,15 @@
   H.rerenderLists = rerenderLists;
 
   H.openRoom = async function (room, kind, dmUser) {
+    if (H.saveDraftNow && state.room && state.room !== room) H.saveDraftNow();
+    var prevUnread = 0;
+    if (kind === 'channel') {
+      var prevChannel = H.channelById(room);
+      if (prevChannel) prevUnread = prevChannel.unread || 0;
+    } else if (dmUser) prevUnread = state.dmUnread[dmUser.id] || 0;
+    state.unreadDividerId = null;
+    state.quote = null;
+    if (H.renderQuoteBar) H.renderQuoteBar();
     state.room = room;
     state.roomKind = kind;
     state.view = null;
@@ -241,10 +302,23 @@
     H.renderTyping();
     $('messages').innerHTML = H.skeletonHtml();
     $('jump-bottom').classList.add('hidden');
+    if (H.noteRecentRoom) H.noteRecentRoom(room, kind);
+    if (H.loadDraftIntoComposer) H.loadDraftIntoComposer(room);
+    if (H.loadBookmarks) H.loadBookmarks(room, kind);
     try {
       var data = await H.api('/api/messages?room=' + encodeURIComponent(room));
       if (state.room !== room || state.roomKind === 'view') return;
       state.messages = data.messages || [];
+      var lastRead = data.lastReadAt || data.readAt || data.unreadFrom;
+      if (lastRead) {
+        var firstNew = state.messages.find(function (m) {
+          return m.ts > lastRead && m.authorId !== state.me.id;
+        });
+        if (firstNew) state.unreadDividerId = firstNew.id;
+      } else if (prevUnread > 0 && state.messages.length) {
+        var idx = Math.max(0, state.messages.length - prevUnread);
+        if (idx > 0) state.unreadDividerId = state.messages[idx].id;
+      }
       H.renderMessages(true);
       H.api('/api/read', { method: 'POST', body: { room: room } }).catch(function () {});
     } catch (err) {
@@ -274,6 +348,9 @@
       } else if (view === 'scheduled') {
         var scheduled = await H.api('/api/scheduled');
         state.scheduled = scheduled.scheduled || [];
+      } else if (view === 'threads') {
+        var threads = await H.api('/api/threads');
+        state.threads = threads.threads || threads.results || [];
       } else if (view === 'audit') {
         var audit = await H.api('/api/admin/audit');
         state.audit = audit.events || [];
@@ -294,6 +371,55 @@
         { noGroup: true, goTo: true, roomLabel: true });
       return;
     }
+    if (state.view === 'threads') {
+      var threadRows = state.threads || [];
+      if (!threadRows.length) {
+        container.innerHTML = H.emptyHtml('No threads', 'Replies to messages show here.');
+        return;
+      }
+      container.innerHTML = '<div class="list-view">' + threadRows.map(function (t) {
+        var parent = t.parent || t.message || t;
+        var id = t.parentId || t.id || parent.id;
+        var following = t.following !== undefined ? !!t.following
+          : !!state.threadFollowing[id];
+        var count = t.replyCount || parent.replyCount || 0;
+        return '<div class="list-row"><div class="list-row-main">' +
+          '<div class="list-row-title">' + esc(parent.text || t.text || 'Thread') + '</div>' +
+          '<div class="list-row-sub">' + esc(H.roomName(t.room || parent.room)) +
+          ' - ' + esc(count) + (count === 1 ? ' reply' : ' replies') +
+          (t.lastReplyAt ? ' - ' + esc(H.dateTimeLabel(t.lastReplyAt)) : '') + '</div></div>' +
+          '<button type="button" class="btn-secondary small-btn" data-thread-follow="' +
+          esc(id) + '" data-following="' + (following ? '1' : '0') + '">' +
+          (following ? 'Unfollow' : 'Follow') + '</button>' +
+          '<button type="button" class="btn-secondary small-btn" data-thread-open="' +
+          esc(id) + '">Open</button></div>';
+      }).join('') + '</div>';
+      container.querySelectorAll('[data-thread-follow]').forEach(function (btn) {
+        btn.onclick = async function () {
+          var next = btn.dataset.following !== '1';
+          try {
+            await H.api('/api/threads/' + encodeURIComponent(btn.dataset.threadFollow) +
+              '/follow', { method: 'POST', body: { following: next } });
+            state.threadFollowing[btn.dataset.threadFollow] = next;
+            (state.threads || []).forEach(function (t) {
+              if ((t.parentId || t.id) === btn.dataset.threadFollow) t.following = next;
+            });
+            H.renderViewList();
+          } catch (err) { H.toast(err.message); }
+        };
+      });
+      container.querySelectorAll('[data-thread-open]').forEach(function (btn) {
+        btn.onclick = async function () {
+          var row = (state.threads || []).find(function (t) {
+            return (t.parentId || t.id || (t.parent && t.parent.id)) === btn.dataset.threadOpen;
+          });
+          var parent = row && (row.parent || row.message || row);
+          if (parent && parent.room) await H.gotoMessage(parent);
+          H.openThread(btn.dataset.threadOpen);
+        };
+      });
+      return;
+    }
     if (state.view === 'reminders') {
       if (!state.reminders.length) {
         container.innerHTML = H.emptyHtml('No reminders', 'Use Remind on a message.');
@@ -306,8 +432,25 @@
         return '<div class="list-row"><div class="list-row-main">' +
           '<div class="list-row-title">' + esc(text) + '</div>' +
           '<div class="list-row-sub">' + esc(author ? author + ' - ' : '') +
-          esc(when ? H.dateTimeLabel(when) : '') + '</div></div></div>';
+          esc(when ? H.dateTimeLabel(when) : '') +
+          (r.repeatSec ? ' - repeats every ' + esc(Math.round(r.repeatSec / 3600)) + 'h' : '') +
+          '</div></div>' +
+          '<button type="button" class="btn-secondary small-btn" data-snooze="' +
+          esc(r.id) + '" data-minutes="10">Snooze 10m</button>' +
+          '<button type="button" class="btn-secondary small-btn" data-snooze="' +
+          esc(r.id) + '" data-minutes="60">Snooze 1h</button></div>';
       }).join('') + '</div>';
+      container.querySelectorAll('[data-snooze]').forEach(function (btn) {
+        btn.onclick = async function () {
+          try {
+            await H.api('/api/reminders/' + encodeURIComponent(btn.dataset.snooze) +
+              '/snooze', { method: 'POST',
+                body: { minutes: Number(btn.dataset.minutes) } });
+            H.toast('Snoozed');
+            H.openView('reminders');
+          } catch (err) { H.toast(err.message); }
+        };
+      });
       return;
     }
     if (state.view === 'scheduled') {
@@ -319,7 +462,9 @@
         return '<div class="list-row"><div class="list-row-main">' +
           '<div class="list-row-title">' + esc(s.text || '') + '</div>' +
           '<div class="list-row-sub">' + esc(H.roomName(s.room)) + ' - ' +
-          esc(H.dateTimeLabel(s.sendAt || s.ts)) + '</div></div>' +
+          esc(H.dateTimeLabel(s.sendAt || s.ts)) +
+          (s.repeatSec ? ' - repeats every ' + esc(Math.round(s.repeatSec / 3600)) + 'h' : '') +
+          '</div></div>' +
           '<button type="button" class="btn-secondary small-btn" data-cancel-scheduled="' +
           esc(s.id) + '">Cancel</button></div>';
       }).join('') + '</div>';
@@ -357,6 +502,7 @@
 
   H.openThread = async function (parentId) {
     state.threadParent = parentId;
+    if (H.syncThreadFollowBtn) H.syncThreadFollowBtn();
     $('thread-room').textContent = H.roomTitleText();
     $('thread').classList.remove('hidden');
     $('thread-messages').innerHTML = H.skeletonHtml();
@@ -378,18 +524,23 @@
   };
 
   H.renderTyping = function () {
-    var names = Object.keys(state.typing)
-      .filter(function (room) {
-        var info = state.typing[room];
-        return room === state.room && Date.now() - info.at < 3500 &&
-          info.userId !== (state.me && state.me.id);
-      })
-      .map(function (room) { return state.typing[room].name; });
-    var text = names.length
-      ? names.join(', ') + (names.length === 1 ? ' is typing...' : ' are typing...')
-      : '';
-    $('typing').textContent = text;
-    $('thread-typing').textContent = state.threadParent ? text : '';
+    function namesFor(parentId) {
+      return Object.keys(state.typing).filter(function (key) {
+        var info = state.typing[key];
+        if (Date.now() - info.at >= 3500) return false;
+        if (info.userId === (state.me && state.me.id)) return false;
+        if (info.room !== state.room) return false;
+        return (info.parentId || null) === (parentId || null);
+      }).map(function (key) { return state.typing[key].name; });
+    }
+    function label(names) {
+      return names.length
+        ? names.join(', ') + (names.length === 1 ? ' is typing...' : ' are typing...')
+        : '';
+    }
+    $('typing').textContent = label(namesFor(null));
+    $('thread-typing').textContent = state.threadParent
+      ? label(namesFor(state.threadParent)) : '';
   };
   setInterval(function () { if (state.me) H.renderTyping(); }, 1200);
 
@@ -466,9 +617,10 @@
       H.toast(saved ? 'Saved' : 'Removed from saved');
     } catch (err) { H.toast(err.message); }
   };
-  H.setReminder = async function (messageId, seconds) {
-    var data = await H.api('/api/reminders',
-      { method: 'POST', body: { messageId: messageId, seconds: seconds } });
+  H.setReminder = async function (messageId, seconds, repeatSec) {
+    var body = { messageId: messageId, seconds: seconds };
+    if (repeatSec) body.repeatSec = repeatSec;
+    var data = await H.api('/api/reminders', { method: 'POST', body: body });
     if (data.reminder) state.reminders.push(data.reminder);
     else if (data.reminders) state.reminders = data.reminders;
     H.renderSidebar();
@@ -535,10 +687,45 @@
     } else if (act === 'forward') {
       state.actionMessageId = id;
       H.openForward();
+    } else if (act === 'quote' && msg) {
+      state.quote = { id: id, authorName: msg.author || 'Someone',
+        text: msg.text || 'Attachment' };
+      if (H.renderQuoteBar) H.renderQuoteBar();
+      $('composer-input').focus();
+    } else if (act === 'mark-unread') {
+      try {
+        await H.api('/api/messages/' + encodeURIComponent(id) + '/mark-unread',
+          { method: 'POST', body: {} });
+        state.unreadDividerId = id;
+        rerenderLists();
+        H.toast('Marked unread');
+        H.refreshStateSoon();
+      } catch (err) { H.toast(err.message); }
+    } else if (act === 'history') {
+      if (H.openMessageHistory) H.openMessageHistory(id);
+    } else if (act === 'poll-close') {
+      try {
+        var closed = await H.api('/api/messages/' + encodeURIComponent(id) + '/poll/close',
+          { method: 'POST', body: {} });
+        if (closed.message) { upsertEverywhere(closed.message); rerenderLists(); }
+        else if (msg && msg.poll) { msg.poll.closed = true; rerenderLists(); }
+        H.toast('Poll closed');
+      } catch (err) { H.toast(err.message); }
     } else if (act === 'poll-vote') {
       try {
+        var optionIdx = Number(button.dataset.option);
+        var options = [optionIdx];
+        if (msg && msg.poll && msg.poll.multiple) {
+          var mineNow = [];
+          (msg.poll.options || []).forEach(function (o, i) {
+            if ((o.votes || []).indexOf(state.me.id) >= 0) mineNow.push(i);
+          });
+          options = mineNow.indexOf(optionIdx) >= 0
+            ? mineNow.filter(function (i) { return i !== optionIdx; })
+            : mineNow.concat([optionIdx]);
+        }
         var data = await H.api('/api/polls/' + encodeURIComponent(id) + '/vote',
-          { method: 'POST', body: { option: Number(button.dataset.option) } });
+          { method: 'POST', body: { option: optionIdx, options: options } });
         if (data.message) { upsertEverywhere(data.message); rerenderLists(); }
       } catch (err) { H.toast(err.message); }
     } else if (act === 'delete') {
@@ -573,6 +760,17 @@
       await H.openRoom(msg.room, 'dm', H.userById(otherId));
     } else {
       await H.openRoom(msg.room, 'channel');
+    }
+    if (!$('messages').querySelector('.msg[data-id="' + CSS.escape(msg.id) + '"]') &&
+        msg.ts) {
+      try {
+        var around = await H.api('/api/messages?room=' + encodeURIComponent(msg.room) +
+          '&around=' + encodeURIComponent(msg.ts));
+        if (around.messages && around.messages.length) {
+          state.messages = around.messages;
+          H.renderMessages();
+        }
+      } catch (e) {}
     }
     H.jumpToMessage(msg.id);
   };
@@ -711,7 +909,16 @@
       });
     });
     events.addEventListener('presence', function (e) {
-      var online = parse(e).online;
+      var payload = parse(e);
+      if (payload.userId && payload.presence) {
+        var pu = H.userById(payload.userId);
+        if (pu) pu.presence = payload.presence;
+        if (state.me && payload.userId === state.me.id) state.me.presence = payload.presence;
+        H.renderSidebar();
+        H.renderHeader();
+        return;
+      }
+      var online = payload.online;
       if (Array.isArray(online)) {
         state.online = new Set(online);
         state.users.forEach(function (u) { u.online = state.online.has(u.id); });
@@ -722,9 +929,29 @@
     events.addEventListener('typing', function (e) {
       var data = parse(e);
       if (data.room) {
-        state.typing[data.room] = { userId: data.userId, name: data.name, at: Date.now() };
+        var parentId = data.parentId || data.threadId || null;
+        state.typing[data.room + '|' + (parentId || '') + '|' + data.userId] = {
+          room: data.room, parentId: parentId,
+          userId: data.userId, name: data.name, at: Date.now()
+        };
         H.renderTyping();
       }
+    });
+    events.addEventListener('keyword_alert', function (e) {
+      var data = parse(e);
+      var word = data.keyword || data.word || '';
+      var text = (data.message && data.message.text) || data.text || '';
+      H.toast('Keyword' + (word ? ' "' + word + '"' : '') + (text ? ': ' + text : ' mentioned'));
+    });
+    events.addEventListener('call_signal', function (e) {
+      if (H.onCallSignal) H.onCallSignal(parse(e));
+    });
+    ['workspace_updated', 'workspace'].forEach(function (name) {
+      events.addEventListener(name, function (e) {
+        var ws = parse(e).workspace;
+        if (ws) { state.workspace = ws; H.renderSidebar(); }
+        else H.refreshStateSoon();
+      });
     });
     events.addEventListener('reminder', function (e) {
       var data = parse(e);
