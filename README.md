@@ -89,6 +89,8 @@ node test-call.js
 node test-call-start.js
 node test-memory.js
 node test-memory-node.js
+node test-mysql.js
+node test-mysql-node.js
 ```
 
 sami9889
@@ -98,4 +100,8 @@ sami9889
 SQLite by default, zero setup. Set `HACKO_DB=mysql` plus
 `HACKO_MYSQL_HOST`, `HACKO_MYSQL_PORT`, `HACKO_MYSQL_USER`,
 `HACKO_MYSQL_PASSWORD` and `HACKO_MYSQL_DATABASE` to use MySQL or
-MariaDB instead. Docker and phpMyAdmin setup is in SERVER.md.
+MariaDB instead. Both the C++ server and the Node fallback support
+it, same tables and encryption either way, no npm packages needed.
+On Windows, `scripts\setup-windows-mysql.bat` does the whole setup
+and opens http://localhost:3000. Docker and phpMyAdmin setup is in
+SERVER.md.

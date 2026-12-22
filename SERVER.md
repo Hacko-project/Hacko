@@ -65,9 +65,25 @@ shows the version and where the key came from.
 ## MySQL storage
 
 SQLite is the default and needs no setup. To store everything in
-MySQL or MariaDB instead, set `HACKO_DB=mysql` on the C++ server.
-The Node fallback is SQLite only and refuses to start with
-`HACKO_DB=mysql`, so there is no silent mix-up.
+MySQL or MariaDB instead, set `HACKO_DB=mysql`. Both servers support
+it: the C++ server and the Node fallback (`node server.js`), with
+the same 42 tables, the same encryption and the same blind index, so
+either one can open the same database. The Node fallback needs no
+npm packages for this. It speaks the MySQL wire protocol itself,
+including mysql_native_password and caching_sha2_password login,
+and reads a `.env` file next to `server.js` if there is one.
+
+### Windows with MySQL
+
+Install Node 18 or newer and MySQL Server (or MariaDB), make sure
+the MySQL service is running, then run
+`scripts\setup-windows-mysql.bat`. It finds `mysql.exe` by its full
+path under Program Files, asks for the MySQL root password on that
+PC only, creates the `hacko` database and user, writes `.env`,
+clones or updates Hacko if needed, starts the Node server and opens
+http://localhost:3000. The root password is not saved. Run the same
+file again to start Hacko later; it keeps the encryption key and
+database password already in `.env`.
 
 Hacko talks to MySQL itself, no client library to install. It uses
 prepared statements for every value, and usernames, emails and

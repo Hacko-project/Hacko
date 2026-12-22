@@ -1,7 +1,12 @@
-// Hacko Node fallback server. The C++ server is the main one; this mirrors
-// its API. Storage is SQLite (node:sqlite) with AES-256-GCM encryption at
-// rest for user profile fields and message text. Passwords use scrypt,
-// session and CSRF tokens are stored hashed, CSRF and Origin are checked.
+// Hacko Node server. The C++ server is the main one; this mirrors its
+// API and can run the same storage: SQLite (node:sqlite) by default,
+// or MySQL/MariaDB with HACKO_DB=mysql using the wire-protocol client
+// in mysql-client.js (no npm dependencies). MySQL mode uses the same
+// 42-table schema, envelope encryption and username blind index as
+// the C++ server, so both servers can open the same database.
+// Passwords use scrypt on SQLite and PBKDF2-HMAC-SHA256 (the C++
+// format) on MySQL. Session and CSRF tokens are stored hashed, CSRF
+// and Origin are checked.
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -9,15 +14,28 @@ const crypto = require('crypto');
 const dns = require('dns').promises;
 const net = require('net');
 const zlib = require('zlib');
-const { DatabaseSync } = require('node:sqlite');
-// MySQL storage lives in the C++ server (HACKO_DB=mysql there). The Node
-// fallback is SQLite only, say so plainly instead of silently using a
-// different database than the one that was asked for.
-if (['mysql', 'mariadb'].includes(String(process.env.HACKO_DB || '').toLowerCase())) {
-  console.error('Hacko: HACKO_DB=mysql needs the C++ server ' +
-    '(make && ./hacko-server). The Node fallback only supports SQLite.');
-  process.exit(1);
-}
+let DatabaseSync = null;
+try { DatabaseSync = require('node:sqlite').DatabaseSync; } catch (e) {}
+// Load a .env file next to server.js when present, so double-clicking
+// a starter on Windows works without setting variables by hand.
+// Real environment variables always win.
+try {
+  const envText = fs.readFileSync(path.join(__dirname, '.env'), 'utf8');
+  for (const line of envText.split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (m && process.env[m[1]] === undefined)
+      process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+  }
+} catch (e) {}
+const USE_MYSQL = ['mysql', 'mariadb'].includes(
+  String(process.env.HACKO_DB || '').toLowerCase());
+const MYSQL_CONFIG = {
+  host: process.env.HACKO_MYSQL_HOST || '127.0.0.1',
+  port: Number(process.env.HACKO_MYSQL_PORT || 3306),
+  user: process.env.HACKO_MYSQL_USER || 'hacko',
+  password: process.env.HACKO_MYSQL_PASSWORD || '',
+  database: process.env.HACKO_MYSQL_DATABASE || 'hacko'
+};
 
 const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
@@ -91,8 +109,35 @@ function loadKey() {
   return key;
 }
 let ENC_KEY = loadKey();
+// In MySQL mode ENC_KEY becomes the data key once meta is read; the
+// master key from env/file only wraps it, exactly like the C++ server.
+let MASTER_KEY = ENC_KEY;
+let WRAPPED_DATA_KEY = '';
+let KEY_VERSION = 1;
 const KEY_FROM_ENV = !!process.env.HACKO_ENCRYPTION_KEY;
+function encRaw(key, value) {
+  // C++ stored form: base64(nonce(12) || tag(16) || ciphertext).
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const plain = Buffer.isBuffer(value)
+    ? value : Buffer.from(String(value == null ? '' : value), 'utf8');
+  const body = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64');
+}
+function decRawBytes(key, value) {
+  const packed = Buffer.from(String(value || ''), 'base64');
+  if (packed.length < 28) throw new Error('bad value');
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm', key, packed.subarray(0, 12));
+  decipher.setAuthTag(packed.subarray(12, 28));
+  return Buffer.concat([
+    decipher.update(packed.subarray(28)), decipher.final()]);
+}
+function decRaw(key, value) {
+  return decRawBytes(key, value).toString('utf8');
+}
 function enc(ctx, value) {
+  if (USE_MYSQL) return encRaw(ENC_KEY, value);
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', ENC_KEY, iv);
   cipher.setAAD(Buffer.from(ctx));
@@ -102,8 +147,11 @@ function enc(ctx, value) {
     ':' + body.toString('hex');
 }
 function dec(ctx, value, key) {
-  const parts = String(value || '').split(':');
-  if (parts.length !== 4 || parts[0] !== 'v1') throw new Error('bad value');
+  const text = String(value || '');
+  if (!text) return '';
+  if (!text.startsWith('v1:')) return decRaw(key || ENC_KEY, text);
+  const parts = text.split(':');
+  if (parts.length !== 4) throw new Error('bad value');
   const decipher = crypto.createDecipheriv(
     'aes-256-gcm', key || ENC_KEY, Buffer.from(parts[1], 'hex'));
   decipher.setAAD(Buffer.from(ctx));
@@ -121,14 +169,194 @@ function decJson(ctx, value, fallback) {
 }
 function blindIndex(username) {
   return crypto.createHmac('sha256', ENC_KEY)
-    .update('username:' + username).digest('hex');
+    .update('username:' + String(username).toLowerCase()).digest('hex');
 }
 function sha256Hex(value) {
   return crypto.createHash('sha256').update(String(value)).digest('hex');
 }
 
+// Same 42 tables the C++ server creates in MySQL (scripts/mysql-schema.sql).
+const MYSQL_SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS meta(\`key\` VARCHAR(191) PRIMARY KEY, value LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS users(
+  id VARCHAR(191) PRIMARY KEY, username_index VARCHAR(191) NOT NULL,
+  username_enc LONGTEXT NOT NULL, display_name_enc LONGTEXT NOT NULL,
+  email_enc LONGTEXT NOT NULL, bio_enc LONGTEXT NOT NULL, status_enc LONGTEXT NOT NULL,
+  pronouns_enc LONGTEXT NOT NULL, links_enc LONGTEXT NOT NULL,
+  salt VARCHAR(191) NOT NULL, pass_hash VARCHAR(191) NOT NULL, iterations BIGINT NOT NULL,
+  bot BIGINT NOT NULL, admin BIGINT NOT NULL, role VARCHAR(512) NOT NULL,
+  presence VARCHAR(512) NOT NULL, banned BIGINT NOT NULL, timeout_until BIGINT NOT NULL,
+  totp_secret_enc LONGTEXT NOT NULL, totp_enabled BIGINT NOT NULL,
+  timezone VARCHAR(512) NOT NULL, dnd BIGINT NOT NULL, status_emoji VARCHAR(512) NOT NULL,
+  avatar_color VARCHAR(512) NOT NULL, created BIGINT NOT NULL, last_seen BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_index ON users(username_index);
+CREATE TABLE IF NOT EXISTS sessions(
+  token_hash VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL REFERENCES users(id),
+  csrf_hash VARCHAR(191) NOT NULL, expires BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS channels(
+  id VARCHAR(191) PRIMARY KEY, name VARCHAR(191) NOT NULL, topic LONGTEXT NOT NULL,
+  description LONGTEXT NOT NULL, category VARCHAR(512) NOT NULL,
+  slow_mode_sec BIGINT NOT NULL, read_only BIGINT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL,
+  is_private BIGINT NOT NULL, archived BIGINT NOT NULL,
+  members_set BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_name ON channels(name);
+CREATE TABLE IF NOT EXISTS channel_members(
+  channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  user_id VARCHAR(191) NOT NULL REFERENCES users(id),
+  PRIMARY KEY(channel_id, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_channel_members_user ON channel_members(user_id);
+CREATE TABLE IF NOT EXISTS files(
+  id VARCHAR(191) PRIMARY KEY, name VARCHAR(512) NOT NULL, size BIGINT NOT NULL,
+  type VARCHAR(512) NOT NULL, stored_name VARCHAR(512) NOT NULL,
+  uploader_id VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_files_uploader ON files(uploader_id);
+CREATE TABLE IF NOT EXISTS messages(
+  id VARCHAR(191) PRIMARY KEY, room VARCHAR(191) NOT NULL, author_id VARCHAR(191) NOT NULL,
+  text_enc LONGTEXT NOT NULL, ts BIGINT NOT NULL, parent_id VARCHAR(191) NOT NULL,
+  quote_id VARCHAR(191) NOT NULL, edited BIGINT NOT NULL, deleted BIGINT NOT NULL,
+  type VARCHAR(512) NOT NULL, pinned BIGINT NOT NULL,
+  forwarded_room VARCHAR(191) NOT NULL, forwarded_author_enc LONGTEXT NOT NULL,
+  webhook_name_enc LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_messages_room_ts ON messages(room, ts);
+CREATE INDEX IF NOT EXISTS idx_messages_author ON messages(author_id);
+CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent_id);
+CREATE TABLE IF NOT EXISTS reactions(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), emoji VARCHAR(191) NOT NULL,
+  user_id VARCHAR(191) NOT NULL, PRIMARY KEY(message_id, emoji, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS message_attachments(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), idx BIGINT NOT NULL,
+  file_id VARCHAR(191) NOT NULL, name VARCHAR(512) NOT NULL, type VARCHAR(512) NOT NULL,
+  url LONGTEXT NOT NULL, size BIGINT NOT NULL, image BIGINT NOT NULL,
+  PRIMARY KEY(message_id, idx)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS pins(
+  message_id VARCHAR(191) PRIMARY KEY REFERENCES messages(id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS message_seen(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), user_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(message_id, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS message_history(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), idx BIGINT NOT NULL,
+  ts BIGINT NOT NULL, text_enc LONGTEXT NOT NULL,
+  PRIMARY KEY(message_id, idx)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS polls(
+  message_id VARCHAR(191) PRIMARY KEY REFERENCES messages(id),
+  question_enc LONGTEXT NOT NULL, anonymous BIGINT NOT NULL,
+  multiple BIGINT NOT NULL, closed BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS poll_options(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id), idx BIGINT NOT NULL,
+  text LONGTEXT NOT NULL, PRIMARY KEY(message_id, idx)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS poll_votes(
+  message_id VARCHAR(191) NOT NULL REFERENCES messages(id),
+  option_idx BIGINT NOT NULL, user_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(message_id, option_idx, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS saved_messages(
+  user_id VARCHAR(191) NOT NULL, message_id VARCHAR(191) NOT NULL, idx BIGINT NOT NULL,
+  PRIMARY KEY(user_id, message_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS \`reads\`(
+  user_id VARCHAR(191) NOT NULL, room VARCHAR(191) NOT NULL, ts BIGINT NOT NULL,
+  PRIMARY KEY(user_id, room)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS reminders(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, message_id VARCHAR(191) NOT NULL,
+  room VARCHAR(191) NOT NULL, text_enc LONGTEXT NOT NULL, fire_at BIGINT NOT NULL,
+  repeat_sec BIGINT NOT NULL, done BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_reminders_user ON reminders(user_id, fire_at);
+CREATE TABLE IF NOT EXISTS scheduled(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, room VARCHAR(191) NOT NULL,
+  text_enc LONGTEXT NOT NULL, parent_id VARCHAR(191) NOT NULL, quote_id VARCHAR(191) NOT NULL,
+  send_at BIGINT NOT NULL, repeat_sec BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_scheduled_send ON scheduled(send_at);
+CREATE TABLE IF NOT EXISTS scheduled_attachments(
+  scheduled_id VARCHAR(191) NOT NULL REFERENCES scheduled(id), idx BIGINT NOT NULL,
+  file_id VARCHAR(191) NOT NULL, name VARCHAR(512) NOT NULL, type VARCHAR(512) NOT NULL,
+  url LONGTEXT NOT NULL, size BIGINT NOT NULL, image BIGINT NOT NULL,
+  PRIMARY KEY(scheduled_id, idx)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS webhooks(
+  id VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  name VARCHAR(191) NOT NULL, token_hash VARCHAR(191) NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS audit(
+  idx BIGINT PRIMARY KEY, ts BIGINT NOT NULL, event VARCHAR(512) NOT NULL,
+  detail_enc LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS login_history(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, username_index VARCHAR(191) NOT NULL,
+  ip VARCHAR(512) NOT NULL, ts BIGINT NOT NULL, ok BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_login_history_user ON login_history(user_id, ts);
+CREATE TABLE IF NOT EXISTS blocks(
+  user_id VARCHAR(191) NOT NULL, target_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(user_id, target_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS user_mutes(
+  user_id VARCHAR(191) NOT NULL, target_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(user_id, target_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS drafts(
+  user_id VARCHAR(191) NOT NULL, room VARCHAR(191) NOT NULL, text_enc LONGTEXT NOT NULL,
+  updated BIGINT NOT NULL, PRIMARY KEY(user_id, room)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS room_prefs(
+  user_id VARCHAR(191) NOT NULL, room VARCHAR(191) NOT NULL, muted BIGINT NOT NULL,
+  notify_level VARCHAR(512) NOT NULL, starred BIGINT NOT NULL,
+  PRIMARY KEY(user_id, room)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS thread_follows(
+  user_id VARCHAR(191) NOT NULL, message_id VARCHAR(191) NOT NULL,
+  PRIMARY KEY(user_id, message_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS invites(
+  code VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  created_by VARCHAR(191) NOT NULL, max_uses BIGINT NOT NULL, uses BIGINT NOT NULL,
+  expires_at BIGINT NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS workspace(
+  id BIGINT PRIMARY KEY CHECK(id = 1), name VARCHAR(191) NOT NULL,
+  icon LONGTEXT NOT NULL, welcome_message LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS commands(
+  id VARCHAR(191) PRIMARY KEY, name VARCHAR(191) NOT NULL, response LONGTEXT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_commands_name ON commands(name);
+CREATE TABLE IF NOT EXISTS autoreplies(
+  id VARCHAR(191) PRIMARY KEY, keyword VARCHAR(512) NOT NULL, response LONGTEXT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS keyword_alerts(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, keyword VARCHAR(512) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_keyword_alerts_user ON keyword_alerts(user_id);
+CREATE TABLE IF NOT EXISTS canvas(
+  channel_id VARCHAR(191) PRIMARY KEY REFERENCES channels(id), text_enc LONGTEXT NOT NULL,
+  editor_id VARCHAR(191) NOT NULL, updated BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS tasks(
+  id VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  title VARCHAR(512) NOT NULL, assignee_id VARCHAR(191) NOT NULL, due_at BIGINT NOT NULL,
+  done BIGINT NOT NULL, created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_tasks_channel ON tasks(channel_id);
+CREATE TABLE IF NOT EXISTS events(
+  id VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  title VARCHAR(512) NOT NULL, starts_at BIGINT NOT NULL, description LONGTEXT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_events_channel ON events(channel_id);
+CREATE TABLE IF NOT EXISTS event_rsvps(
+  event_id VARCHAR(191) NOT NULL REFERENCES events(id), user_id VARCHAR(191) NOT NULL,
+  going VARCHAR(512) NOT NULL, PRIMARY KEY(event_id, user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS bookmarks(
+  id VARCHAR(191) PRIMARY KEY, channel_id VARCHAR(191) NOT NULL REFERENCES channels(id),
+  label VARCHAR(512) NOT NULL, url LONGTEXT NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS custom_emoji(
+  name VARCHAR(191) PRIMARY KEY, file_id VARCHAR(191) NOT NULL,
+  created_by VARCHAR(191) NOT NULL, created BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS saved_searches(
+  id VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, q LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS word_filter(word VARCHAR(191) PRIMARY KEY) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS extras(
+  id VARCHAR(191) PRIMARY KEY, kind VARCHAR(512) NOT NULL, owner_id VARCHAR(191) NOT NULL,
+  room VARCHAR(191) NOT NULL, target_id VARCHAR(191) NOT NULL, data_enc LONGTEXT NOT NULL,
+  created BIGINT NOT NULL, updated BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE INDEX IF NOT EXISTS idx_extras_kind_owner ON extras(kind, owner_id);
+CREATE INDEX IF NOT EXISTS idx_extras_kind_room ON extras(kind, room);
+CREATE INDEX IF NOT EXISTS idx_extras_owner ON extras(owner_id);`;
+let sql = null;
+let mysql = null;
+if (USE_MYSQL) {
+  initMysql();
+} else {
+if (!DatabaseSync) {
+  fatal('SQLite mode needs Node 22.5 or newer for node:sqlite. ' +
+    'Update Node, or set HACKO_DB=mysql to use MySQL instead.');
+}
 fs.mkdirSync(path.dirname(DB_FILE), { recursive: true, mode: 0o700 });
-let sql;
 try {
   sql = new DatabaseSync(DB_FILE);
 } catch (e) {
@@ -265,6 +493,8 @@ try { fs.chmodSync(DB_FILE, 0o600); } catch (e) {}
     sql.prepare('INSERT OR IGNORE INTO kv (k, v) VALUES (?, ?)')
       .run('schema_version', '1');
   }
+}
+
 }
 
 const sseClients = new Map();
@@ -408,6 +638,386 @@ function seed(store) {
     });
   }
 }
+// ---- MySQL storage (HACKO_DB=mysql) ----
+// Same 42 tables, envelope encryption and blind index as the C++
+// server. Core tables map onto the in-memory model; the dedicated
+// feature tables the Node model keeps in extras (blocks, drafts,
+// canvas, tasks and friends) are created and preserved untouched, so
+// opening the same database with the C++ server does not lose them.
+function initMysql() {
+  const { SyncMysql } = require('./mysql-client');
+  mysql = new SyncMysql(MYSQL_CONFIG);
+  try {
+    mysql.ping();
+  } catch (e) {
+    fatal('could not connect to MySQL at ' + MYSQL_CONFIG.host + ':' +
+      MYSQL_CONFIG.port + '/' + MYSQL_CONFIG.database + ' as ' +
+      MYSQL_CONFIG.user + ': ' + e.message);
+  }
+  for (const raw of MYSQL_SCHEMA_SQL.split(';')) {
+    const stmt = raw.trim();
+    if (!stmt) continue;
+    // MySQL 8 has no CREATE INDEX IF NOT EXISTS; strip it and ignore
+    // the duplicate-index error on restart, like the C++ server.
+    const ddl = stmt
+      .replace('CREATE UNIQUE INDEX IF NOT EXISTS', 'CREATE UNIQUE INDEX')
+      .replace('CREATE INDEX IF NOT EXISTS', 'CREATE INDEX');
+    try {
+      mysql.exec(ddl);
+    } catch (e) {
+      const duplicateIndex = /CREATE (UNIQUE )?INDEX/.test(ddl) &&
+        (e.code === 1061 || e.code === 1060 ||
+         /duplicate/i.test(e.message));
+      if (!duplicateIndex) fatal('MySQL schema failed: ' + e.message);
+    }
+  }
+  const meta = {};
+  for (const row of mysql.query('SELECT `key`, value FROM meta'))
+    meta[row[0]] = row[1];
+  KEY_VERSION = Number(meta.key_version || 1) || 1;
+  if (meta.wrapped_data_key) {
+    WRAPPED_DATA_KEY = meta.wrapped_data_key;
+    let dataKey;
+    try {
+      dataKey = decRawBytes(MASTER_KEY, WRAPPED_DATA_KEY);
+    } catch (e) {
+      fatal('wrong encryption key for this database.');
+    }
+    if (dataKey.length !== 32)
+      fatal('wrong encryption key for this database.');
+    ENC_KEY = dataKey;
+  } else if (meta.verifier) {
+    // Old database encrypted straight with the master key. Adopt the
+    // master as the data key and wrap it, so rotation works from here.
+    ENC_KEY = MASTER_KEY;
+    WRAPPED_DATA_KEY = encRaw(MASTER_KEY, MASTER_KEY);
+  } else {
+    ENC_KEY = crypto.randomBytes(32);
+    WRAPPED_DATA_KEY = encRaw(MASTER_KEY, ENC_KEY);
+  }
+  if (meta.verifier) {
+    let ok = false;
+    try { ok = decRaw(ENC_KEY, meta.verifier) === 'hacko-ok'; } catch (e) {}
+    if (!ok) fatal('wrong encryption key for this database.');
+  }
+  console.error('[hacko] storage: MySQL ' + MYSQL_CONFIG.host + ':' +
+    MYSQL_CONFIG.port + '/' + MYSQL_CONFIG.database);
+}
+function loadFromMysql() {
+  const q = text => mysql.query(text);
+  const users = q('SELECT id, username_enc, display_name_enc, email_enc, ' +
+    'bio_enc, status_enc, pronouns_enc, links_enc, salt, pass_hash, ' +
+    'iterations, bot, admin, role, presence, banned, timeout_until, ' +
+    'totp_secret_enc, totp_enabled, timezone, dnd, status_emoji, ' +
+    'avatar_color, created, last_seen FROM users ORDER BY created, id')
+    .map(r => ({
+      id: r[0], username: dec('user.username', r[1]),
+      displayName: dec('user.displayName', r[2]),
+      email: dec('user.email', r[3]), bio: dec('user.bio', r[4]),
+      status: dec('user.status', r[5]), pronouns: dec('user.pronouns', r[6]),
+      links: decJson('user.links', r[7], []),
+      salt: r[8], passHash: r[9], iterations: Number(r[10] || 0),
+      bot: (r[11] === 1 || r[11] === '1' || r[11] === true), admin: (r[12] === 1 || r[12] === '1' || r[12] === true), role: r[13], presence: r[14],
+      banned: (r[15] === 1 || r[15] === '1' || r[15] === true), timeoutUntil: Number(r[16] || 0),
+      totpSecret: dec('user.totp', r[17]), totpEnabled: (r[18] === 1 || r[18] === '1' || r[18] === true),
+      timezone: r[19], dnd: (r[20] === 1 || r[20] === '1' || r[20] === true), statusEmoji: r[21],
+      avatarColor: r[22], created: Number(r[23] || 0),
+      lastSeen: Number(r[24] || 0), savedMessageIds: []
+    }));
+  const byId = new Map(users.map(u => [u.id, u]));
+  for (const r of q('SELECT user_id, message_id FROM saved_messages ' +
+      'ORDER BY user_id, idx')) {
+    const u = byId.get(r[0]);
+    if (u) u.savedMessageIds.push(r[1]);
+  }
+  const sessions = {};
+  for (const r of q('SELECT token_hash, user_id, csrf_hash, expires ' +
+      'FROM sessions')) {
+    let expires = Number(r[3] || 0);
+    if (expires && expires < 1e12) expires *= 1000; // C++ stores seconds
+    sessions[r[0]] = {
+      userId: r[1], csrfHash: r[2], created: 0, expires,
+      ip: '', userAgent: ''
+    };
+  }
+  const channels = q('SELECT id, name, topic, description, category, ' +
+    'slow_mode_sec, read_only, created_by, created, is_private, ' +
+    'archived, members_set FROM channels ORDER BY created, id')
+    .map(r => ({
+      id: r[0], name: r[1], topic: r[2] || '', description: r[3] || '',
+      category: r[4] || '', slowModeSec: Number(r[5] || 0),
+      readOnly: (r[6] === 1 || r[6] === '1' || r[6] === true), createdBy: r[7], created: Number(r[8] || 0),
+      private: (r[9] === 1 || r[9] === '1' || r[9] === true), archived: (r[10] === 1 || r[10] === '1' || r[10] === true), membersSet: (r[11] === 1 || r[11] === '1' || r[11] === true), members: []
+    }));
+  const chanById = new Map(channels.map(c => [c.id, c]));
+  for (const r of q('SELECT channel_id, user_id FROM channel_members')) {
+    const c = chanById.get(r[0]);
+    if (c) c.members.push(r[1]);
+  }
+  const files = q('SELECT id, name, size, type, stored_name, ' +
+    'uploader_id, created FROM files').map(r => ({
+      id: r[0], name: r[1] || '', size: Number(r[2] || 0), type: r[3],
+      storedName: r[4], uploaderId: r[5], created: Number(r[6] || 0)
+    }));
+  const fileById = new Map(files.map(f => [f.id, f]));
+  const messages = q('SELECT id, room, author_id, text_enc, ts, ' +
+    'parent_id, quote_id, edited, deleted, type, pinned, ' +
+    'forwarded_room, forwarded_author_enc, webhook_name_enc ' +
+    'FROM messages ORDER BY ts').map(r => ({
+      id: r[0], room: r[1], authorId: r[2],
+      text: dec('message.text', r[3]), ts: Number(r[4] || 0),
+      parentId: r[5] || null, quoteId: r[6] || null,
+      edited: (r[7] === 1 || r[7] === '1' || r[7] === true), deleted: (r[8] === 1 || r[8] === '1' || r[8] === true), type: r[9] || 'text',
+      pinned: (r[10] === 1 || r[10] === '1' || r[10] === true),
+      forwardedFrom: r[11] ? {
+        room: r[11],
+        authorName: dec('message.forwardedAuthor', r[12]) || 'unknown'
+      } : null,
+      webhookName: dec('message.webhookName', r[13]),
+      reactions: {}, attachments: [], seenBy: [], poll: null, history: []
+    }));
+  const msgById = new Map(messages.map(m => [m.id, m]));
+  for (const r of q('SELECT message_id, emoji, user_id FROM reactions')) {
+    const m = msgById.get(r[0]);
+    if (!m) continue;
+    if (!m.reactions[r[1]]) m.reactions[r[1]] = [];
+    m.reactions[r[1]].push(r[2]);
+  }
+  for (const r of q('SELECT message_id, file_id FROM ' +
+      'message_attachments ORDER BY message_id, idx')) {
+    const m = msgById.get(r[0]);
+    const f = fileById.get(r[1]);
+    if (m && f) m.attachments.push(fileJson(f));
+  }
+  for (const r of q('SELECT message_id FROM pins')) {
+    const m = msgById.get(r[0]);
+    if (m) m.pinned = true;
+  }
+  for (const r of q('SELECT message_id, user_id FROM message_seen')) {
+    const m = msgById.get(r[0]);
+    if (m) m.seenBy.push(r[1]);
+  }
+  for (const r of q('SELECT message_id, ts, text_enc FROM ' +
+      'message_history ORDER BY message_id, idx')) {
+    const m = msgById.get(r[0]);
+    if (m) m.history.push({
+      ts: Number(r[1] || 0), text: dec('message.history', r[2])
+    });
+  }
+  for (const r of q('SELECT message_id, question_enc, anonymous, ' +
+      'multiple, closed FROM polls')) {
+    const m = msgById.get(r[0]);
+    if (m) m.poll = {
+      question: dec('poll.question', r[1]), options: [],
+      anonymous: (r[2] === 1 || r[2] === '1' || r[2] === true), multiple: (r[3] === 1 || r[3] === '1' || r[3] === true), closed: (r[4] === 1 || r[4] === '1' || r[4] === true)
+    };
+  }
+  for (const r of q('SELECT message_id, text FROM poll_options ' +
+      'ORDER BY message_id, idx')) {
+    const m = msgById.get(r[0]);
+    if (m && m.poll) m.poll.options.push({ text: r[1] || '', votes: [] });
+  }
+  for (const r of q('SELECT message_id, option_idx, user_id ' +
+      'FROM poll_votes')) {
+    const m = msgById.get(r[0]);
+    if (m && m.poll && m.poll.options[Number(r[1])])
+      m.poll.options[Number(r[1])].votes.push(r[2]);
+  }
+  const reads = {};
+  for (const r of q('SELECT user_id, room, ts FROM `reads`')) {
+    if (!reads[r[0]]) reads[r[0]] = {};
+    reads[r[0]][r[1]] = Number(r[2] || 0);
+  }
+  const extras = {};
+  const slackExtras = [];
+  for (const r of q('SELECT id, kind, owner_id, room, target_id, ' +
+      'data_enc, created, updated FROM extras ORDER BY created')) {
+    if (r[1] === '__kv') {
+      extras[r[0]] = decJson('extras.value', r[5], null);
+      continue;
+    }
+    slackExtras.push({
+      id: r[0], kind: r[1], ownerId: r[2], room: r[3] || '',
+      targetId: r[4] || null, data: decJson('extras.data', r[5], {}),
+      created: Number(r[6] || 0), updated: Number(r[7] || 0)
+    });
+  }
+  const scheduled = q('SELECT id, user_id, room, text_enc, parent_id, ' +
+    'send_at, repeat_sec FROM scheduled').map(r => ({
+      id: r[0], userId: r[1], room: r[2],
+      text: dec('scheduled.text', r[3]), parentId: r[4] || null,
+      sendAt: Number(r[5] || 0), repeatSec: Number(r[6] || 0),
+      attachments: []
+    }));
+  const schedById = new Map(scheduled.map(s => [s.id, s]));
+  for (const r of q('SELECT scheduled_id, file_id FROM ' +
+      'scheduled_attachments ORDER BY scheduled_id, idx')) {
+    const s = schedById.get(r[0]);
+    const f = fileById.get(r[1]);
+    if (s && f) s.attachments.push(fileJson(f));
+  }
+  return normalizeDb({
+    users, sessions, channels, messages, reads, files, extras,
+    slackExtras, scheduled,
+    reminders: q('SELECT id, user_id, message_id, room, text_enc, ' +
+      'fire_at, repeat_sec, done FROM reminders').map(r => ({
+        id: r[0], userId: r[1], messageId: r[2] || null, room: r[3],
+        text: dec('reminder.text', r[4]), fireAt: Number(r[5] || 0),
+        repeatSec: Number(r[6] || 0), done: (r[7] === 1 || r[7] === '1' || r[7] === true)
+      })),
+    webhooks: q('SELECT id, channel_id, name, token_hash, created_by, ' +
+      'created FROM webhooks').map(r => ({
+        id: r[0], channelId: r[1], name: r[2], tokenHash: r[3],
+        createdBy: r[4], created: Number(r[5] || 0)
+      }))
+  });
+}
+function saveMysql() {
+  const statements = [];
+  const add = (sql, params) => statements.push([sql, params || []]);
+  for (const table of ['poll_votes', 'poll_options', 'polls', 'reactions',
+    'message_attachments', 'message_seen', 'message_history', 'pins',
+    'saved_messages', 'scheduled_attachments', 'channel_members',
+    'sessions', '`reads`', 'reminders', 'scheduled', 'webhooks',
+    'extras', 'messages', 'files', 'channels', 'users', 'meta']) {
+    add('DELETE FROM ' + table);
+  }
+  add('INSERT INTO meta(`key`, value) VALUES (?, ?)',
+    ['verifier', encRaw(ENC_KEY, 'hacko-ok')]);
+  add('INSERT INTO meta(`key`, value) VALUES (?, ?)', ['schema', '1']);
+  add('INSERT INTO meta(`key`, value) VALUES (?, ?)',
+    ['wrapped_data_key', WRAPPED_DATA_KEY]);
+  add('INSERT INTO meta(`key`, value) VALUES (?, ?)',
+    ['key_version', String(KEY_VERSION)]);
+  const userIds = new Set(db.users.map(u => u.id));
+  const msgIds = new Set(db.messages.map(m => m.id));
+  const chanIds = new Set(db.channels.map(c => c.id));
+  const fileIds = new Set(db.files.map(f => f.id));
+  for (const u of db.users) {
+    add('INSERT INTO users VALUES (' +
+      Array(26).fill('?').join(', ') + ')', [
+      u.id, blindIndex(u.username), enc('user.username', u.username),
+      enc('user.displayName', u.displayName), enc('user.email', u.email),
+      enc('user.bio', u.bio), enc('user.status', u.status),
+      enc('user.pronouns', u.pronouns), encJson('user.links', u.links),
+      u.salt || '', u.passHash || '',
+      USE_MYSQL ? 600000 : Number(u.iterations || 0),
+      u.bot ? 1 : 0, u.admin ? 1 : 0, u.role || 'member',
+      u.presence || 'online', u.banned ? 1 : 0, u.timeoutUntil || 0,
+      enc('user.totp', u.totpSecret || ''), u.totpEnabled ? 1 : 0,
+      u.timezone || '', u.dnd ? 1 : 0, u.statusEmoji || '',
+      u.avatarColor || '', u.created || Date.now(), u.lastSeen || 0]);
+    (u.savedMessageIds || []).forEach((id, i) => {
+      if (msgIds.has(id))
+        add('INSERT IGNORE INTO saved_messages VALUES (?, ?, ?)',
+          [u.id, id, i]);
+    });
+  }
+  for (const [hash, s] of Object.entries(db.sessions)) {
+    if (!userIds.has(s.userId)) continue;
+    add('INSERT INTO sessions VALUES (?, ?, ?, ?)',
+      [hash, s.userId, s.csrfHash || '',
+       Math.floor((s.expires || 0) / 1000)]);
+  }
+  for (const c of db.channels) {
+    add('INSERT INTO channels VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [
+      c.id, c.name, c.topic || '', c.description || '', c.category || '',
+      c.slowModeSec || 0, c.readOnly ? 1 : 0, c.createdBy, c.created,
+      c.private ? 1 : 0, c.archived ? 1 : 0, c.membersSet ? 1 : 0]);
+    for (const id of c.members || []) {
+      if (userIds.has(id))
+        add('INSERT IGNORE INTO channel_members VALUES (?, ?)', [c.id, id]);
+    }
+  }
+  for (const f of db.files) {
+    add('INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [f.id, f.name, f.size, f.type, f.storedName, f.uploaderId,
+       f.created || 0]);
+  }
+  for (const m of db.messages) {
+    add('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ' +
+      '?, ?, ?)', [
+      m.id, m.room, m.authorId, enc('message.text', m.deleted ? '' : m.text),
+      m.ts, m.parentId || '', m.quoteId || '', m.edited ? 1 : 0,
+      m.deleted ? 1 : 0, m.type || 'text', m.pinned ? 1 : 0,
+      m.forwardedFrom ? (m.forwardedFrom.room || '') : '',
+      enc('message.forwardedAuthor',
+        m.forwardedFrom ? (m.forwardedFrom.authorName || '') : ''),
+      enc('message.webhookName', m.webhookName || '')]);
+    for (const [emoji, voters] of Object.entries(m.reactions || {})) {
+      for (const id of voters)
+        add('INSERT IGNORE INTO reactions VALUES (?, ?, ?)',
+          [m.id, emoji, id]);
+    }
+    (m.attachments || []).forEach((a, i) => {
+      if (!fileIds.has(a.id)) return;
+      add('INSERT INTO message_attachments VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [m.id, i, a.id, a.name || '', a.type || '',
+         a.url || ('/api/files/' + a.id), a.size || 0, a.image ? 1 : 0]);
+    });
+    if (m.pinned)
+      add('INSERT IGNORE INTO pins VALUES (?)', [m.id]);
+    for (const id of m.seenBy || [])
+      add('INSERT IGNORE INTO message_seen VALUES (?, ?)', [m.id, id]);
+    (m.history || []).forEach((h, i) => {
+      add('INSERT INTO message_history VALUES (?, ?, ?, ?)',
+        [m.id, i, h.ts || 0, enc('message.history', h.text || '')]);
+    });
+    if (m.poll) {
+      add('INSERT INTO polls VALUES (?, ?, ?, ?, ?)',
+        [m.id, enc('poll.question', m.poll.question),
+         m.poll.anonymous ? 1 : 0, m.poll.multiple ? 1 : 0,
+         m.poll.closed ? 1 : 0]);
+      m.poll.options.forEach((o, i) => {
+        add('INSERT INTO poll_options VALUES (?, ?, ?)', [m.id, i, o.text]);
+        for (const id of o.votes)
+          add('INSERT IGNORE INTO poll_votes VALUES (?, ?, ?)',
+            [m.id, i, id]);
+      });
+    }
+  }
+  for (const [userId, rooms] of Object.entries(db.reads)) {
+    for (const [room, ts] of Object.entries(rooms || {}))
+      add('INSERT INTO `reads` VALUES (?, ?, ?)', [userId, room, ts]);
+  }
+  for (const r of db.reminders) {
+    add('INSERT INTO reminders VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [r.id, r.userId, r.messageId || '', r.room || '',
+       enc('reminder.text', r.text), r.fireAt, r.repeatSec || 0,
+       r.done ? 1 : 0]);
+  }
+  for (const s of db.scheduled) {
+    add('INSERT INTO scheduled VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [s.id, s.userId, s.room, enc('scheduled.text', s.text),
+       s.parentId || '', '', s.sendAt, s.repeatSec || 0]);
+    (s.attachments || []).forEach((a, i) => {
+      if (!fileIds.has(a.id)) return;
+      add('INSERT INTO scheduled_attachments VALUES ' +
+        '(?, ?, ?, ?, ?, ?, ?, ?)',
+        [s.id, i, a.id, a.name || '', a.type || '',
+         a.url || ('/api/files/' + a.id), a.size || 0, a.image ? 1 : 0]);
+    });
+  }
+  for (const w of db.webhooks) {
+    if (!chanIds.has(w.channelId)) continue;
+    add('INSERT INTO webhooks VALUES (?, ?, ?, ?, ?, ?)',
+      [w.id, w.channelId, w.name, w.tokenHash, w.createdBy, w.created || 0]);
+  }
+  for (const e of db.slackExtras || []) {
+    add('INSERT INTO extras VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [e.id, e.kind, e.ownerId, e.room || '', e.targetId || '',
+       encJson('extras.data', e.data || {}), e.created || Date.now(),
+       e.updated || e.created || Date.now()]);
+  }
+  for (const [k, v] of Object.entries(db.extras || {})) {
+    if (v === undefined || k.startsWith('seen:')) continue;
+    add('INSERT INTO extras VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [k, '__kv', '', '', '', encJson('extras.value', v), 0, 0]);
+  }
+  mysql.batch(statements, true);
+  return true;
+}
+
 function loadFromSql() {
   const q = (text) => sql.prepare(text).all();
   const users = q('SELECT * FROM users').map(r => ({
@@ -535,6 +1145,16 @@ function loadFromSql() {
   });
 }
 function loadDb() {
+  if (USE_MYSQL) {
+    const rows = mysql.query('SELECT COUNT(*) FROM users');
+    if (Number(rows[0][0]) > 0) {
+      try {
+        return loadFromMysql();
+      } catch (e) {
+        fatal('could not read the MySQL database: ' + e.message);
+      }
+    }
+  } else {
   const count = sql.prepare('SELECT COUNT(*) AS n FROM users').get().n;
   if (count > 0) {
     try {
@@ -542,6 +1162,7 @@ function loadDb() {
     } catch (e) {
       fatal('could not read the database. The encryption key may be wrong.');
     }
+  }
   }
   for (const legacy of [...new Set(LEGACY_FILES)]) {
     try {
@@ -565,6 +1186,14 @@ let db = loadDb();
 // statements. Simple and correct for a fallback server; the C++ server
 // is the one built for scale.
 function saveDb() {
+  if (USE_MYSQL) {
+    try {
+      return saveMysql();
+    } catch (e) {
+      console.error('Hacko: could not save to MySQL: ' + e.message);
+      return false;
+    }
+  }
   try {
     sql.exec('BEGIN IMMEDIATE');
     try {
@@ -719,6 +1348,13 @@ function makeId(prefix) {
   return prefix + '_' + crypto.randomBytes(8).toString('hex');
 }
 function hashPassword(password, salt) {
+  if (USE_MYSQL) {
+    // Same PBKDF2-HMAC-SHA256 the C++ server uses, salt is hex bytes.
+    const saltBytes = /^[0-9a-fA-F]+$/.test(salt) && salt.length % 2 === 0
+      ? Buffer.from(salt, 'hex') : Buffer.from(String(salt), 'utf8');
+    return crypto.pbkdf2Sync(password, saltBytes, 600000, 32, 'sha256')
+      .toString('hex');
+  }
   return crypto.scryptSync(password, salt, 64).toString('hex');
 }
 function publicUser(user, viewer) {
@@ -2055,6 +2691,33 @@ function oidcConfigJson(cfg, req) {
 // to DB_FILE.key.next first; startup adopts it if a crash lands between
 // the re-encrypt and the rename over DB_FILE.key.
 function rotateEncryptionKey(suppliedKey) {
+  if (USE_MYSQL) {
+    if (!suppliedKey)
+      return [400, 'Supply the new master key, then update ' +
+        'HACKO_ENCRYPTION_KEY before restarting.'];
+    const oldMaster = MASTER_KEY;
+    const oldWrapped = WRAPPED_DATA_KEY;
+    MASTER_KEY = suppliedKey;
+    WRAPPED_DATA_KEY = encRaw(MASTER_KEY, ENC_KEY);
+    KEY_VERSION += 1;
+    if (!saveDb()) {
+      MASTER_KEY = oldMaster;
+      WRAPPED_DATA_KEY = oldWrapped;
+      KEY_VERSION -= 1;
+      saveDb();
+      return [500, 'Key rotation failed. The old key is still in use.'];
+    }
+    if (!KEY_FROM_ENV) {
+      try {
+        fs.writeFileSync(DB_FILE + '.key',
+          suppliedKey.toString('hex') + '\n', { mode: 0o600 });
+        fs.chmodSync(DB_FILE + '.key', 0o600);
+      } catch (e) {
+        console.error('Hacko: key rotated, key file update failed.');
+      }
+    }
+    return null;
+  }
   if (KEY_FROM_ENV && !suppliedKey)
     return [400, 'The key comes from HACKO_ENCRYPTION_KEY. Supply the ' +
       'new key, then update that variable before restarting.'];
@@ -5814,7 +6477,7 @@ function writeHelp(text, tone) {
   if (['formal', 'professional', 'polite'].includes(mode)) {
     for (const [from, to] of Object.entries(contractions))
       out = out.replace(new RegExp('\\b' +
-        from.replace(/'/g, "\\'") + '\\b', 'gi'), to);
+        from.replace(/'/g, "\'") + '\\b', 'gi'), to);
     out = out.replace(/\bhey\b/gi, 'Hello').replace(/\bhi\b/gi, 'Hello')
       .replace(/\bthanks\b/gi, 'thank you')
       .replace(/\bplease\b/gi, 'please');
@@ -10334,6 +10997,11 @@ async function handleApi(req, res, url) {
         { users: db.users.map(u => publicUser(u, user)) });
     }
     if (route === '/api/admin/backup' && method === 'GET') {
+      if (USE_MYSQL) {
+        return sendError(res, 501, 'Backup download is for SQLite. ' +
+          'Use mysqldump for the MySQL database, and back up the ' +
+          'encryption key with it.');
+      }
       saveDb();
       try { sql.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (e) {}
       let data;
@@ -10546,7 +11214,7 @@ async function handleApi(req, res, url) {
     if ((route === '/api/admin/keys' || route === '/api/admin/ekm') &&
         method === 'GET') {
       return sendJson(res, 200, {
-        envelope: false, algorithm: 'AES-256-GCM',
+        envelope: USE_MYSQL, algorithm: 'AES-256-GCM',
         keyVersion: Number(getExtra('keyversion', 1)) || 1,
         version: Number(getExtra('keyversion', 1)) || 1,
         keySource: KEY_FROM_ENV ? 'env' : 'file',
@@ -11098,8 +11766,11 @@ if (require.main === module) {
     process.on(signal, () => {
       try {
         saveDb();
-        sql.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-        sql.close();
+        if (sql) {
+          sql.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+          sql.close();
+        }
+        if (mysql) mysql.close();
       } catch (e) {}
       process.exit(0);
     });
