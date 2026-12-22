@@ -15,9 +15,16 @@ done
 echo "Hacko running on http://127.0.0.1:3000"
 
 if [ ! -x ./cloudflared ]; then
-  curl -L -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+  curl -sL -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
   chmod +x cloudflared
 fi
 
 echo "Starting tunnel. Your public URL prints below."
-./cloudflared tunnel --url http://127.0.0.1:3000
+set +e
+timeout 45 ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000
+CODE=$?
+set -e
+if [ "$CODE" = "124" ]; then
+  echo "Cloudflare tunnel timed out. Trying backup tunnel."
+  ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 80:127.0.0.1:3000 nokey@localhost.run
+fi
