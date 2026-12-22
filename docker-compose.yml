@@ -1,0 +1,16 @@
+services:
+  hacko:
+    build: .
+    container_name: hacko
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: 3000
+      DATA_FILE: /app/data/data.json
+      UPLOAD_DIR: /app/data/uploads
+    volumes:
+      - hacko-data:/app/data
+
+volumes:
+  hacko-data:
