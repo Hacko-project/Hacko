@@ -83,12 +83,36 @@ same as other secrets. ID tokens are signed RS256. Provider URLs:
 - Sign out: `/oauth/end-session`
 
 The issuer is your public address, worked out from the request.
-Behind a proxy or on a domain, set it yourself so tokens keep the
-same issuer:
+Behind a proxy or a tunnel, Hacko reads `X-Forwarded-Proto` and
+`X-Forwarded-Host` (falling back to the `Host` header), so a
+Cloudflare quick tunnel works with no setup. Sign in stays on the
+address the browser used, and cookies get the `Secure` flag when
+that address is https.
+
+On a real domain, set the public address yourself so tokens keep
+the same issuer. It is the origin only, no path:
 
 ```
 HACKO_PUBLIC_URL=https://chat.example.com
 ```
+
+A bad value is ignored and Hacko falls back to the request
+address. If the public URL is left over from an older tunnel run,
+login on the new tunnel address still works, but other apps
+should use the current address for discovery.
+
+Forwarded headers are trusted by default, which a tunnel needs.
+If people can reach Hacko directly with no proxy in front, turn
+that off so clients cannot spoof them:
+
+```
+HACKO_TRUST_PROXY=0
+```
+
+With trust off, set `HACKO_PUBLIC_URL` and `COOKIE_SECURE=1` when
+a proxy in front serves https. `COOKIE_SECURE=1` forces the
+`Secure` cookie flag. Do not set it for plain http on a LAN
+address, browsers will drop the cookies and login will loop.
 
 Use HTTPS in public. Plain HTTP is fine on localhost for testing.
 
@@ -134,7 +158,9 @@ PUT /api/admin/oidc
 ```
 
 Register the redirect URL `https://your-domain/api/auth/oidc/callback`
-with that provider. Hacko uses the authorization code flow with
+with that provider, using the address people open in the browser.
+If that differs from the registered address, set `redirectUri` in
+the config to the registered one. Hacko uses the authorization code flow with
 PKCE and checks the id token signature (RS256 against the provider
 JWKS), issuer, audience, expiry and nonce. The client secret is
 encrypted at rest and never returned. Accounts are matched by
@@ -182,7 +208,62 @@ server first. Calls, camera, microphone and screen share need HTTPS.
 ## Calls and TURN
 
 Calls use WebRTC. Default STUN is Google's public one. Some networks
-block direct connections, those calls need a TURN server. Set:
+block direct connections, those calls need a TURN server. Hacko ships
+its own, `hacko-turn`. Without TURN most calls still work, some will
+not connect. Group calls are mesh, so they suit small groups, up to
+8 people.
+
+### Run hacko-turn
+
+`make` builds both `hacko-server` and `hacko-turn`. On the server:
+
+```
+sudo cp hacko-turn /opt/hacko/
+sudo cp hacko-turn.service /etc/systemd/system/
+```
+
+Make a secret and put this in `/opt/hacko/hacko.env`, shared by both
+services. `YOUR_PUBLIC_IP` is the public IPv4 address of the server
+running TURN, and the domain in the URL must point at it.
+
+```
+HACKO_TURN_SECRET=paste-openssl-rand-hex-32-here
+HACKO_TURN_URL=turn:your-domain:3478
+HACKO_TURN_EXTERNAL_IP=YOUR_PUBLIC_IP
+```
+
+Then:
+
+```
+sudo systemctl daemon-reload
+sudo systemctl enable --now hacko-turn
+sudo systemctl restart hacko
+```
+
+Open these ports in the firewall and in any cloud security group:
+
+- `3478` UDP and TCP, where clients talk to TURN
+- `49152-49451` UDP, the relay ports. Each allocation takes one.
+  Widen with `HACKO_TURN_RELAY_MIN` and `HACKO_TURN_RELAY_MAX` if you
+  need more than 300 at once, and open the same range.
+
+If the server sits behind NAT, forward the same ports to it and set
+`HACKO_TURN_EXTERNAL_IP` to the outside address. The relay address
+handed to clients is built from that value, so a wrong one means
+calls connect to TURN and then go nowhere.
+
+For a quick run by hand, `scripts/start-turn.sh` makes a secret if
+you do not have one, works out the public IP, prints the ports to
+open, and starts `hacko-turn` if built, else coturn if installed.
+
+### How credentials work
+
+With `HACKO_TURN_SECRET` and `HACKO_TURN_URL` set, `GET
+/api/call/config` gives each signed in user time limited credentials
+that last one hour (`HACKO_TURN_TTL` changes that, in seconds). The
+username is `expiry:userid` and the credential is an HMAC of it. The
+secret itself never leaves the server. The reply lists the TURN
+server over both UDP and TCP. Old static setup still works:
 
 ```
 TURN_URL=turn:your-turn-server:3478
@@ -190,9 +271,33 @@ TURN_USERNAME=name
 TURN_CREDENTIAL=secret
 ```
 
-in `hacko.env`. `STUN_URL` overrides the STUN server. Without TURN,
-most calls still work, some will not connect. Group calls are mesh,
-so they suit small groups, up to 8 people.
+`STUN_URL` overrides the STUN server.
+
+`hacko-turn` speaks STUN binding and TURN allocate, refresh, create
+permission, channel bind, send and data indications and channel data,
+over UDP and TCP, with long term credential auth. It relays IPv4 UDP
+only. No TURN over TLS, no IPv6 relay. Options: `--port`, `--listen`,
+`--realm`, `--secret`, `--external-ip`, `--relay-min`, `--relay-max`,
+`--user name:password` for a static user. Env names match the ones
+above plus `HACKO_TURN_PORT`, `HACKO_TURN_LISTEN`, `HACKO_TURN_REALM`.
+It refuses to start with no secret and no static user.
+
+### coturn instead
+
+`turn/turnserver.conf` is a coturn config with the same secret based
+credentials. `scripts/start-turn.sh` fills it in and runs coturn if
+`hacko-turn` is not built. By hand, replace the `CHANGE_ME` values
+and run `turnserver -c turn/turnserver.conf`.
+
+### GitHub Actions limit
+
+TURN cannot work from a GitHub Actions runner. The runner has no
+inbound UDP and the tunnel in `scripts/boot-actions.sh` only carries
+HTTP, so a TURN server started there will not relay for outside
+users. TURN must run on a real server or VPS with a public IP and
+open UDP ports. The boot script starts `hacko-turn` for local testing
+and only puts TURN in the call config when `TURN_PUBLIC_IP` is set to
+that outside server, with `HACKO_TURN_SECRET` matching it.
 
 ## Docker
 
@@ -202,6 +307,18 @@ docker compose up -d
 
 Set `HACKO_ENCRYPTION_KEY` in the compose file or your shell first,
 or the generated key file lands in the data volume.
+
+With TURN, using the `turn` profile. The turn service builds our own
+`hacko-turn` from the Dockerfile `turn` stage and uses host
+networking, Linux only, so relay UDP ports are real host ports. Open
+3478 UDP and TCP plus 49152-49451 UDP.
+
+```
+HACKO_TURN_SECRET=your-secret \
+TURN_PUBLIC_IP=YOUR_PUBLIC_IP \
+HACKO_TURN_URL=turn:your-domain:3478 \
+docker compose --profile turn up -d
+```
 
 sami9889
 

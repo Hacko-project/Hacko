@@ -1,13 +1,14 @@
 'use strict';
-var CACHE = 'hacko-shell-v1';
+var CACHE = 'hacko-shell-v2';
+// Only the login shell is precached. Heavy app files are cached when
+// they load after login, so the login screen stays light.
+// Bump the version with the links in index.html and app.js.
 var SHELL = [
   '/', '/index.html', '/manifest.webmanifest', '/icon.svg',
-  '/css/base.css', '/css/layout.css', '/css/messages.css',
-  '/css/modals.css', '/css/panels.css', '/css/slack.css', '/css/memory.css',
-  '/js/api.js', '/js/state.js', '/js/render.js', '/js/messages.js',
-  '/js/composer.js', '/js/modals.js', '/js/search.js', '/js/panels.js',
-  '/js/settings.js', '/js/call.js', '/js/slack.js', '/js/memory.js',
-  '/js/app.js'
+  '/css/base.css?v=2', '/css/layout.css?v=2', '/css/messages.css?v=2',
+  '/css/modals.css?v=2', '/css/panels.css?v=2', '/css/slack.css?v=2',
+  '/css/memory.css?v=2',
+  '/js/api.js?v=2', '/js/state.js?v=2', '/js/auth.js?v=2', '/js/app.js?v=2'
 ];
 
 function isStatic(url) {
@@ -15,6 +16,11 @@ function isStatic(url) {
     (url.pathname === '/' || url.pathname === '/index.html' ||
      url.pathname === '/manifest.webmanifest' || url.pathname === '/icon.svg' ||
      url.pathname.indexOf('/css/') === 0 || url.pathname.indexOf('/js/') === 0);
+}
+function isVersioned(url) {
+  return (url.pathname.indexOf('/css/') === 0 ||
+          url.pathname.indexOf('/js/') === 0) &&
+    url.search.indexOf('v=') >= 0;
 }
 
 self.addEventListener('install', function (event) {
@@ -142,25 +148,30 @@ self.addEventListener('fetch', function (event) {
 
   if (req.method !== 'GET' || !isStatic(url)) return;
 
-  // App shell: stale while revalidate, offline fallback to the shell page.
+  // Versioned js/css: cache first, the version in the URL is the update.
+  // Page: network first so a new index is picked up, cache offline.
   event.respondWith(
     caches.open(CACHE).then(function (cache) {
-      return cache.match(req, { ignoreSearch: url.pathname === '/' })
-        .then(function (cached) {
-          var network = fetch(req).then(function (res) {
+      if (isVersioned(url)) {
+        return cache.match(req).then(function (cached) {
+          if (cached) return cached;
+          return fetch(req).then(function (res) {
             if (res && res.ok) cache.put(req, res.clone()).catch(function () {});
             return res;
-          }).catch(function () { return null; });
-          if (cached) {
-            event.waitUntil(network);
-            return cached;
-          }
-          return network.then(function (res) {
-            if (res) return res;
+          });
+        });
+      }
+      return fetch(req).then(function (res) {
+        if (res && res.ok) cache.put(req, res.clone()).catch(function () {});
+        return res;
+      }).catch(function () {
+        return cache.match(req, { ignoreSearch: url.pathname === '/' })
+          .then(function (cached) {
+            if (cached) return cached;
             if (req.mode === 'navigate') return cache.match('/index.html');
             return new Response('Offline.', { status: 503 });
           });
-        });
+      });
     })
   );
 });

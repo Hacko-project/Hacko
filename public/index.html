@@ -12,13 +12,13 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icon.svg">
-<link rel="stylesheet" href="/css/base.css">
-<link rel="stylesheet" href="/css/layout.css">
-<link rel="stylesheet" href="/css/messages.css">
-<link rel="stylesheet" href="/css/modals.css">
-<link rel="stylesheet" href="/css/panels.css">
-<link rel="stylesheet" href="/css/slack.css">
-<link rel="stylesheet" href="/css/memory.css">
+<link rel="stylesheet" href="/css/base.css?v=2">
+<link rel="stylesheet" href="/css/layout.css?v=2">
+<link rel="stylesheet" href="/css/messages.css?v=2">
+<link rel="stylesheet" href="/css/modals.css?v=2">
+<link rel="stylesheet" href="/css/panels.css?v=2">
+<link rel="stylesheet" href="/css/slack.css?v=2">
+<link rel="stylesheet" href="/css/memory.css?v=2">
 </head>
 <body>
 <a class="mem-skip" href="#composer-input" id="mem-skip">Skip to messages</a>
@@ -31,16 +31,10 @@
     </div>
     <h1>Hacko</h1>
     <p>Channels, DMs and threads.</p>
-    <ul class="brand-points">
-      <li>Messages, reactions, threads</li>
-      <li>Search with Ctrl K</li>
-      <li>Private DMs</li>
-    </ul>
   </section>
   <section class="auth-panel">
     <form id="auth-form" class="auth-card" novalidate>
       <h2 id="auth-title">Log in to Hacko</h2>
-      <p class="auth-sub" id="auth-sub">Log in</p>
       <label>Username
         <input id="auth-username" autocomplete="username webauthn" autocapitalize="none" spellcheck="false" enterkeyhint="next" required>
         <span class="field-error hidden" id="username-error"></span>
@@ -58,27 +52,27 @@
       <label id="totp-row" class="hidden">2FA code
         <input id="auth-totp" inputmode="numeric" autocomplete="one-time-code" maxlength="12" placeholder="123456">
       </label>
-      <label class="mem-remember"><input type="checkbox" id="auth-remember" checked> Remember me on this device</label>
-      <label>Device name <span class="optional">optional</span>
-        <input id="auth-device-name" autocomplete="off" maxlength="60" placeholder="This device">
-      </label>
-      <div class="mem-recent hidden" id="recent-accounts-wrap">
-        <h3>Recent accounts</h3>
-        <div id="recent-accounts"></div>
-      </div>
+      <label class="mem-remember" id="remember-row"><input type="checkbox" id="auth-remember" checked> Remember me</label>
       <p id="auth-error" class="error hidden" role="alert"></p>
       <button type="submit" id="auth-submit" class="btn-primary">Log in</button>
-      <button type="button" id="oidc-btn" class="btn-secondary hidden">Sign in with Hacko SSO</button>
       <p class="auth-switch"><span id="auth-switch-text">No account?</span> <a href="#" id="auth-switch-link">Sign up</a></p>
-      <div class="mem-auth-alt" id="auth-alt">
-        <h3>Other ways to log in</h3>
-        <label>Username or email for a magic link
+      <button type="button" id="oidc-btn" class="btn-secondary hidden">Sign in with Hacko SSO</button>
+      <button type="button" id="auth-more-btn" class="auth-more-btn" aria-expanded="false" aria-controls="auth-alt">More ways to log in</button>
+      <div class="mem-auth-alt hidden" id="auth-alt">
+        <div class="mem-recent hidden" id="recent-accounts-wrap">
+          <h3>Recent accounts</h3>
+          <div id="recent-accounts"></div>
+        </div>
+        <button type="button" id="passkey-login-btn" class="btn-secondary">Log in with a passkey</button>
+        <label>Username or email
           <input id="magic-identity" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="Username or email">
         </label>
         <button type="button" id="magic-btn" class="btn-secondary">Email me a magic link</button>
-        <button type="button" id="passkey-login-btn" class="btn-secondary">Log in with a passkey</button>
-        <button type="button" id="qr-login-btn" class="btn-secondary">Log in with a code from another device</button>
+        <button type="button" id="qr-login-btn" class="btn-secondary">Log in with a code</button>
         <div id="qr-login-area"></div>
+        <label>Device name <span class="optional">optional</span>
+          <input id="auth-device-name" autocomplete="off" maxlength="60" placeholder="This device">
+        </label>
         <p class="mem-note" id="auth-alt-note"></p>
       </div>
     </form>
@@ -405,18 +399,9 @@
 <div id="emoji-picker" class="emoji-picker hidden" role="dialog" aria-label="Emoji picker"></div>
 <div id="toasts" class="toasts" aria-live="polite"></div>
 
-<script src="/js/api.js"></script>
-<script src="/js/state.js"></script>
-<script src="/js/render.js"></script>
-<script src="/js/messages.js"></script>
-<script src="/js/composer.js"></script>
-<script src="/js/modals.js"></script>
-<script src="/js/search.js"></script>
-<script src="/js/panels.js"></script>
-<script src="/js/settings.js"></script>
-<script src="/js/call.js"></script>
-<script src="/js/slack.js"></script>
-<script src="/js/memory.js"></script>
-<script src="/js/app.js"></script>
+<script defer src="/js/api.js?v=2"></script>
+<script defer src="/js/state.js?v=2"></script>
+<script defer src="/js/auth.js?v=2"></script>
+<script defer src="/js/app.js?v=2"></script>
 </body>
 </html>

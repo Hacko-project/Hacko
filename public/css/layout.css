@@ -202,7 +202,6 @@
   .auth-brand { flex: none; padding: 36px 28px 28px; border-right: none; border-bottom: 4px solid #333333; }
   .brand-lockup { margin-bottom: 26px; }
   .auth-brand h1 { font-size: 27px; }
-  .brand-points { display: none; }
   .auth-panel { align-items: flex-start; padding-top: 36px; }
   .overlay { padding-top: 4vh; }
 }

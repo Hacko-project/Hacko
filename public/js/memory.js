@@ -3822,18 +3822,6 @@
         magicIdentity.dataset.touched = '1';
       });
     }
-    // Conditional passkey hint for browsers that support it.
-    if (window.PublicKeyCredential &&
-        PublicKeyCredential.isConditionalMediationAvailable) {
-      PublicKeyCredential.isConditionalMediationAvailable()
-        .then(function (ok) {
-          var noteEl = $('auth-alt-note');
-          if (ok && noteEl) {
-            noteEl.textContent = 'Tip: your browser can offer a passkey ' +
-              'when you tap the username field.';
-          }
-        }).catch(function () {});
-    }
     var magicBtn = $('magic-btn');
     if (magicBtn) {
       magicBtn.onclick = async function () {

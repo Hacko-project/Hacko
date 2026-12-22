@@ -23,7 +23,45 @@
     H.applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
   }
 
-  H.showApp = function () {
+  // Heavy app files load after login, in the old script order.
+  // Bump the version with the links in index.html and sw.js.
+  var ASSET_V = '2';
+  var HEAVY = ['render', 'messages', 'composer', 'modals', 'search',
+    'panels', 'settings', 'call', 'slack', 'memory'];
+  var heavyPromise = null;
+  var appWired = false;
+  function loadHeavy() {
+    if (heavyPromise) return heavyPromise;
+    heavyPromise = HEAVY.reduce(function (chain, name) {
+      return chain.then(function () {
+        return new Promise(function (resolve, reject) {
+          var el = document.createElement('script');
+          el.src = '/js/' + name + '.js?v=' + ASSET_V;
+          el.onload = resolve;
+          el.onerror = function () { reject(new Error(name)); };
+          document.body.appendChild(el);
+        });
+      });
+    }, Promise.resolve()).catch(function (err) {
+      heavyPromise = null;
+      throw err;
+    });
+    return heavyPromise;
+  }
+  H.loadHeavy = loadHeavy;
+
+  H.showApp = async function () {
+    try {
+      await loadHeavy();
+    } catch (e) {
+      var errEl = $('auth-error');
+      errEl.textContent = 'Could not load Hacko. Check your connection and try again.';
+      errEl.classList.remove('hidden');
+      $('app').classList.add('hidden');
+      $('auth').classList.remove('hidden');
+      return;
+    }
+    if (!appWired) { appWired = true; initApp(); }
     $('auth').classList.add('hidden');
     $('app').classList.remove('hidden');
     H.renderProfile();
@@ -40,6 +78,7 @@
   H.showAuth = function () {
     $('app').classList.add('hidden');
     $('auth').classList.remove('hidden');
+    if (H.setAuthMoreOpen) H.setAuthMoreOpen(false);
     $('auth-username').focus();
     loadOidc();
     try {
@@ -76,7 +115,14 @@
     state.authMode = mode;
     var signup = mode === 'signup';
     $('auth-title').textContent = signup ? 'Create account' : 'Log in to Hacko';
-    $('auth-sub').textContent = signup ? 'Sign up' : 'Log in';
+    $('remember-row').classList.toggle('hidden', signup);
+    $('auth-more-btn').classList.toggle('hidden', signup);
+    if (signup) {
+      $('oidc-btn').classList.add('hidden');
+      if (H.setAuthMoreOpen) H.setAuthMoreOpen(false);
+    } else {
+      loadOidc();
+    }
     $('auth-submit').textContent = signup ? 'Create account' : 'Log in';
     $('auth-password').autocomplete = signup ? 'new-password' : 'current-password';
     $('display-name-row').classList.toggle('hidden', !signup);
@@ -106,8 +152,8 @@
     return ok;
   }
 
-  function init() {
-    initTheme();
+  function initApp() {
+    if (H.applyAppearance) H.applyAppearance();
     H.buildEmojiPicker();
     var isMac = /Mac|iPhone|iPad/.test(navigator.platform || '');
     $('search-kbd').textContent = isMac ? 'Cmd K' : 'Ctrl K';
@@ -126,58 +172,10 @@
         } catch (e) {}
       });
     });
-    $('sidebar-filter').addEventListener('input', H.renderSidebar);
-
-    if ($('oidc-btn')) {
-      $('oidc-btn').addEventListener('click', function () {
-        location.href = oidcStartUrl;
-      });
-    }
-    loadOidc();
-    $('auth-switch-link').addEventListener('click', function (e) {
-      e.preventDefault();
-      setAuthMode(state.authMode === 'login' ? 'signup' : 'login');
-    });
-    $('show-password').addEventListener('click', function () {
-      var input = $('auth-password');
-      var showing = input.type === 'text';
-      input.type = showing ? 'password' : 'text';
-      $('show-password').textContent = showing ? 'Show' : 'Hide';
-      input.focus();
-    });
-    $('auth-form').addEventListener('submit', async function (e) {
-      e.preventDefault();
-      if (!validateAuth()) return;
-      var submit = $('auth-submit');
-      submit.disabled = true;
-      submit.textContent = state.authMode === 'signup' ? 'Creating account...' : 'Logging in...';
-      try {
-        var authBody = {
-          username: $('auth-username').value,
-          password: $('auth-password').value,
-          displayName: $('auth-display').value
-        };
-        if (!$('totp-row').classList.contains('hidden') && $('auth-totp').value.trim()) {
-          authBody.totp = $('auth-totp').value.trim();
-        }
-        var data = await H.api(state.authMode === 'signup' ? '/api/signup' : '/api/login', {
-          method: 'POST', body: authBody
-        });
-        H.applyState(data);
-        H.showApp();
-        H.toast('Welcome, ' + state.me.displayName);
-      } catch (err) {
-        var el = $('auth-error');
-        el.textContent = err.message;
-        el.classList.remove('hidden');
-        if (/2fa|totp|two.factor|authenticator|verification code/i.test(err.message)) {
-          $('totp-row').classList.remove('hidden');
-          $('auth-totp').focus();
-        }
-      } finally {
-        submit.disabled = false;
-        submit.textContent = state.authMode === 'signup' ? 'Create account' : 'Log in';
-      }
+    var filterTimer = null;
+    $('sidebar-filter').addEventListener('input', function () {
+      clearTimeout(filterTimer);
+      filterTimer = setTimeout(H.renderSidebar, 80);
     });
 
     $('logout-btn').addEventListener('click', async function () {
@@ -196,7 +194,11 @@
       H.renderPeopleList();
       setTimeout(function () { $('dm-filter').focus(); }, 30);
     });
-    $('dm-filter').addEventListener('input', H.renderPeopleList);
+    var dmTimer = null;
+    $('dm-filter').addEventListener('input', function () {
+      clearTimeout(dmTimer);
+      dmTimer = setTimeout(H.renderPeopleList, 80);
+    });
     $('profile-btn').addEventListener('click', H.openProfile);
     if ($('settings-btn') && H.openSettings) {
       $('settings-btn').addEventListener('click', function () { H.openSettings(); });
@@ -286,6 +288,61 @@
       function () { return state.threadParent; });
     H.wireComposerExtras();
     H.wireSearch();
+  }
+
+  function init() {
+    initTheme();
+    if ($('oidc-btn')) {
+      $('oidc-btn').addEventListener('click', function () {
+        location.href = oidcStartUrl;
+      });
+    }
+    loadOidc();
+    $('auth-switch-link').addEventListener('click', function (e) {
+      e.preventDefault();
+      setAuthMode(state.authMode === 'login' ? 'signup' : 'login');
+    });
+    $('show-password').addEventListener('click', function () {
+      var input = $('auth-password');
+      var showing = input.type === 'text';
+      input.type = showing ? 'password' : 'text';
+      $('show-password').textContent = showing ? 'Show' : 'Hide';
+      input.focus();
+    });
+    $('auth-form').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      if (!validateAuth()) return;
+      var submit = $('auth-submit');
+      submit.disabled = true;
+      submit.textContent = state.authMode === 'signup' ? 'Creating account...' : 'Logging in...';
+      try {
+        var authBody = {
+          username: $('auth-username').value,
+          password: $('auth-password').value,
+          displayName: $('auth-display').value
+        };
+        if (!$('totp-row').classList.contains('hidden') && $('auth-totp').value.trim()) {
+          authBody.totp = $('auth-totp').value.trim();
+        }
+        var data = await H.api(state.authMode === 'signup' ? '/api/signup' : '/api/login', {
+          method: 'POST', body: authBody
+        });
+        H.applyState(data);
+        await H.showApp();
+        H.toast('Welcome, ' + state.me.displayName);
+      } catch (err) {
+        var el = $('auth-error');
+        el.textContent = err.message;
+        el.classList.remove('hidden');
+        if (/2fa|totp|two.factor|authenticator|verification code/i.test(err.message)) {
+          $('totp-row').classList.remove('hidden');
+          $('auth-totp').focus();
+        }
+      } finally {
+        submit.disabled = false;
+        submit.textContent = state.authMode === 'signup' ? 'Create account' : 'Log in';
+      }
+    });
 
     H.api('/api/me')
       .then(function (data) { H.applyState(data); H.showApp(); })

@@ -5,3 +5,5 @@ hacko-server
 node_modules/
 uploads/
 data.json.tmp.*
+hacko-turn
+.hacko-turn-secret

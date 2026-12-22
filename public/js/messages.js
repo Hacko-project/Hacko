@@ -809,10 +809,14 @@
     else { H.renderSidebar(); H.renderHeader(); }
   };
 
+  var eventsGen = 0;
+  var eventsRetryMs = 1000;
   H.connectEvents = function () {
     if (state.events) state.events.close();
+    var gen = ++eventsGen;
     var events = new EventSource('/api/events');
     state.events = events;
+    events.onopen = function () { eventsRetryMs = 1000; };
 
     function onMessage(message) {
       if (!message) return;
@@ -979,6 +983,16 @@
       }
     });
     events.addEventListener('scheduled', function () { H.refreshStateSoon(); });
-    events.onerror = function () { /* EventSource retries on its own. */ };
+    events.onerror = function () {
+      // Manual reconnect with backoff, instead of the browser retrying
+      // every few seconds forever. Stops after logout.
+      events.close();
+      if (gen !== eventsGen || !state.me) return;
+      var wait = eventsRetryMs + Math.random() * 500;
+      eventsRetryMs = Math.min(eventsRetryMs * 2, 30000);
+      setTimeout(function () {
+        if (gen === eventsGen && state.me) H.connectEvents();
+      }, wait);
+    };
   };
 })(window.Hacko);

@@ -132,19 +132,12 @@ button.avatar { border: none; padding: 0; }
 .brand-lockup { display: flex; align-items: center; gap: 14px; font-size: 30px; font-weight: bold; margin-bottom: 52px; }
 .auth-brand h1 { font-size: 40px; line-height: 1.12; max-width: 500px; margin-bottom: 18px; }
 .auth-brand p { font-size: 16px; line-height: 1.6; color: #c9c9cf; max-width: 480px; margin-bottom: 32px; }
-.brand-points { list-style: none; border-top: 1px solid #2e2e33; }
-.brand-points li { padding: 13px 0 13px 26px; position: relative; font-size: 15px; color: #e4e4e7; border-bottom: 1px solid #2e2e33; }
-.brand-points li::before {
-  content: ''; position: absolute; left: 2px; top: 19px;
-  width: 8px; height: 8px; background: #888888;
-}
 .auth-panel {
   flex: 1.1; display: flex; align-items: center; justify-content: center;
   padding: 28px; background: var(--bg);
 }
 .auth-card { width: 100%; max-width: 400px; }
-.auth-card h2 { font-size: 28px; margin-bottom: 8px; }
-.auth-sub { color: var(--muted); margin-bottom: 28px; font-size: 15px; }
+.auth-card h2 { font-size: 28px; margin-bottom: 24px; }
 .auth-card label, .modal-card label {
   display: block; font-weight: bold; font-size: 13px; margin-bottom: 16px;
 }
@@ -169,3 +162,10 @@ button.avatar { border: none; padding: 0; }
 .auth-card .btn-primary { width: 100%; padding: 13px; margin-top: 4px; font-size: 16px; }
 .auth-switch { margin-top: 20px; font-size: 14px; color: var(--muted); text-align: center; }
 .auth-switch a { color: var(--accent-text); text-decoration: none; font-weight: bold; }
+.auth-more-btn {
+  display: block; width: 100%; background: transparent; border: none;
+  color: var(--muted); font-size: 14px; font-weight: bold;
+  padding: 14px 0 2px; text-align: center;
+}
+.auth-more-btn:hover { color: var(--text); }
+.mem-auth-alt label { margin-top: 14px; }

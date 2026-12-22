@@ -44,8 +44,10 @@
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/param_build.h>
 #include <openssl/params.h>
+#include <zlib.h>
 
 static const long long SESSION_SECONDS = 7LL * 24 * 3600;
 static const size_t MAX_HEADER_BYTES = 16384;
@@ -1408,6 +1410,85 @@ struct Request {
     return it == cookies.end() ? "" : it->second;
   }
 };
+// Public origin behind a proxy or tunnel (Cloudflare quick tunnel,
+// Caddy). HACKO_PUBLIC_URL is the canonical issuer when set.
+// Otherwise the origin the browser actually used is worked out from
+// X-Forwarded-Proto and X-Forwarded-Host, falling back to Host.
+// Forwarded headers are trusted by default so a tunnel works with no
+// setup. Set HACKO_TRUST_PROXY=0 when Hacko is reached directly, so
+// clients cannot spoof them.
+static bool trustProxy() {
+  const char* value = std::getenv("HACKO_TRUST_PROXY");
+  if (!value) return true;
+  std::string v = toLower(trim(value));
+  return v != "0" && v != "false" && v != "no" && v != "off";
+}
+static std::string firstHeaderValue(const std::string& value) {
+  size_t comma = value.find(',');
+  return trim(comma == std::string::npos ? value
+                                         : value.substr(0, comma));
+}
+static std::string validHostHeader(const std::string& host,
+                                   const std::string& proto) {
+  if (host.empty() || host.size() > 255) return "";
+  hc::Url url;
+  if (!hc::parseUrl(proto + "://" + host + "/", url)) return "";
+  if (!url.hostIsIpv6 && url.host.find(':') != std::string::npos)
+    return "";
+  auto alnum = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9');
+  };
+  if (url.host.empty() || !alnum(url.host.front()) ||
+      !alnum(url.host.back()))
+    return "";
+  return toLower(url.authority());
+}
+static std::string publicOrigin() {
+  const char* configured = std::getenv("HACKO_PUBLIC_URL");
+  if (!configured || !*configured)
+    configured = std::getenv("HACKO_ISSUER_URL");
+  if (!configured || !*configured) return "";
+  hc::Url url;
+  if (!hc::parseUrl(trim(configured), url) || url.path != "/")
+    return "";
+  return url.scheme + "://" + toLower(url.authority());
+}
+static std::string requestOrigin(const Request& req) {
+  std::string proto = "http";
+  std::string forwarded = trustProxy()
+      ? toLower(firstHeaderValue(req.header("x-forwarded-proto"))) : "";
+  if (forwarded == "https" || forwarded == "http") proto = forwarded;
+  else if (g_cookieSecure) proto = "https";
+  std::string host = trustProxy()
+      ? validHostHeader(firstHeaderValue(req.header("x-forwarded-host")),
+                        proto)
+      : "";
+  if (host.empty()) host = validHostHeader(trim(req.header("host")), proto);
+  return proto + "://" + (host.empty() ? "localhost:3000" : host);
+}
+static bool requestSecure(const Request& req) {
+  return g_cookieSecure ||
+         requestOrigin(req).rfind("https://", 0) == 0;
+}
+// Set per connection in handleConnection. Cookie helpers have no
+// request of their own, and each connection runs on its own thread.
+static thread_local bool g_requestSecure = false;
+static std::string clientIp(const Request& req) {
+  if (!trustProxy()) return req.ip;
+  for (const char* name : {"cf-connecting-ip", "x-forwarded-for"}) {
+    std::string value = firstHeaderValue(req.header(name));
+    if (value.size() < 2 || value.size() > 45) continue;
+    bool ok = true;
+    for (char c : value) {
+      bool good = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                  (c >= 'A' && c <= 'F') || c == '.' || c == ':';
+      if (!good) ok = false;
+    }
+    if (ok) return value;
+  }
+  return req.ip;
+}
 struct Response {
   int status = 200;
   std::string body;
@@ -1526,7 +1607,7 @@ static std::map<std::string, std::string> parseQuery(const std::string& query) {
 static std::string cookieFlags(bool httpOnly, long long maxAge) {
   std::string s = "; Path=/; SameSite=Lax; Max-Age=" + std::to_string(maxAge);
   if (httpOnly) s += "; HttpOnly";
-  if (g_cookieSecure) s += "; Secure";
+  if (g_cookieSecure || g_requestSecure) s += "; Secure";
   return s;
 }
 static bool isHexToken(const std::string& s) {
@@ -1818,7 +1899,8 @@ static bool checkOrigin(const Request& req) {
   std::string origin = req.header("origin");
   if (origin.empty()) return true;
   std::string host = req.header("host");
-  return origin == "http://" + host || origin == "https://" + host;
+  return origin == requestOrigin(req) || origin == publicOrigin() ||
+         origin == "http://" + host || origin == "https://" + host;
 }
 static bool parseJsonBody(const Request& req, Json& out) {
   if (req.body.empty()) { out = Json::object(); return true; }
@@ -3348,29 +3430,29 @@ static bool oidcDiscover(const OidcConfig& config, OidcDiscovery& discovery,
 static std::string oidcRedirectUri(const Request& req,
                                    const OidcConfig& config) {
   if (!config.redirectUri.empty()) return config.redirectUri;
-  std::string scheme = "http";
-  if (g_cookieSecure ||
-      toLower(req.header("x-forwarded-proto")) == "https")
-    scheme = "https";
-  return scheme + "://" + req.header("host") + "/api/auth/oidc/callback";
+  // The callback must be on the origin the browser actually used, so
+  // the state cookie set at start is sent back. That origin is not
+  // always HACKO_PUBLIC_URL: a tunnel URL changes between runs.
+  return requestOrigin(req) + "/api/auth/oidc/callback";
 }
 static std::string oidcCookie(const std::string& name,
                               const std::string& value, long long maxAge) {
   std::string cookie = name + "=" + value +
       "; Path=/api/auth/oidc; SameSite=Lax; HttpOnly; Max-Age=" +
       std::to_string(maxAge);
-  if (g_cookieSecure) cookie += "; Secure";
+  if (g_cookieSecure || g_requestSecure) cookie += "; Secure";
   return cookie;
 }
 static Response oidcFail(const Request& req, int status,
                          const std::string& message) {
-  // Browser navigations land back on the login page with a flag. API
-  // callers and tests get plain JSON.
+  // Browser navigations land back on the login page with the plain
+  // message the page shows. API callers and tests get plain JSON.
   if (req.header("accept").find("text/html") != std::string::npos) {
     Response res;
     res.status = 302;
     res.contentType = "text/plain; charset=utf-8";
-    res.headers.push_back({"Location", "/?sso_error=1"});
+    res.headers.push_back(
+        {"Location", "/?oidc_error=" + urlEncode(message)});
     return res;
   }
   return errorResponse(status, message);
@@ -3422,23 +3504,8 @@ static std::string htmlEscape(const std::string& s) {
   return out;
 }
 static std::string oauthIssuer(const Request& req) {
-  const char* configured = std::getenv("HACKO_PUBLIC_URL");
-  if (!configured || !*configured)
-    configured = std::getenv("HACKO_ISSUER_URL");
-  if (configured && *configured) {
-    std::string issuer = trim(configured);
-    while (issuer.size() > 8 && issuer.back() == '/') issuer.pop_back();
-    hc::Url url;
-    if (hc::parseUrl(issuer, url)) return issuer;
-  }
-  std::string scheme = "http";
-  std::string forwarded = toLower(trim(req.header("x-forwarded-proto")));
-  size_t comma = forwarded.find(',');
-  if (comma != std::string::npos) forwarded = trim(forwarded.substr(0, comma));
-  if (g_cookieSecure || forwarded == "https") scheme = "https";
-  std::string host = trim(req.header("host"));
-  if (host.empty()) host = "localhost:3000";
-  return scheme + "://" + host;
+  std::string configured = publicOrigin();
+  return configured.empty() ? requestOrigin(req) : configured;
 }
 static std::vector<std::string> oauthSplitScopes(const std::string& raw) {
   std::vector<std::string> out;
@@ -3793,6 +3860,7 @@ static bool oauthIssueTokensLocked(const std::string& issuer,
   accessData.set("clientId", Json::string(client.id));
   accessData.set("userId", Json::string(user.id));
   accessData.set("scope", Json::string(oauthJoinScopes(scopes)));
+  accessData.set("issuer", Json::string(issuer));
   accessData.set("familyId", Json::string(family));
   accessData.set("expires",
       Json::number(static_cast<double>(now + OAUTH_ACCESS_SECONDS)));
@@ -3807,6 +3875,7 @@ static bool oauthIssueTokensLocked(const std::string& issuer,
   refreshData.set("clientId", Json::string(client.id));
   refreshData.set("userId", Json::string(user.id));
   refreshData.set("scope", Json::string(oauthJoinScopes(scopes)));
+  refreshData.set("issuer", Json::string(issuer));
   refreshData.set("familyId", Json::string(family));
   refreshData.set("authTime", Json::number(static_cast<double>(
       authTime > 0 ? authTime : now)));
@@ -3954,16 +4023,20 @@ static OAuthAuthorizeParams oauthParamsFrom(
 }
 static bool oauthRedirectAllowed(const OAuthClient& client,
                                  const std::string& issuer,
-                                 const std::string& redirectUri) {
+                                 const std::string& redirectUri,
+                                 const std::string& origin = "") {
   if (client.builtin)
-    return redirectUri == issuer + "/api/auth/oidc/callback";
+    return redirectUri == issuer + "/api/auth/oidc/callback" ||
+           (!origin.empty() &&
+            redirectUri == origin + "/api/auth/oidc/callback");
   return containsId(client.redirectUris, redirectUri);
 }
 // Returns "" when valid. redirectSafe says errors may go back to the
 // client redirect URI. Caller holds g_dbMutex.
 static std::string oauthValidateAuthorizeLocked(
     const OAuthAuthorizeParams& params, const std::string& issuer,
-    OAuthClient& client, bool& redirectSafe, std::string& errorCode) {
+    const std::string& origin, OAuthClient& client, bool& redirectSafe,
+    std::string& errorCode) {
   redirectSafe = false;
   errorCode = "invalid_request";
   if (params.clientId.empty() || params.clientId.size() > 200 ||
@@ -3976,7 +4049,7 @@ static std::string oauthValidateAuthorizeLocked(
     return "That client is disabled.";
   }
   if (params.redirectUri.empty() ||
-      !oauthRedirectAllowed(client, issuer, params.redirectUri)) {
+      !oauthRedirectAllowed(client, issuer, params.redirectUri, origin)) {
     return "Redirect URI does not match this client.";
   }
   redirectSafe = true;
@@ -4071,7 +4144,8 @@ static Response oauthHtmlPage(int status, const std::string& title,
       "min-height:100vh;align-items:center;justify-content:center;padding:20px}"
       "main{background:#fff;border:1px solid #d4d4d8;border-radius:8px;"
       "max-width:420px;width:100%;padding:28px}h1{font-size:24px;margin:0 0 8px}"
-      "p{color:#52525b;line-height:1.45}label{display:block;font-weight:bold;"
+      "p{color:#52525b;line-height:1.45}a{color:inherit}"
+      "label{display:block;font-weight:bold;"
       "margin:14px 0 6px}input{width:100%;padding:10px;border:1px solid #a1a1aa;"
       "border-radius:6px;font-size:16px}.row{display:flex;gap:10px;margin-top:20px}"
       "button{flex:1;padding:11px;border-radius:6px;font-size:15px;font-weight:bold;"
@@ -4087,6 +4161,16 @@ static Response oauthHtmlPage(int status, const std::string& title,
       ".scopes{background:#161618;border-color:#3f3f46}}"
       "</style></head><body><main>" + body + "</main></body></html>";
   return res;
+}
+static Response oauthErrorPage(int status, const std::string& title,
+                               const std::string& message,
+                               const OAuthAuthorizeParams& params) {
+  return oauthHtmlPage(
+      status, title,
+      "<h1>" + htmlEscape(title) + "</h1><p class=\"error\">" +
+          htmlEscape(message) +
+          "</p><p><a href=\"/\">Back to log in</a></p>",
+      oauthPageCsp(params));
 }
 static std::string oauthScopeText(const std::vector<std::string>& scopes) {
   std::string out;
@@ -4165,7 +4249,8 @@ static Response oauthLoginPage(const Request& req,
       "<label>Password<input name=\"password\" type=\"password\" "
       "autocomplete=\"new-password\" minlength=\"8\" required></label>"
       "<div class=\"row\"><button class=\"secondary\" type=\"submit\">"
-      "Create account</button></div></form>";
+      "Create account</button></div></form>"
+      "<p><a href=\"/\">Back to log in</a></p>";
   Response page = oauthHtmlPage(status, "Sign in", body,
                                 oauthPageCsp(params));
   page.headers.insert(page.headers.end(), res.headers.begin(),
@@ -4212,6 +4297,7 @@ static Response oauthIssueCodeRedirect(const Request& req,
     data.set("codeHash", Json::string(toHex(sha256(code))));
     data.set("clientId", Json::string(client.id));
     data.set("userId", Json::string(user.id));
+    data.set("issuer", Json::string(oauthIssuer(req)));
     data.set("redirectUri", Json::string(params.redirectUri));
     data.set("scope", Json::string(oauthJoinScopes(params.scopes)));
     data.set("nonce", Json::string(params.nonce));
@@ -4229,7 +4315,7 @@ static Response oauthIssueCodeRedirect(const Request& req,
   std::vector<std::pair<std::string, std::string>> fields = {
       {"code", code}};
   if (!params.state.empty()) fields.push_back({"state", params.state});
-  audit("oauth_code_issued", req.ip, user.username);
+  audit("oauth_code_issued", clientIp(req), user.username);
   return oauthRedirectResponse(
       oauthRedirectWith(params.redirectUri, fields));
 }
@@ -4246,8 +4332,8 @@ static bool oauthFormAuthenticate(
   std::string password = oauthFormValue(form, "password");
   status = 401;
   if (action == "signup") {
-    if (!rateAllow("signup-ip:" + req.ip, 10, 3600) ||
-        !rateAllow("auth-ip:" + req.ip, 30, 600)) {
+    if (!rateAllow("signup-ip:" + clientIp(req), 10, 3600) ||
+        !rateAllow("auth-ip:" + clientIp(req), 30, 600)) {
       error = "Too many attempts. Try again later.";
       status = 429;
       return false;
@@ -4307,16 +4393,16 @@ static bool oauthFormAuthenticate(
       if (!g_db.workspaceWelcome.empty())
         botMessageLocked(dmRoomId("u_hacko", fresh.id),
                          g_db.workspaceWelcome);
-      recordLoginLocked(fresh.id, username, req.ip, true);
+      recordLoginLocked(fresh.id, username, clientIp(req), true);
       sessionHeaders = startSessionLocked(fresh);
       joined.set("user", publicUserLocked(fresh, onlineUsers()));
       user = fresh;
     }
-    audit("oauth_signup", req.ip, username);
+    audit("oauth_signup", clientIp(req), username);
     broadcast("user_joined", joined, nullptr);
     return true;
   }
-  if (!rateAllow("auth-ip:" + req.ip, 30, 600)) {
+  if (!rateAllow("auth-ip:" + clientIp(req), 30, 600)) {
     error = "Too many attempts. Try again later.";
     status = 429;
     return false;
@@ -4355,15 +4441,15 @@ static bool oauthFormAuthenticate(
   if (!ok) {
     accountFailure(username);
     std::lock_guard<std::mutex> lock(g_dbMutex);
-    recordLoginLocked(found ? user.id : "", username, req.ip, false);
+    recordLoginLocked(found ? user.id : "", username, clientIp(req), false);
     saveDbLocked();
-    audit("oauth_login_failed", req.ip, username);
+    audit("oauth_login_failed", clientIp(req), username);
     error = "Wrong username or password.";
     return false;
   }
   if (user.banned) {
     std::lock_guard<std::mutex> lock(g_dbMutex);
-    recordLoginLocked(user.id, username, req.ip, false);
+    recordLoginLocked(user.id, username, clientIp(req), false);
     saveDbLocked();
     error = "This account is deactivated.";
     status = 403;
@@ -4375,7 +4461,7 @@ static bool oauthFormAuthenticate(
     std::string code = oauthFormValue(form, "totp");
     if (!secretOk || !totpVerify(secret, code, nowSec())) {
       std::lock_guard<std::mutex> lock(g_dbMutex);
-      recordLoginLocked(user.id, username, req.ip, false);
+      recordLoginLocked(user.id, username, clientIp(req), false);
       saveDbLocked();
       error = "Enter your 2FA code.";
       return false;
@@ -4390,11 +4476,11 @@ static bool oauthFormAuthenticate(
       return false;
     }
     fresh->lastSeen = nowMs();
-    recordLoginLocked(fresh->id, username, req.ip, true);
+    recordLoginLocked(fresh->id, username, clientIp(req), true);
     sessionHeaders = startSessionLocked(*fresh);
     user = *fresh;
   }
-  audit("oauth_login", req.ip, username);
+  audit("oauth_login", clientIp(req), username);
   return true;
 }
 
@@ -4458,7 +4544,12 @@ static OAuthGrantResult oauthExchangeCode(const std::string& issuer,
   }
   result.user = *user;
   result.scopes = oauthSplitScopes(data.getStr("scope"));
-  if (!oauthIssueTokensLocked(issuer, client, result.user, result.scopes,
+  // Issuer from authorize time, so a token call that arrives on a
+  // different host still gets the iss discovery promised.
+  std::string tokenIssuer = data.getStr("issuer");
+  if (tokenIssuer.empty()) tokenIssuer = issuer;
+  if (!oauthIssueTokensLocked(tokenIssuer, client, result.user,
+                              result.scopes,
                               data.getStr("nonce"),
                               data.getInt("authTime"), "",
                               result.tokens) ||
@@ -4536,7 +4627,10 @@ static OAuthGrantResult oauthRefreshGrant(const std::string& issuer,
   result.scopes = scopes;
   data.set("used", Json::boolean(true));
   oauthPutExtraLocked("oauth_refresh", result.user.id, hash, data);
-  if (!oauthIssueTokensLocked(issuer, client, result.user, scopes, "",
+  std::string tokenIssuer = data.getStr("issuer");
+  if (tokenIssuer.empty()) tokenIssuer = issuer;
+  if (!oauthIssueTokensLocked(tokenIssuer, client, result.user, scopes,
+                              "",
                               data.getInt("authTime"), family,
                               result.tokens) ||
       !saveDbLocked()) {
@@ -4574,7 +4668,7 @@ static std::string oauthBearerToken(const Request& req) {
 static Response handleOAuthProvider(const Request& req) {
   const std::string& route = req.path;
   std::string issuer = oauthIssuer(req);
-  if (!rateAllow("oauth-ip:" + req.ip, 300, 600))
+  if (!rateAllow("oauth-ip:" + clientIp(req), 300, 600))
     return oauthError(429, "slow_down", "Too many attempts. Try again later.");
   {
     std::lock_guard<std::mutex> lock(g_dbMutex);
@@ -4622,7 +4716,7 @@ static Response handleOAuthProvider(const Request& req) {
              oauthStrArray(
         {"client_secret_basic", "client_secret_post", "none"}));
     Response res = jsonResponse(200, root);
-    res.headers.push_back({"Cache-Control", "public, max-age=300"});
+    res.headers.push_back({"Cache-Control", "no-store"});
     return res;
   }
   if (route == "/oauth/jwks") {
@@ -4648,12 +4742,13 @@ static Response handleOAuthProvider(const Request& req) {
       std::string error;
       {
         std::lock_guard<std::mutex> lock(g_dbMutex);
-        error = oauthValidateAuthorizeLocked(params, issuer, client,
-                                             redirectSafe, errorCode);
+        error = oauthValidateAuthorizeLocked(
+            params, issuer, requestOrigin(req), client, redirectSafe,
+            errorCode);
       }
       if (!error.empty()) {
         auditDetail("oauth_authorize_rejected",
-                    "ip=" + req.ip + " client=" + params.clientId);
+                    "ip=" + clientIp(req) + " client=" + params.clientId);
         if (redirectSafe) {
           std::vector<std::pair<std::string, std::string>> fields = {
               {"error", errorCode}, {"error_description", error}};
@@ -4663,9 +4758,7 @@ static Response handleOAuthProvider(const Request& req) {
               oauthRedirectWith(params.redirectUri, fields));
         }
         OAuthAuthorizeParams empty;
-        return oauthHtmlPage(400, "Sign in failed",
-            "<h1>Sign in failed</h1><p class=\"error\">" +
-            htmlEscape(error) + "</p>", oauthPageCsp(empty));
+        return oauthErrorPage(400, "Sign in failed", error, empty);
       }
       AuthContext auth = authenticate(req);
       bool forceLogin = params.prompt == "login" ||
@@ -4708,8 +4801,9 @@ static Response handleOAuthProvider(const Request& req) {
       std::string error;
       {
         std::lock_guard<std::mutex> lock(g_dbMutex);
-        error = oauthValidateAuthorizeLocked(params, issuer, client,
-                                             redirectSafe, errorCode);
+        error = oauthValidateAuthorizeLocked(
+            params, issuer, requestOrigin(req), client, redirectSafe,
+            errorCode);
       }
       if (!error.empty()) {
         if (redirectSafe) {
@@ -4721,15 +4815,13 @@ static Response handleOAuthProvider(const Request& req) {
               oauthRedirectWith(params.redirectUri, fields));
         }
         OAuthAuthorizeParams empty;
-        return oauthHtmlPage(400, "Sign in failed",
-            "<h1>Sign in failed</h1><p class=\"error\">" +
-            htmlEscape(error) + "</p>", oauthPageCsp(empty));
+        return oauthErrorPage(400, "Sign in failed", error, empty);
       }
       std::string action = oauthFormValue(form, "action");
       AuthContext auth = authenticate(req);
       if (action == "login" || action == "signup") {
         if (!oauthCheckFormCsrf(req, form, nullptr)) {
-          audit("oauth_csrf_rejected", req.ip, "");
+          audit("oauth_csrf_rejected", clientIp(req), "");
           return oauthLoginPage(req, params, client,
               "Invalid security token. Reload and try again.", 403);
         }
@@ -4779,14 +4871,13 @@ static Response handleOAuthProvider(const Request& req) {
           return oauthLoginPage(req, params, client,
                                 "Sign in first.", 401);
         if (!oauthCheckFormCsrf(req, form, &auth)) {
-          audit("oauth_csrf_rejected", req.ip, auth.user.username);
-          return oauthHtmlPage(403, "Sign in failed",
-              "<h1>Sign in failed</h1><p class=\"error\">Invalid "
-              "security token. Reload and try again.</p>",
-              oauthPageCsp(params));
+          audit("oauth_csrf_rejected", clientIp(req), auth.user.username);
+          return oauthErrorPage(
+              403, "Sign in failed",
+              "Invalid security token. Reload and try again.", params);
         }
         if (action == "deny") {
-          audit("oauth_consent_denied", req.ip, auth.user.username);
+          audit("oauth_consent_denied", clientIp(req), auth.user.username);
           std::vector<std::pair<std::string, std::string>> fields = {
               {"error", "access_denied"},
               {"error_description", "The user denied access."}};
@@ -4796,12 +4887,14 @@ static Response handleOAuthProvider(const Request& req) {
               oauthRedirectWith(params.redirectUri, fields));
         }
         auditDetail("oauth_consent_granted",
-                    "ip=" + req.ip + " user=" + auth.user.username +
+                    "ip=" + clientIp(req) + " user=" + auth.user.username +
                     " client=" + client.id);
         return oauthIssueCodeRedirect(req, params, client, auth.user,
                                       nowSec());
       }
-      return oauthError(400, "invalid_request", "Action is not valid.");
+      return oauthErrorPage(400, "Sign in failed",
+                            "That sign in step is not valid. Try again.",
+                            params);
     }
     return oauthError(405, "invalid_request", "Method not allowed.");
   }
@@ -4809,7 +4902,7 @@ static Response handleOAuthProvider(const Request& req) {
   if (route == "/oauth/token") {
     if (req.method != "POST")
       return oauthError(405, "invalid_request", "Method not allowed.");
-    if (!rateAllow("oauth-token-ip:" + req.ip, 120, 600))
+    if (!rateAllow("oauth-token-ip:" + clientIp(req), 120, 600))
       return oauthError(429, "slow_down",
                         "Too many attempts. Try again later.");
     auto form = oauthForm(req);
@@ -4820,7 +4913,7 @@ static Response handleOAuthProvider(const Request& req) {
       if (!oauthAuthenticateClientLocked(req, form, client,
                                          clientError)) {
         auditDetail("oauth_client_auth_failed",
-                    "ip=" + req.ip + " client=" +
+                    "ip=" + clientIp(req) + " client=" +
                     oauthFormValue(form, "client_id"));
         return oauthError(401, "invalid_client", clientError);
       }
@@ -4842,14 +4935,14 @@ static Response handleOAuthProvider(const Request& req) {
     }
     if (!result.ok) {
       auditDetail("oauth_token_rejected",
-                  "ip=" + req.ip + " client=" + client.id +
+                  "ip=" + clientIp(req) + " client=" + client.id +
                   " grant=" + grant);
       return oauthError(result.status, result.error,
                         result.description);
     }
     auditDetail(grant == "refresh_token" ? "oauth_token_refreshed"
                                          : "oauth_token_issued",
-                "ip=" + req.ip + " user=" + result.user.username +
+                "ip=" + clientIp(req) + " user=" + result.user.username +
                 " client=" + client.id);
     Response res = jsonResponse(
         200, oauthTokenJson(result.tokens, result.scopes));
@@ -4917,8 +5010,11 @@ static Response handleOAuthProvider(const Request& req) {
               static_cast<double>(data.getInt("expires"))));
           root.set("iat", Json::number(static_cast<double>(
               data.getInt("created") / 1000)));
-          root.set("iss", Json::string(issuer));
-          root.set("aud", Json::string(issuer + "/oauth/userinfo"));
+          std::string tokenIssuer = data.getStr("issuer");
+          if (tokenIssuer.empty()) tokenIssuer = issuer;
+          root.set("iss", Json::string(tokenIssuer));
+          root.set("aud",
+                   Json::string(tokenIssuer + "/oauth/userinfo"));
           root.set("jti", Json::string(data.getStr("jti")));
         }
         saveDbLocked();
@@ -4937,14 +5033,14 @@ static Response handleOAuthProvider(const Request& req) {
           data.getStr("clientId") == client.id) {
         oauthRevokeFamilyLocked(data.getStr("familyId"));
         auditDetail("oauth_refresh_revoked",
-                    "ip=" + req.ip + " client=" + client.id);
+                    "ip=" + clientIp(req) + " client=" + client.id);
       } else if (oauthExtraDataLocked("oauth_access", hash, data) &&
                  data.getStr("clientId") == client.id) {
         data.set("revoked", Json::boolean(true));
         oauthPutExtraLocked("oauth_access", data.getStr("userId"),
                             hash, data);
         auditDetail("oauth_access_revoked",
-                    "ip=" + req.ip + " client=" + client.id);
+                    "ip=" + clientIp(req) + " client=" + client.id);
       }
       saveDbLocked();
     }
@@ -4990,18 +5086,23 @@ static Response handleOAuthProvider(const Request& req) {
           verifyRs256Jwt(idTokenHint, jwks, issuer, clientId, "",
                          nowSec(), claims, verifyError);
     }
+    std::string origin = requestOrigin(req);
     bool redirectOk = postLogout.empty() ||
-        postLogout == issuer || postLogout == issuer + "/";
+        postLogout == issuer || postLogout == issuer + "/" ||
+        postLogout == origin || postLogout == origin + "/";
     if (!redirectOk && !clientId.empty()) {
       std::lock_guard<std::mutex> lock(g_dbMutex);
       OAuthClient client;
       if (oauthLoadClientLocked(clientId, client))
-        redirectOk = oauthRedirectAllowed(client, issuer, postLogout) ||
+        redirectOk =
+            oauthRedirectAllowed(client, issuer, postLogout, origin) ||
             containsId(client.redirectUris, postLogout);
     }
-    if (!redirectOk)
-      return oauthError(400, "invalid_request",
-                        "Post logout redirect URI does not match.");
+    if (!redirectOk) {
+      OAuthAuthorizeParams empty;
+      return oauthErrorPage(400, "Sign out failed",
+                            "Redirect URI is not valid.", empty);
+    }
     AuthContext auth = authenticate(req);
     if (req.method == "GET" && auth.ok && !hintOk) {
       Response res;
@@ -5026,9 +5127,12 @@ static Response handleOAuthProvider(const Request& req) {
       return page;
     }
     if (req.method == "POST" && auth.ok && !hintOk &&
-        !oauthCheckFormCsrf(req, values, &auth))
-      return oauthError(403, "invalid_request",
-                        "Invalid security token.");
+        !oauthCheckFormCsrf(req, values, &auth)) {
+      OAuthAuthorizeParams empty;
+      return oauthErrorPage(
+          403, "Sign out failed",
+          "Invalid security token. Reload and try again.", empty);
+    }
     std::string refreshToken = oauthFormValue(values, "refresh_token");
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
@@ -5041,7 +5145,7 @@ static Response handleOAuthProvider(const Request& req) {
       }
       saveDbLocked();
     }
-    audit("oauth_end_session", req.ip,
+    audit("oauth_end_session", clientIp(req),
           auth.ok ? auth.user.username : "");
     std::string location = postLogout.empty() ? "/" : postLogout;
     if (!state.empty())
@@ -5399,7 +5503,7 @@ static bool handleOAuthAdmin(const Request& req, const AuthContext& auth,
 static Response handleOidcPublic(const Request& req) {
   const std::string& route = req.path;
   if (req.method != "GET")
-    return errorResponse(405, "Method not allowed.");
+    return oidcFail(req, 405, "Method not allowed.");
   if (route == "/api/auth/oidc/config" || route == "/api/auth/sso/config") {
     OidcConfig config;
     {
@@ -5424,8 +5528,8 @@ static Response handleOidcPublic(const Request& req) {
     root.set("loginSupported", Json::boolean(true));
     return jsonResponse(200, root);
   }
-  if (!rateAllow("oidc-ip:" + req.ip, 60, 600))
-    return errorResponse(429, "Too many attempts. Try again later.");
+  if (!rateAllow("oidc-ip:" + clientIp(req), 60, 600))
+    return oidcFail(req, 429, "Too many attempts. Try again later.");
   OidcConfig config;
   {
     std::lock_guard<std::mutex> lock(g_dbMutex);
@@ -5445,7 +5549,7 @@ static Response handleOidcPublic(const Request& req) {
         return oidcFail(req, 500, "SSO is not available.");
       discovery.issuer = oauthIssuer(req);
       discovery.authorizationEndpoint =
-          discovery.issuer + "/oauth/authorize";
+          requestOrigin(req) + "/oauth/authorize";
       discovery.tokenEndpoint = discovery.issuer + "/oauth/token";
       discovery.jwksUri = discovery.issuer + "/oauth/jwks";
     } else if (!oidcDiscover(config, discovery, error)) {
@@ -5478,7 +5582,7 @@ static Response handleOidcPublic(const Request& req) {
         {"Set-Cookie", oidcCookie("hacko_oidc_verifier", verifier, 600)});
     res.headers.push_back({"Set-Cookie", oidcCookie(
         "hacko_oidc_redirect", b64UrlEncode(redirectUri), 600)});
-    audit("oidc_start", req.ip, "");
+    audit("oidc_start", clientIp(req), "");
     return res;
   }
   if (route == "/api/auth/oidc/callback") {
@@ -5499,7 +5603,7 @@ static Response handleOidcPublic(const Request& req) {
     if (cookieState.empty() || state.empty() ||
         !constantTimeEqual(state, cookieState) || nonce.empty() ||
         verifier.size() < 43) {
-      audit("oidc_state_mismatch", req.ip, "");
+      audit("oidc_state_mismatch", clientIp(req), "");
       return oidcFail(req, 400, "Sign in failed. Try again.");
     }
     OidcDiscovery discovery;
@@ -5515,7 +5619,7 @@ static Response handleOidcPublic(const Request& req) {
       OAuthGrantResult grant = oauthExchangeCode(
           discovery.issuer, client, code, verifier, redirectUri);
       if (!grant.ok) {
-        audit("oauth_builtin_token_rejected", req.ip, "");
+        audit("oauth_builtin_token_rejected", clientIp(req), "");
         return oidcFail(req, 401, "Sign in failed. Try again.");
       }
       Json jwks;
@@ -5527,7 +5631,7 @@ static Response handleOidcPublic(const Request& req) {
       if (!verifyRs256Jwt(grant.tokens.idToken, jwks, discovery.issuer,
                           OAUTH_BUILTIN_CLIENT, nonce, nowSec(), claims,
                           verifyError)) {
-        audit("oauth_builtin_verify_failed", req.ip, "");
+        audit("oauth_builtin_verify_failed", clientIp(req), "");
         return oidcFail(req, 401, verifyError);
       }
     } else {
@@ -5552,7 +5656,7 @@ static Response handleOidcPublic(const Request& req) {
     hc::Result tokenRes = hc::request("POST", discovery.tokenEndpoint,
                                       headers, formEncode(form), tokenOpts);
     if (!tokenRes.error.empty() || tokenRes.status != 200) {
-      audit("oidc_token_failed", req.ip, "");
+      audit("oidc_token_failed", clientIp(req), "");
       return oidcFail(req, 502, "Sign in failed at the provider.");
     }
     Json tokenDoc;
@@ -5578,7 +5682,7 @@ static Response handleOidcPublic(const Request& req) {
                                   verifyError);
     }
     if (!verified) {
-      audit("oidc_verify_failed", req.ip, "");
+      audit("oidc_verify_failed", clientIp(req), "");
       return oidcFail(req, 401, verifyError);
     }
     }
@@ -5676,7 +5780,7 @@ static Response handleOidcPublic(const Request& req) {
       identityData.set("email", Json::string(email));
       upsertExtraLocked("oidc_identity", user->id, "", identityTarget,
                         identityData);
-      recordLoginLocked(user->id, user->username, req.ip, true);
+      recordLoginLocked(user->id, user->username, clientIp(req), true);
       usernameForAudit = user->username;
       res.headers = startSessionLocked(*user);
     }
@@ -5684,12 +5788,12 @@ static Response handleOidcPublic(const Request& req) {
     for (const char* name : {"hacko_oidc_state", "hacko_oidc_nonce",
                              "hacko_oidc_verifier", "hacko_oidc_redirect"})
       res.headers.push_back({"Set-Cookie", oidcCookie(name, "", 0)});
-    audit(createdUser ? "oidc_signup" : "oidc_login", req.ip,
+    audit(createdUser ? "oidc_signup" : "oidc_login", clientIp(req),
           usernameForAudit);
     if (createdUser) broadcast("user_joined", joined, nullptr);
     return res;
   }
-  return errorResponse(404, "Not found.");
+  return oidcFail(req, 404, "Not found.");
 }
 
 // ---- SCIM 2.0 provisioning ----
@@ -12801,16 +12905,57 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
         stun && *stun ? stun : "stun:stun.l.google.com:19302"));
     stunEntry.set("urls", stunUrls);
     servers.arr.push_back(stunEntry);
-    const char* turn = std::getenv("TURN_URL");
-    if (turn && *turn) {
+    const char* turnEnv = std::getenv("HACKO_TURN_URL");
+    if (!turnEnv || !*turnEnv) turnEnv = std::getenv("TURN_URL");
+    if (turnEnv && *turnEnv) {
+      std::string turnUrl = turnEnv;
       Json turnEntry = Json::object();
       Json turnUrls = Json::array();
-      turnUrls.arr.push_back(Json::string(turn));
-      turnEntry.set("urls", turnUrls);
-      const char* turnUser = std::getenv("TURN_USERNAME");
-      const char* turnCred = std::getenv("TURN_CREDENTIAL");
-      if (turnUser) turnEntry.set("username", Json::string(turnUser));
-      if (turnCred) turnEntry.set("credential", Json::string(turnCred));
+      const char* secretEnv = std::getenv("HACKO_TURN_SECRET");
+      if (!secretEnv || !*secretEnv) secretEnv = std::getenv("TURN_SECRET");
+      if (secretEnv && *secretEnv) {
+        // Time limited credentials for hacko-turn or coturn use-auth-secret.
+        // username = expiry:userid, credential is an HMAC of the username.
+        // The secret itself never leaves the server.
+        long long ttl = 3600;
+        const char* ttlEnv = std::getenv("HACKO_TURN_TTL");
+        if (ttlEnv && *ttlEnv) {
+          long long want = std::atoll(ttlEnv);
+          if (want >= 60 && want <= 86400) ttl = want;
+        }
+        std::string userPart = user.id;
+        for (char& c : userPart)
+          if (c == ':' || c == ' ') c = '-';
+        std::string username =
+            std::to_string(nowSec() + ttl) + ":" + userPart;
+        unsigned char mac[EVP_MAX_MD_SIZE];
+        unsigned int macLen = 0;
+        HMAC(EVP_sha1(), secretEnv, static_cast<int>(std::strlen(secretEnv)),
+             reinterpret_cast<const unsigned char*>(username.data()),
+             username.size(), mac, &macLen);
+        std::string credential = b64Encode(
+            std::string(reinterpret_cast<char*>(mac), macLen));
+        // Offer the same server over UDP and TCP. turns: stays as given.
+        std::string base = turnUrl;
+        size_t q = base.find('?');
+        if (q != std::string::npos) base = base.substr(0, q);
+        if (base.rfind("turn:", 0) == 0) {
+          turnUrls.arr.push_back(Json::string(base + "?transport=udp"));
+          turnUrls.arr.push_back(Json::string(base + "?transport=tcp"));
+        } else {
+          turnUrls.arr.push_back(Json::string(turnUrl));
+        }
+        turnEntry.set("urls", turnUrls);
+        turnEntry.set("username", Json::string(username));
+        turnEntry.set("credential", Json::string(credential));
+      } else {
+        turnUrls.arr.push_back(Json::string(turnUrl));
+        turnEntry.set("urls", turnUrls);
+        const char* turnUser = std::getenv("TURN_USERNAME");
+        const char* turnCred = std::getenv("TURN_CREDENTIAL");
+        if (turnUser) turnEntry.set("username", Json::string(turnUser));
+        if (turnCred) turnEntry.set("credential", Json::string(turnCred));
+      }
       servers.arr.push_back(turnEntry);
     }
     Json root = Json::object();
@@ -14847,6 +14992,7 @@ static Response handleStatic(const Request& req) {
       {"/js/modals.js", {"js/modals.js", "text/javascript; charset=utf-8"}},
       {"/js/search.js", {"js/search.js", "text/javascript; charset=utf-8"}},
       {"/js/app.js", {"js/app.js", "text/javascript; charset=utf-8"}},
+      {"/js/auth.js", {"js/auth.js", "text/javascript; charset=utf-8"}},
       {"/js/panels.js", {"js/panels.js", "text/javascript; charset=utf-8"}},
       {"/js/settings.js", {"js/settings.js", "text/javascript; charset=utf-8"}},
       {"/js/call.js", {"js/call.js", "text/javascript; charset=utf-8"}},
@@ -14880,6 +15026,38 @@ static Response handleStatic(const Request& req) {
   res.status = 200;
   res.body = ss.str();
   res.contentType = it->second.second;
+  // Versioned js/css can cache for a year. The page and service
+  // worker stay no-cache (the default for non-api replies).
+  bool versioned = req.query.find("v=") != std::string::npos &&
+      (it->second.first.rfind("js/", 0) == 0 ||
+       it->second.first.rfind("css/", 0) == 0);
+  if (versioned) res.cacheOverride = "public, max-age=31536000, immutable";
+  res.headers.push_back({"Vary", "Accept-Encoding"});
+  // Gzip text files when the browser accepts it.
+  std::string accept = toLower(req.header("accept-encoding"));
+  bool textType = res.contentType.rfind("text/", 0) == 0 ||
+      res.contentType.rfind("application/manifest+json", 0) == 0 ||
+      res.contentType.rfind("image/svg+xml", 0) == 0;
+  if (textType && res.body.size() > 512 &&
+      accept.find("gzip") != std::string::npos) {
+    z_stream zs{};
+    if (deflateInit2(&zs, 6, Z_DEFLATED, 15 + 16, 8,
+                     Z_DEFAULT_STRATEGY) == Z_OK) {
+      std::string out(deflateBound(&zs, res.body.size()), '\0');
+      zs.next_in = reinterpret_cast<Bytef*>(res.body.data());
+      zs.avail_in = static_cast<uInt>(res.body.size());
+      zs.next_out = reinterpret_cast<Bytef*>(out.data());
+      zs.avail_out = static_cast<uInt>(out.size());
+      int rc = deflate(&zs, Z_FINISH);
+      size_t used = zs.total_out;
+      deflateEnd(&zs);
+      if (rc == Z_STREAM_END && used < res.body.size()) {
+        out.resize(used);
+        res.body = std::move(out);
+        res.headers.push_back({"Content-Encoding", "gzip"});
+      }
+    }
+  }
   if (it->second.first == "index.html" && !isHexToken(req.cookie("hacko_csrf"))) {
     res.headers.push_back(
         {"Set-Cookie", "hacko_csrf=" + randomHex(32) + cookieFlags(false, SESSION_SECONDS)});
@@ -15110,6 +15288,7 @@ static void handleConnection(int fd, std::string ip) {
     g_connections--;
     return;
   }
+  g_requestSecure = requestSecure(req);
   if (!rateAllow("general-ip:" + ip, 900, 60)) {
     writeResponse(fd, req, errorResponse(429, "Too many requests."));
     close(fd);

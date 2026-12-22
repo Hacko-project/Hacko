@@ -8,6 +8,7 @@ const path = require('path');
 const crypto = require('crypto');
 const dns = require('dns').promises;
 const net = require('net');
+const zlib = require('zlib');
 const { DatabaseSync } = require('node:sqlite');
 
 const PORT = process.env.PORT || 3000;
@@ -912,11 +913,73 @@ function currentUser(req) {
   const auth = currentSession(req);
   return auth ? auth.user : null;
 }
+// Public origin behind a proxy or tunnel (Cloudflare quick tunnel,
+// Caddy). HACKO_PUBLIC_URL is the canonical issuer when set.
+// Otherwise the origin the browser actually used is worked out from
+// X-Forwarded-Proto and X-Forwarded-Host, falling back to Host.
+// Forwarded headers are trusted by default so a tunnel works with no
+// setup. Set HACKO_TRUST_PROXY=0 when Hacko is reached directly, so
+// clients cannot spoof them.
+function trustProxy() {
+  const value = String(process.env.HACKO_TRUST_PROXY || '')
+    .trim().toLowerCase();
+  return !['0', 'false', 'no', 'off'].includes(value);
+}
+function firstHeader(req, name) {
+  return String(req.headers[name] || '').split(',')[0].trim();
+}
+function validHostHeader(host, proto) {
+  if (!host || host.length > 255) return '';
+  const plain = /^[A-Za-z0-9._-]+(:[0-9]{1,5})?$/.test(host);
+  const ipv6 = /^\[[0-9A-Fa-f:]+\](:[0-9]{1,5})?$/.test(host);
+  if (!plain && !ipv6) return '';
+  try { return new URL(proto + '://' + host).host; }
+  catch (e) { return ''; }
+}
+function publicOrigin() {
+  const raw = String(process.env.HACKO_PUBLIC_URL ||
+    process.env.HACKO_ISSUER_URL || '').trim();
+  if (!raw) return '';
+  try {
+    const url = new URL(raw);
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') ||
+        url.username || url.password || url.search || url.hash ||
+        (url.pathname !== '/' && url.pathname !== '')) return '';
+    return url.origin;
+  } catch (e) { return ''; }
+}
+function requestOrigin(req) {
+  if (!req || !req.headers) return 'http://localhost:3000';
+  let proto = 'http';
+  const forwarded = trustProxy()
+    ? firstHeader(req, 'x-forwarded-proto').toLowerCase() : '';
+  if (forwarded === 'https' || forwarded === 'http') proto = forwarded;
+  else if (process.env.COOKIE_SECURE === '1') proto = 'https';
+  let host = trustProxy()
+    ? validHostHeader(firstHeader(req, 'x-forwarded-host'), proto) : '';
+  if (!host)
+    host = validHostHeader(String(req.headers.host || '').trim(), proto);
+  return proto + '://' + (host || 'localhost:3000');
+}
+function secureCookieSuffix(req) {
+  return process.env.COOKIE_SECURE === '1' ||
+    requestOrigin(req).startsWith('https://') ? '; Secure' : '';
+}
+function clientIp(req) {
+  const fallback = (req.socket && req.socket.remoteAddress) || '';
+  if (!trustProxy()) return fallback;
+  for (const name of ['cf-connecting-ip', 'x-forwarded-for']) {
+    const value = firstHeader(req, name);
+    if (/^[0-9A-Fa-f.:]{2,45}$/.test(value)) return value;
+  }
+  return fallback;
+}
 function checkOrigin(req) {
   const origin = req.headers.origin;
   if (!origin) return true;
   const host = req.headers.host || '';
-  return origin === 'http://' + host || origin === 'https://' + host;
+  return origin === requestOrigin(req) || origin === publicOrigin() ||
+    origin === 'http://' + host || origin === 'https://' + host;
 }
 function checkCsrf(req, auth) {
   const cookie = parseCookies(req).hacko_csrf || '';
@@ -1031,14 +1094,16 @@ function startSession(req, user, opts) {
   }
   user.lastSeen = Date.now();
   saveDb();
+  const secure = secureCookieSuffix(req);
   const cookies = [
     'hacko_session=' + token + '; HttpOnly; Path=/; SameSite=Lax; Max-Age=' +
-      seconds,
-    'hacko_csrf=' + csrf + '; Path=/; SameSite=Lax; Max-Age=' + seconds,
+      seconds + secure,
+    'hacko_csrf=' + csrf + '; Path=/; SameSite=Lax; Max-Age=' + seconds +
+      secure,
     'hacko_acct_' + user.id + '=' + token +
-      '; HttpOnly; Path=/; SameSite=Lax; Max-Age=' + seconds,
+      '; HttpOnly; Path=/; SameSite=Lax; Max-Age=' + seconds + secure,
     'hacko_csrf_' + user.id + '=' + csrf +
-      '; Path=/; SameSite=Lax; Max-Age=' + seconds
+      '; Path=/; SameSite=Lax; Max-Age=' + seconds + secure
   ];
   cookies.sessionExpires = expires;
   cookies.expires = expires;
@@ -1144,6 +1209,7 @@ const STATIC_FILES = {
   '/js/modals.js': ['js/modals.js', 'text/javascript; charset=utf-8'],
   '/js/search.js': ['js/search.js', 'text/javascript; charset=utf-8'],
   '/js/app.js': ['js/app.js', 'text/javascript; charset=utf-8'],
+  '/js/auth.js': ['js/auth.js', 'text/javascript; charset=utf-8'],
   '/js/panels.js': ['js/panels.js', 'text/javascript; charset=utf-8'],
   '/js/settings.js': ['js/settings.js', 'text/javascript; charset=utf-8'],
   '/js/call.js': ['js/call.js', 'text/javascript; charset=utf-8'],
@@ -1167,11 +1233,15 @@ const STATIC_FILES = {
   '/js/memory.js': ['js/memory.js', 'text/javascript; charset=utf-8'],
   '/css/memory.css': ['css/memory.css', 'text/css; charset=utf-8']
 };
-function serveStatic(req, res, urlPath) {
+// Static files: gzip text, cache versioned js/css for a year,
+// never cache the page or the service worker. File bytes and their
+// gzip form are kept in memory until the file changes on disk.
+const staticCache = new Map();
+function serveStatic(req, res, urlPath, urlSearch) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     return sendError(res, 405, 'Method not allowed.');
   }
-  const entry = STATIC_FILES[urlPath];
+  let entry = STATIC_FILES[urlPath];
   if (!entry) {
     if (urlPath.includes('..') || urlPath.includes('\\')) {
       audit('traversal_blocked', 'ip=' + req.socket.remoteAddress);
@@ -1179,25 +1249,59 @@ function serveStatic(req, res, urlPath) {
     }
     return sendError(res, 404, 'Not found.');
   }
-  fs.readFile(path.join(PUBLIC_DIR, entry[0]), (err, data) => {
-    if (err) {
-      const fallback = staticFallback(urlPath);
-      if (!fallback) return sendError(res, 404, 'Not found.');
-      data = Buffer.from(fallback.body, 'utf8');
-      entry = [entry[0], fallback.type];
+  const filePath = path.join(PUBLIC_DIR, entry[0]);
+  fs.stat(filePath, (statErr, stat) => {
+    const cached = staticCache.get(urlPath);
+    if (!statErr && cached && cached.mtimeMs === stat.mtimeMs &&
+        cached.size === stat.size) {
+      return sendStatic(req, res, entry, urlSearch, cached.data, cached.gz);
     }
-    const headers = Object.assign(
-      { 'Content-Type': entry[1], 'Cache-Control': 'no-cache' },
-      SECURITY_HEADERS);
-    if (entry[0] === 'index.html' &&
-        !/^[a-f0-9]{64}$/.test(parseCookies(req).hacko_csrf || '')) {
-      headers['Set-Cookie'] = 'hacko_csrf=' +
-        crypto.randomBytes(32).toString('hex') +
-        '; Path=/; SameSite=Lax; Max-Age=' + (60 * 60 * 24 * 7);
-    }
-    res.writeHead(200, headers);
-    res.end(req.method === 'HEAD' ? undefined : data);
+    fs.readFile(filePath, (err, data) => {
+      if (err) {
+        const fallback = staticFallback(urlPath);
+        if (!fallback) return sendError(res, 404, 'Not found.');
+        data = Buffer.from(fallback.body, 'utf8');
+        entry = [entry[0], fallback.type];
+        return sendStatic(req, res, entry, urlSearch, data, null);
+      }
+      let gz = null;
+      if (data.length > 512 && /^(text\/|application\/(manifest\+)?json|image\/svg)/.test(entry[1])) {
+        try { gz = zlib.gzipSync(data, { level: 6 }); } catch (e) { gz = null; }
+      }
+      if (!statErr) {
+        staticCache.set(urlPath,
+          { mtimeMs: stat.mtimeMs, size: stat.size, data, gz });
+      }
+      sendStatic(req, res, entry, urlSearch, data, gz);
+    });
   });
+}
+function sendStatic(req, res, entry, urlSearch, data, gz) {
+  const versioned = /[?&]v=/.test(urlSearch || '') &&
+    /\.(js|css)$/.test(entry[0]);
+  const headers = Object.assign({
+    'Content-Type': entry[1],
+    'Cache-Control': versioned
+      ? 'public, max-age=31536000, immutable' : 'no-cache',
+    Vary: 'Accept-Encoding'
+  }, SECURITY_HEADERS);
+  if (entry[0] === 'index.html' &&
+      !/^[a-f0-9]{64}$/.test(parseCookies(req).hacko_csrf || '')) {
+    headers['Set-Cookie'] = 'hacko_csrf=' +
+      crypto.randomBytes(32).toString('hex') +
+      '; Path=/; SameSite=Lax; Max-Age=' + (60 * 60 * 24 * 7) +
+      secureCookieSuffix(req);
+  }
+  const accept = String(req.headers['accept-encoding'] || '');
+  if (gz && /(^|[,\s])gzip([,\s;]|$)/.test(accept)) {
+    headers['Content-Encoding'] = 'gzip';
+    headers['Content-Length'] = gz.length;
+    res.writeHead(200, headers);
+    return res.end(req.method === 'HEAD' ? undefined : gz);
+  }
+  headers['Content-Length'] = data.length;
+  res.writeHead(200, headers);
+  res.end(req.method === 'HEAD' ? undefined : data);
 }
 // Uploads.
 const UPLOAD_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'pdf', 'txt', 'md',
@@ -3092,10 +3196,10 @@ function scimSend(res, status, body) {
 // admin; the client secret stays encrypted at rest in extras_kv.
 function oidcRedirectUri(req, cfg) {
   if (cfg.redirectUri) return cfg.redirectUri;
-  const proto = String(req.headers['x-forwarded-proto'] || 'http')
-    .split(',')[0].trim() || 'http';
-  const host = req.headers.host || 'localhost';
-  return proto + '://' + host + '/api/auth/oidc/callback';
+  // The callback must be on the origin the browser actually used, so
+  // the state cookie set at start is sent back. That origin is not
+  // always HACKO_PUBLIC_URL: a tunnel URL changes between runs.
+  return requestOrigin(req) + '/api/auth/oidc/callback';
 }
 function oidcFail(res, message) {
   res.writeHead(302, Object.assign({
@@ -3103,6 +3207,13 @@ function oidcFail(res, message) {
     'Cache-Control': 'no-store'
   }, SECURITY_HEADERS));
   return res.end();
+}
+// Browser navigations get the plain message on the login page.
+// API callers keep the status code and JSON.
+function oidcFailStatus(req, res, status, message) {
+  if (String(req.headers.accept || '').includes('text/html'))
+    return oidcFail(res, message);
+  return sendError(res, status, message);
 }
 function oidcEndpointOk(value, issuer) {
   try {
@@ -3149,15 +3260,7 @@ function oidcMode(cfg) {
   return 'off';
 }
 function oauthIssuer(req) {
-  const fromEnv = process.env.HACKO_PUBLIC_URL ||
-    process.env.HACKO_ISSUER_URL || '';
-  if (fromEnv) return String(fromEnv).replace(/\/+$/, '');
-  let proto = String(req.headers['x-forwarded-proto'] || '')
-    .split(',')[0].trim();
-  if (proto !== 'https' && proto !== 'http')
-    proto = process.env.COOKIE_SECURE === '1' ? 'https' : 'http';
-  const host = req.headers.host || 'localhost:3000';
-  return proto + '://' + host;
+  return publicOrigin() || requestOrigin(req);
 }
 function oauthEscape(value) {
   return String(value == null ? '' : value)
@@ -3306,12 +3409,13 @@ function oauthIssueTokens(issuer, client, user, scopes, nonce, authTime,
     crypto.randomBytes(32).toString('base64url');
   const familyId = family || crypto.randomBytes(16).toString('hex');
   setExtra('oauthaccess:' + sha256Hex(accessToken), {
-    clientId: client.clientId, userId: user.id, scopes,
+    clientId: client.clientId, userId: user.id, scopes, issuer,
     expires: Date.now() + 3600 * 1000, family: familyId,
     revoked: false, created: Date.now()
   });
   setExtra('oauthrefresh:' + sha256Hex(refreshToken), {
-    clientId: client.clientId, userId: user.id, scopes, nonce: nonce || '',
+    clientId: client.clientId, userId: user.id, scopes, issuer,
+    nonce: nonce || '',
     authTime: authTime || nowSec, family: familyId,
     expires: Date.now() + 30 * 24 * 3600 * 1000,
     used: false, revoked: false, created: Date.now()
@@ -3357,8 +3461,10 @@ function oauthExchangeCode(issuer, client, code, verifier, redirectUri) {
   if (!user || user.bot || user.banned) return { ok: false };
   return {
     ok: true,
-    tokens: oauthIssueTokens(issuer, client, user, record.scopes,
-      record.nonce, record.authTime, '')
+    // Issuer from authorize time, so a token call that arrives on a
+    // different host still gets the iss discovery promised.
+    tokens: oauthIssueTokens(record.issuer || issuer, client, user,
+      record.scopes, record.nonce, record.authTime, '')
   };
 }
 function oauthClientAuth(req, form) {
@@ -3423,6 +3529,7 @@ function oauthHtml(res, status, title, body, extraHeaders) {
     'padding:20px}main{background:#fff;border:1px solid #d4d4d8;' +
     'border-radius:8px;max-width:420px;width:100%;padding:28px}' +
     'h1{font-size:24px;margin:0 0 8px}p{color:#52525b;line-height:1.45}' +
+    'a{color:inherit}' +
     'label{display:block;font-weight:bold;margin:14px 0 6px}' +
     'input{width:100%;padding:10px;border:1px solid #a1a1aa;' +
     'border-radius:6px;font-size:16px}.row{display:flex;gap:10px;' +
@@ -3452,12 +3559,17 @@ function oauthHtml(res, status, title, body, extraHeaders) {
   }, extraHeaders || {}));
   return res.end(html);
 }
+function oauthErrorPage(res, status, title, message) {
+  return oauthHtml(res, status, title,
+    '<h1>' + oauthEscape(title) + '</h1><p class="error">' +
+    oauthEscape(message) + '</p><p><a href="/">Back to log in</a></p>');
+}
 function oauthCsrfCookie(req, headers) {
   let csrf = parseCookies(req).hacko_csrf || '';
   if (!/^[a-f0-9]{64}$/.test(csrf)) {
     csrf = crypto.randomBytes(32).toString('hex');
     headers['Set-Cookie'] = 'hacko_csrf=' + csrf +
-      '; Path=/; SameSite=Lax; Max-Age=600';
+      '; Path=/; SameSite=Lax; Max-Age=600' + secureCookieSuffix(req);
   }
   return csrf;
 }
@@ -3516,7 +3628,8 @@ function oauthLoginPage(req, res, params, client, error, status) {
     '<label>Password<input name="password" type="password" ' +
     'autocomplete="new-password" required></label>' +
     '<div class="row"><button class="secondary" type="submit">' +
-    'Create account</button></div></form>', headers);
+    'Create account</button></div></form>' +
+    '<p><a href="/">Back to log in</a></p>', headers);
 }
 function oauthConsentPage(req, res, params, client, user) {
   const headers = {};
@@ -3554,7 +3667,7 @@ function oauthRedirectWith(uri, fields) {
 function oauthIssueCode(req, res, params, client, user, cookies) {
   const code = 'hacko_code_' + crypto.randomBytes(32).toString('base64url');
   setExtra('oauthcode:' + sha256Hex(code), {
-    clientId: client.clientId, userId: user.id,
+    clientId: client.clientId, userId: user.id, issuer: oauthIssuer(req),
     redirectUri: params.redirect_uri,
     scopes: params.scope.split(/\s+/).filter(Boolean),
     nonce: params.nonce || '', challenge: params.code_challenge,
@@ -3563,7 +3676,7 @@ function oauthIssueCode(req, res, params, client, user, cookies) {
     created: Date.now()
   });
   saveDb();
-  audit('oauth_code_issued', 'ip=' + (req.socket.remoteAddress || '') +
+  audit('oauth_code_issued', 'ip=' + clientIp(req) +
     ' user=' + user.username + ' client=' + client.clientId);
   const fields = { code };
   if (params.state) fields.state = params.state;
@@ -3576,7 +3689,8 @@ function oauthValidateAuthorize(req, params) {
   if (!client || client.disabled)
     return { error: 'Client is not valid.', status: 400 };
   const allowed = client.builtin
-    ? [issuer + '/api/auth/oidc/callback']
+    ? [issuer + '/api/auth/oidc/callback',
+       requestOrigin(req) + '/api/auth/oidc/callback']
     : (client.redirectUris || []);
   if (!params.redirect_uri || !allowed.includes(params.redirect_uri))
     return { error: 'Redirect URI is not valid.', status: 400 };
@@ -3604,11 +3718,9 @@ function oauthValidateAuthorize(req, params) {
   return { client, scopes };
 }
 function oauthAuthorizeError(res, params, check) {
-  if (!check.client) {
-    return oauthHtml(res, check.status || 400, 'Sign in failed',
-      '<h1>Sign in failed</h1><p class="error">' +
-      oauthEscape(check.error) + '</p>');
-  }
+  if (!check.client)
+    return oauthErrorPage(res, check.status || 400, 'Sign in failed',
+      check.error);
   const fields = {
     error: check.oauthError, error_description: check.description
   };
@@ -3616,7 +3728,7 @@ function oauthAuthorizeError(res, params, check) {
   return oauthRedirect(res, oauthRedirectWith(params.redirect_uri, fields));
 }
 function oauthFormAuthenticate(req, form) {
-  const ip = req.socket.remoteAddress || '';
+  const ip = clientIp(req);
   const username = String(form.username || '').trim().toLowerCase();
   const password = String(form.password || '');
   if (form.action === 'signup') {
@@ -3677,7 +3789,7 @@ function oauthFormAuthenticate(req, form) {
 }
 async function handleOAuthProvider(req, res, url) {
   const route = url.pathname;
-  const ip = req.socket.remoteAddress || '';
+  const ip = clientIp(req);
   const issuer = oauthIssuer(req);
   oauthEnsureProvider();
   oauthCleanup();
@@ -3768,9 +3880,8 @@ async function handleOAuthProvider(req, res, url) {
         return oauthAuthorizeError(res, params, check);
       if (!oauthCheckFormCsrf(req, form)) {
         audit('oauth_csrf_rejected', 'ip=' + ip);
-        return oauthHtml(res, 403, 'Sign in failed',
-          '<h1>Sign in failed</h1><p class="error">Invalid security ' +
-          'token. Reload and try again.</p>');
+        return oauthErrorPage(res, 403, 'Sign in failed',
+          'Invalid security token. Reload and try again.');
       }
       if (form.action === 'login' || form.action === 'signup') {
         const result = oauthFormAuthenticate(req, form);
@@ -3828,8 +3939,8 @@ async function handleOAuthProvider(req, res, url) {
           ' client=' + check.client.clientId);
         return oauthIssueCode(req, res, params, check.client, auth.user);
       }
-      return oauthError(res, 400, 'invalid_request',
-        'Action is not valid.');
+      return oauthErrorPage(res, 400, 'Sign in failed',
+        'That sign in step is not valid. Try again.');
     }
     return oauthError(res, 405, 'invalid_request', 'Method not allowed.');
   }
@@ -3896,8 +4007,8 @@ async function handleOAuthProvider(req, res, url) {
           'Refresh token is not valid.');
       record.used = true;
       setExtra(key, record);
-      const tokens = oauthIssueTokens(issuer, client, user, scopes,
-        record.nonce, record.authTime, record.family);
+      const tokens = oauthIssueTokens(record.issuer || issuer, client,
+        user, scopes, record.nonce, record.authTime, record.family);
       audit('oauth_refresh_issued',
         'ip=' + ip + ' user=' + user.username +
         ' client=' + client.clientId);
@@ -3953,6 +4064,7 @@ async function handleOAuthProvider(req, res, url) {
         active: true, client_id: record.clientId, sub: record.userId,
         username: user ? user.username : '',
         scope: (record.scopes || []).join(' '),
+        iss: record.issuer || issuer,
         exp: Math.floor(record.expires / 1000),
         token_type: access ? 'Bearer' : 'refresh_token'
       });
@@ -3977,20 +4089,22 @@ async function handleOAuthProvider(req, res, url) {
     const auth = currentSession(req);
     let redirect = String(params.post_logout_redirect_uri || '');
     if (redirect) {
-      let ok = redirect === issuer || redirect === issuer + '/';
+      const origin = requestOrigin(req);
+      let ok = [issuer, issuer + '/', origin, origin + '/']
+        .includes(redirect);
       if (!ok) {
         for (const entry of listExtras('oauthclient:')) {
           const client = entry.value;
           const uris = client.builtin
-            ? [issuer + '/api/auth/oidc/callback']
+            ? [issuer + '/api/auth/oidc/callback',
+               origin + '/api/auth/oidc/callback']
             : (client.redirectUris || []);
           if (uris.includes(redirect)) { ok = true; break; }
         }
       }
       if (!ok)
-        return oauthHtml(res, 400, 'Sign out failed',
-          '<h1>Sign out failed</h1><p class="error">' +
-          'Redirect URI is not valid.</p>');
+        return oauthErrorPage(res, 400, 'Sign out failed',
+          'Redirect URI is not valid.');
       if (params.state) {
         const target = new URL(redirect);
         target.searchParams.set('state', params.state);
@@ -4015,9 +4129,8 @@ async function handleOAuthProvider(req, res, url) {
     if (req.method === 'POST' && !params.id_token_hint &&
         !oauthCheckFormCsrf(req, params)) {
       audit('oauth_csrf_rejected', 'ip=' + ip);
-      return oauthHtml(res, 403, 'Sign out failed',
-        '<h1>Sign out failed</h1><p class="error">Invalid security ' +
-        'token. Reload and try again.</p>');
+      return oauthErrorPage(res, 403, 'Sign out failed',
+        'Invalid security token. Reload and try again.');
     }
     if (params.refresh_token) {
       const record = getExtra(
@@ -4030,9 +4143,10 @@ async function handleOAuthProvider(req, res, url) {
       audit('oauth_end_session',
         'ip=' + ip + ' user=' + auth.user.username);
     }
+    const secure = secureCookieSuffix(req);
     return oauthRedirect(res, redirect || '/', [
-      'hacko_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0',
-      'hacko_csrf=; Path=/; SameSite=Lax; Max-Age=0'
+      'hacko_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0' + secure,
+      'hacko_csrf=; Path=/; SameSite=Lax; Max-Age=0' + secure
     ]);
   }
   return oauthError(res, 404, 'invalid_request', 'Not found.');
@@ -4278,11 +4392,13 @@ async function handleOidcPublic(req, res, url) {
     });
   }
   if (req.method !== 'GET')
-    return sendError(res, 405, 'Method not allowed.');
-  const ip = req.socket.remoteAddress || '';
+    return oidcFailStatus(req, res, 405, 'Method not allowed.');
+  const ip = clientIp(req);
   if (!rateAllow('oidc-ip:' + ip, 60, 600))
-    return sendError(res, 429, 'Too many attempts. Try again later.');
-  if (!enabled) return sendError(res, 404, 'SSO is not enabled.');
+    return oidcFailStatus(req, res, 429,
+      'Too many attempts. Try again later.');
+  if (!enabled)
+    return oidcFailStatus(req, res, 404, 'SSO is not enabled.');
   let discovery;
   try {
     if (builtin) {
@@ -4320,11 +4436,18 @@ async function handleOidcPublic(req, res, url) {
       code_challenge_method: 'S256'
     });
     const cookie = (name, value) => name + '=' + value +
-      '; Path=/api/auth/oidc; SameSite=Lax; HttpOnly; Max-Age=600';
+      '; Path=/api/auth/oidc; SameSite=Lax; HttpOnly; Max-Age=600' +
+      secureCookieSuffix(req);
     audit('oidc_start', 'ip=' + ip);
+    // Built-in provider is this same server. Stay on the origin the
+    // browser used so session and state cookies are sent, even when
+    // HACKO_PUBLIC_URL names a different (older tunnel) host.
+    const authorizeUrl = builtin
+      ? requestOrigin(req) + '/oauth/authorize'
+      : discovery.authorization_endpoint;
     res.writeHead(302, Object.assign({
-      Location: discovery.authorization_endpoint +
-        (discovery.authorization_endpoint.includes('?') ? '&' : '?') +
+      Location: authorizeUrl +
+        (authorizeUrl.includes('?') ? '&' : '?') +
         params.toString(),
       'Cache-Control': 'no-store',
       'Set-Cookie': [
@@ -4338,7 +4461,7 @@ async function handleOidcPublic(req, res, url) {
     return res.end();
   }
   if (route !== '/api/auth/oidc/callback')
-    return sendError(res, 404, 'Not found.');
+    return oidcFailStatus(req, res, 404, 'Not found.');
   const cookies = parseCookies(req);
   const code = url.searchParams.get('code') || '';
   const state = url.searchParams.get('state') || '';
@@ -4499,7 +4622,8 @@ async function handleOidcPublic(req, res, url) {
     'ip=' + ip + ' user=' + user.username);
   if (createdUser) broadcast('user_joined', { user: publicUser(user) });
   const clear = (name) => name +
-    '=; Path=/api/auth/oidc; SameSite=Lax; HttpOnly; Max-Age=0';
+    '=; Path=/api/auth/oidc; SameSite=Lax; HttpOnly; Max-Age=0' +
+    secureCookieSuffix(req);
   res.writeHead(302, Object.assign({
     Location: '/', 'Cache-Control': 'no-store',
     'Set-Cookie': sessionCookies.concat([
@@ -6152,11 +6276,12 @@ async function handlePublicAuth(req, res, url, method, route, parts) {
       account.user.lastSeen = Date.now();
       saveDb();
       audit('account_switch', 'ip=' + ip + ' user=' + account.user.username);
+      const secure = secureCookieSuffix(req);
       const cookies = [
         'hacko_session=' + account.token +
-          '; HttpOnly; Path=/; SameSite=Lax; Max-Age=' + seconds,
+          '; HttpOnly; Path=/; SameSite=Lax; Max-Age=' + seconds + secure,
         'hacko_csrf=' + account.csrf +
-          '; Path=/; SameSite=Lax; Max-Age=' + seconds
+          '; Path=/; SameSite=Lax; Max-Age=' + seconds + secure
       ];
       const out = stateFor(account.user);
       out.sessionExpires = account.session.expires || 0;
@@ -8533,9 +8658,10 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, stateFor(user), {
         'Set-Cookie': [
           'hacko_csrf=' + csrf + '; Path=/; SameSite=Lax; Max-Age=' +
-            SESSION_SECONDS,
+            SESSION_SECONDS + secureCookieSuffix(req),
           'hacko_csrf_' + user.id + '=' + csrf +
-            '; Path=/; SameSite=Lax; Max-Age=' + SESSION_SECONDS
+            '; Path=/; SameSite=Lax; Max-Age=' + SESSION_SECONDS +
+            secureCookieSuffix(req)
         ]
       });
     }
@@ -10741,12 +10867,33 @@ async function handleApi(req, res, url) {
   if (route === '/api/call/config' && method === 'GET') {
     const iceServers = [{ urls: [process.env.STUN_URL ||
       'stun:stun.l.google.com:19302'] }];
-    if (process.env.TURN_URL) {
-      const turn = { urls: [process.env.TURN_URL] };
-      if (process.env.TURN_USERNAME) turn.username = process.env.TURN_USERNAME;
-      if (process.env.TURN_CREDENTIAL)
-        turn.credential = process.env.TURN_CREDENTIAL;
-      iceServers.push(turn);
+    const turnUrl = process.env.HACKO_TURN_URL || process.env.TURN_URL;
+    if (turnUrl) {
+      const secret = process.env.HACKO_TURN_SECRET ||
+        process.env.TURN_SECRET;
+      if (secret) {
+        // Time limited credentials for hacko-turn or coturn
+        // use-auth-secret. The secret itself never leaves the server.
+        let ttl = 3600;
+        const want = Number(process.env.HACKO_TURN_TTL);
+        if (want >= 60 && want <= 86400) ttl = Math.floor(want);
+        const username = Math.floor(Date.now() / 1000) + ttl + ':' +
+          String(user.id).replace(/[: ]/g, '-');
+        const credential = crypto.createHmac('sha1', secret)
+          .update(username).digest('base64');
+        const base = String(turnUrl).split('?')[0];
+        const urls = base.startsWith('turn:')
+          ? [base + '?transport=udp', base + '?transport=tcp']
+          : [turnUrl];
+        iceServers.push({ urls, username, credential });
+      } else {
+        const turn = { urls: [turnUrl] };
+        if (process.env.TURN_USERNAME)
+          turn.username = process.env.TURN_USERNAME;
+        if (process.env.TURN_CREDENTIAL)
+          turn.credential = process.env.TURN_CREDENTIAL;
+        iceServers.push(turn);
+      }
     }
     return sendJson(res, 200, { iceServers });
   }
@@ -10921,7 +11068,7 @@ const server = http.createServer(async (req, res) => {
       await handleScim(req, res, url,
         url.pathname.slice('/scim/v2'.length) || '/');
     } else {
-      serveStatic(req, res, url.pathname);
+      serveStatic(req, res, url.pathname, url.search);
     }
   } catch (err) {
     if (!res.headersSent) {

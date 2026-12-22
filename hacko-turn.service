@@ -1,0 +1,23 @@
+[Unit]
+Description=Hacko TURN server
+After=network.target
+
+[Service]
+Type=simple
+User=hacko
+WorkingDirectory=/opt/hacko
+# Shared with hacko.service. Needs HACKO_TURN_SECRET and
+# HACKO_TURN_EXTERNAL_IP in this file. See SERVER.md.
+EnvironmentFile=-/opt/hacko/hacko.env
+Environment=HACKO_TURN_PORT=3478
+Environment=HACKO_TURN_RELAY_MIN=49152
+Environment=HACKO_TURN_RELAY_MAX=49451
+ExecStart=/opt/hacko/hacko-turn
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

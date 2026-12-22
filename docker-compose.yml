@@ -1,6 +1,8 @@
 services:
   hacko:
-    build: .
+    build:
+      context: .
+      target: hacko
     container_name: hacko
     restart: unless-stopped
     ports:
@@ -10,8 +12,33 @@ services:
       DATA_FILE: /app/data/hacko.db
       UPLOAD_DIR: /app/data/uploads
       # HACKO_ENCRYPTION_KEY: set a 64 hex char key, see SERVER.md
+      # TURN for calls. Same secret as the turn service below.
+      HACKO_TURN_URL: ${HACKO_TURN_URL:-}
+      HACKO_TURN_SECRET: ${HACKO_TURN_SECRET:-}
     volumes:
       - hacko-data:/app/data
+
+  # Custom TURN server for calls. Off unless you ask for it:
+  #   HACKO_TURN_SECRET=... TURN_PUBLIC_IP=... \
+  #   HACKO_TURN_URL=turn:your-domain:3478 \
+  #   docker compose --profile turn up -d
+  # Host networking so relay UDP ports are real host ports. Linux only.
+  # Open 3478 udp/tcp and 49152-49451 udp in the firewall.
+  turn:
+    profiles: ["turn"]
+    build:
+      context: .
+      target: turn
+    container_name: hacko-turn
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      HACKO_TURN_SECRET: ${HACKO_TURN_SECRET:-}
+      HACKO_TURN_EXTERNAL_IP: ${TURN_PUBLIC_IP:-}
+      HACKO_TURN_PORT: 3478
+      HACKO_TURN_RELAY_MIN: 49152
+      HACKO_TURN_RELAY_MAX: 49451
+      HACKO_TURN_REALM: ${HACKO_TURN_REALM:-hacko}
 
 volumes:
   hacko-data:
