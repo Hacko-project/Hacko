@@ -20,11 +20,23 @@ if [ ! -x ./cloudflared ]; then
 fi
 
 echo "Starting tunnel. Your public URL prints below."
-set +e
-timeout 45 ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000
-CODE=$?
-set -e
-if [ "$CODE" = "124" ]; then
-  echo "Cloudflare tunnel timed out. Trying backup tunnel."
+./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000 > tunnel.log 2>&1 &
+TUNNEL_PID=$!
+URL=""
+for i in $(seq 1 45); do
+  URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -1 || true)
+  if [ -n "$URL" ]; then break; fi
+  if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then break; fi
+  sleep 1
+done
+cat tunnel.log
+if [ -n "$URL" ]; then
+  echo ""
+  echo "Hacko public URL: $URL"
+  echo ""
+  wait "$TUNNEL_PID"
+else
+  echo "Cloudflare tunnel did not start. Trying backup tunnel."
+  kill "$TUNNEL_PID" 2>/dev/null || true
   ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 80:127.0.0.1:3000 nokey@localhost.run
 fi
