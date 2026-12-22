@@ -8,3 +8,36 @@ data.json.tmp.*
 hacko-turn
 .hacko-turn-secret
 .env
+
+# Local databases and chat-history data
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.sqlitedb
+
+# Database keys and encryption secrets
+*.db.key
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Chat histories, caches, and exported transcripts
+chat-history/
+chat_histories/
+chathistory/
+chat-history*
+*chat-history*
+*chat_history*
+*.chat-history
+*.chatlog
+
+# Environment and secret files (keep an example template)
+.env
+.env.*
+!.env.example
