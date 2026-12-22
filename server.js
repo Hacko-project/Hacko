@@ -933,7 +933,7 @@ function checkCsrf(req, auth) {
 const SECURITY_HEADERS = {
   'Content-Security-Policy':
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
-    "connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; " +
+    "connect-src 'self'; media-src 'self' blob:; font-src 'self'; object-src 'none'; base-uri 'none'; " +
     "form-action 'self'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -941,7 +941,7 @@ const SECURITY_HEADERS = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Resource-Policy': 'same-origin',
   'X-Permitted-Cross-Domain-Policies': 'none',
-  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()'
+  'Permissions-Policy': 'camera=(self), microphone=(self), display-capture=(self), autoplay=(self), geolocation=(), payment=()'
 };
 function sendJson(res, status, obj, extraHeaders) {
   res.writeHead(status, Object.assign(
@@ -7602,24 +7602,38 @@ async function handleApi(req, res, url) {
     const room = String(body.room || '');
     const target = findUser(body.toUserId) || targetUser(body);
     if (!target || target.bot || target.id === user.id) {
-      // Huddle style signals can go to the whole room with no target.
-      if (room && !dmParts(room) && canAccessRoom(user, room) &&
-          isJoined(user, room)) {
-        if (JSON.stringify(body.data || null).length > 16000)
+      // Room-scoped signals (raise hand, reaction, call chat) have no
+      // single target. Relay to the other room members only.
+      const roomKinds = ['raise-hand', 'call-reaction', 'call-chat',
+        'huddle-join', 'huddle-leave'];
+      if (room && roomKinds.includes(kind) && isJoined(user, room)) {
+        if (JSON.stringify(body.data || null).length > 64000)
           return sendError(res, 400, 'Call signal is too large.');
-        broadcastToRoom('call_signal', {
+        let audience;
+        const parts = dmParts(room);
+        if (parts) audience = parts.filter(id => id !== user.id);
+        else {
+          const channel = findChannel(room);
+          if (!channel) return sendError(res, 400, 'Channel not found.');
+          audience = effectiveMembers(channel)
+            .filter(id => id !== user.id);
+        }
+        broadcast('call_signal', {
           fromUserId: user.id, toUserId: null, room, kind, type: kind,
           signal: body.signal !== undefined ? body.signal : null,
           data: body.data !== undefined ? body.data : null
-        }, room);
+        }, audience);
         return sendJson(res, 200, { ok: true });
       }
       return sendError(res, 400, 'User not found.');
     }
+    if (room && room.startsWith('dm.') &&
+        room !== dmRoomId(user.id, target.id))
+      return sendError(res, 403, 'Not your call.');
     if (room && !room.startsWith('dm.') &&
-        (!canAccessRoom(user, room) || !canAccessRoom(target, room)))
+        (!isJoined(user, room) || !isJoined(target, room)))
       return sendError(res, 403, 'Not a member of that channel.');
-    if (JSON.stringify(body.data || null).length > 16000)
+    if (JSON.stringify(body.data || null).length > 64000)
       return sendError(res, 400, 'Call signal is too large.');
     broadcast('call_signal', {
       fromUserId: user.id, toUserId: target.id, room, kind,

@@ -193,7 +193,7 @@ async function main() {
     check('nosniff header', home.headers.get('x-content-type-options') === 'nosniff');
     check('frame deny header', home.headers.get('x-frame-options') === 'DENY');
     check('referrer policy header', home.headers.get('referrer-policy') === 'no-referrer');
-    check('permissions policy header', (home.headers.get('permissions-policy') || '').includes('camera=()'));
+    check('permissions policy header', (home.headers.get('permissions-policy') || '').includes('camera=(self)') && (home.headers.get('permissions-policy') || '').includes('microphone=(self)'));
 
     const noCsrf = makeClient();
     await noCsrf.call('GET', '/');

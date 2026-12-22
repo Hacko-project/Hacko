@@ -1415,13 +1415,13 @@ static std::vector<std::pair<std::string, std::string>> securityHeaders(
       {"Content-Security-Policy",
        cspOverride.empty()
            ? "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-             "connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; "
+             "connect-src 'self'; media-src 'self' blob:; font-src 'self'; object-src 'none'; base-uri 'none'; "
              "form-action 'self'; frame-ancestors 'none'"
            : cspOverride},
       {"X-Content-Type-Options", "nosniff"},
       {"X-Frame-Options", "DENY"},
       {"Referrer-Policy", "no-referrer"},
-      {"Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()"},
+      {"Permissions-Policy", "camera=(self), microphone=(self), display-capture=(self), autoplay=(self), geolocation=(), payment=()"},
       {"Cross-Origin-Opener-Policy", "same-origin"},
       {"Cross-Origin-Resource-Policy", "same-origin"},
       {"X-Permitted-Cross-Domain-Policies", "none"}};
@@ -8690,23 +8690,47 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     if (!kindOk) return featErr(out, 400, "Call signal is not valid.");
     const Json* data = body.find("data");
     std::string dataText = data ? jsonStringify(*data) : "null";
-    if (dataText.size() > 16000)
+    if (dataText.size() > 64000)
       return featErr(out, 400, "Call signal is too large.");
+    std::vector<std::string> only;
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
-      const User* target = findUserLocked(toUserId);
-      if (!target || target->bot || toUserId == user.id)
-        return featErr(out, 400, "User not found.");
-      // Group calls: both sides must be members of the channel.
-      // DM calls: room, if given, must be the DM between the two users.
-      if (!room.empty()) {
-        if (room.rfind("dm.", 0) == 0) {
-          if (room != dmRoomId(user.id, toUserId))
-            return featErr(out, 403, "Not your call.");
-        } else if (!isJoinedRoomLocked(user, room) ||
-                   !isJoinedRoomLocked(*target, room)) {
+      if (toUserId.empty()) {
+        // Room-scoped signals (raise hand, reaction, call chat) have no
+        // single target. Sender must be in the room; relay to the other
+        // members only, never outside a private channel.
+        bool roomKind = kind == "raise-hand" || kind == "call-reaction" ||
+                        kind == "call-chat" || kind == "huddle-join" ||
+                        kind == "huddle-leave";
+        if (!roomKind || room.empty())
+          return featErr(out, 400, "User not found.");
+        if (!isJoinedRoomLocked(user, room))
           return featErr(out, 403, "Not a member of that channel.");
+        if (room.rfind("dm.", 0) == 0) {
+          for (auto& id : dmAudience(room))
+            if (id != user.id) only.push_back(id);
+        } else {
+          const Channel* c = findChannelLocked(room);
+          if (!c) return featErr(out, 400, "Channel not found.");
+          for (auto& id : effectiveMembersLocked(*c))
+            if (id != user.id) only.push_back(id);
         }
+      } else {
+        const User* target = findUserLocked(toUserId);
+        if (!target || target->bot || toUserId == user.id)
+          return featErr(out, 400, "User not found.");
+        // Group calls: both sides must be members of the channel.
+        // DM calls: room, if given, must be the DM between the two users.
+        if (!room.empty()) {
+          if (room.rfind("dm.", 0) == 0) {
+            if (room != dmRoomId(user.id, toUserId))
+              return featErr(out, 403, "Not your call.");
+          } else if (!isJoinedRoomLocked(user, room) ||
+                     !isJoinedRoomLocked(*target, room)) {
+            return featErr(out, 403, "Not a member of that channel.");
+          }
+        }
+        only.push_back(toUserId);
       }
     }
     Json payload = Json::object();
@@ -8715,7 +8739,6 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     payload.set("kind", Json::string(kind));
     payload.set("room", Json::string(room));
     payload.set("data", data ? *data : Json());
-    std::vector<std::string> only{toUserId};
     broadcast("call_signal", payload, &only);
     out = jsonResponse(200, okJson);
     return true;

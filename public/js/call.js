@@ -245,6 +245,15 @@
       box.appendChild(actionButton('Decline', 'btn-danger', declineIncoming));
       return;
     }
+    var failedPeer = null;
+    call.peers.forEach(function (rec) {
+      if (rec.state === 'failed' && !failedPeer) failedPeer = rec;
+    });
+    if (failedPeer) {
+      box.appendChild(actionButton('Retry', 'btn-call-accept', function () {
+        retryPeer(failedPeer);
+      }));
+    }
     box.appendChild(actionButton(call.muted ? 'Unmute' : 'Mute', 'btn-secondary',
       toggleMute));
     box.appendChild(actionButton(call.cameraOn ? 'Camera off' : 'Camera on',
@@ -276,7 +285,8 @@
     var parts = rec.tile;
     parts.name.textContent = rec.name;
     parts.note.textContent = rec.screen ? 'screen'
-      : (rec.state === 'ringing' ? 'ringing'
+      : (rec.state === 'failed' ? 'failed to connect'
+        : rec.state === 'ringing' ? 'ringing'
         : rec.state === 'declined' ? (rec.busy ? 'busy' : 'declined')
           : rec.state === 'no-answer' ? 'no answer'
             : rec.state === 'connecting' ? 'connecting'
@@ -298,7 +308,7 @@
     if (call.mode === 'dm') {
       var rec = call.peers.values().next().value;
       if (call.phase === 'outgoing') setStatus('Calling...');
-      else if (rec && rec.state === 'connected') setStatus('On call');
+      else if (rec && rec.state === 'connected') setStatus('Connected');
       else setStatus('Connecting...');
       return;
     }
@@ -309,7 +319,12 @@
     var joined = 1 + call.peers.size;
     var ringing = 0;
     call.ringing.forEach(function () { ringing += 1; });
-    var text = joined + (joined === 1 ? ' person' : ' people');
+    var anyConnected = false;
+    call.peers.forEach(function (rec) {
+      if (rec.state === 'connected') anyConnected = true;
+    });
+    var text = (anyConnected ? 'Connected - ' : 'Connecting... - ') +
+      joined + (joined === 1 ? ' person' : ' people');
     if (ringing) text += ' - ringing ' + ringing;
     if (call.peers.size === 0 && !ringing) text = 'Waiting for people to join';
     setStatus(text);
@@ -463,7 +478,9 @@
     if (!call || rec.makingOffer || pc.signalingState !== 'stable') return;
     try {
       rec.makingOffer = true;
-      var offer = await pc.createOffer();
+      var offer = await pc.createOffer(
+        rec.wantIceRestart ? { iceRestart: true } : undefined);
+      rec.wantIceRestart = false;
       if (pc.signalingState !== 'stable') return;
       await pc.setLocalDescription(offer);
       rec.offerSent = await signal(rec.id, 'offer',
@@ -529,13 +546,23 @@
       pc.onicecandidate = function (e) {
         if (e.candidate) {
           var json = e.candidate.toJSON ? e.candidate.toJSON() : e.candidate;
-          signal(id, 'ice', json, { quiet: true });
+          signal(id, 'ice', {
+            candidate: json.candidate, sdpMid: json.sdpMid,
+            sdpMLineIndex: json.sdpMLineIndex,
+            usernameFragment: json.usernameFragment
+          }, { quiet: true });
+        } else {
+          signal(id, 'ice', { candidate: null }, { quiet: true });
         }
       };
       pc.onnegotiationneeded = function () {
         if (rec.initiator || rec.established) negotiate(rec);
       };
       pc.onconnectionstatechange = function () { onPeerState(rec); };
+      pc.oniceconnectionstatechange = function () {
+        if (pc.iceConnectionState === 'failed' ||
+            pc.iceConnectionState === 'disconnected') onPeerState(rec);
+      };
       if (call.sharing) signal(id, 'screen-start', {}, { quiet: true });
       if (rec.queuedOffer) {
         var offer = rec.queuedOffer;
@@ -547,31 +574,79 @@
     })();
     return rec;
   }
+  function retryPeer(rec) {
+    if (!call || !rec.pc || call.peers.get(rec.id) !== rec) return;
+    rec.state = 'connecting';
+    rec.wantIceRestart = true;
+    setStatus('Connecting...');
+    refreshPeerTile(rec);
+    renderActions();
+    try { if (rec.pc.restartIce) rec.pc.restartIce(); } catch (e) {}
+    if (rec.initiator || rec.established) {
+      negotiate(rec);
+    } else {
+      // We never got an offer through. Ask them to offer again.
+      signal(rec.id, 'join', { huddle: !!call.huddle }, { quiet: true });
+    }
+  }
+  function markFailed(rec) {
+    rec.state = 'failed';
+    setStatus('Failed to connect. Check your connection, then Retry.');
+    refreshPeerTile(rec);
+    renderActions();
+  }
   function onPeerState(rec) {
     if (!call || !rec.pc) return;
     var stateName = rec.pc.connectionState;
-    if (stateName === 'connected') {
+    var iceState = rec.pc.iceConnectionState;
+    if (stateName === 'connected' || iceState === 'connected' ||
+        iceState === 'completed') {
       clearTimeout(rec.dropTimer);
       rec.state = 'connected';
       rec.established = true;
+      rec.iceRestarts = 0;
       if (call.phase === 'outgoing') call.phase = 'active';
       refreshPeerTile(rec);
       peopleStatus();
       renderActions();
-    } else if (stateName === 'disconnected') {
-      setStatus('Reconnecting...');
+    } else if (stateName === 'disconnected' || iceState === 'disconnected') {
+      if (rec.state === 'connected' || rec.state === 'connecting') {
+        setStatus('Reconnecting...');
+      }
       clearTimeout(rec.dropTimer);
       rec.dropTimer = setTimeout(function () {
-        if (rec.pc && rec.pc.connectionState === 'disconnected') dropPeer(rec, true);
-      }, 10000);
-    } else if (stateName === 'failed') {
-      if (rec.iceRestarts < 2 && rec.pc.restartIce) {
+        if (!call || !rec.pc) return;
+        if (rec.pc.connectionState === 'connected') return;
+        // Still down after a grace period: restart ICE once, then
+        // show Failed with a Retry button instead of dropping silently.
+        if (rec.iceRestarts < 1) {
+          rec.iceRestarts += 1;
+          retryPeer(rec);
+          rec.dropTimer = setTimeout(function () {
+            if (call && rec.pc && rec.pc.connectionState !== 'connected' &&
+                rec.state !== 'connected') markFailed(rec);
+          }, 10000);
+        } else {
+          markFailed(rec);
+        }
+      }, 5000);
+    } else if (stateName === 'failed' || iceState === 'failed') {
+      clearTimeout(rec.dropTimer);
+      if (rec.iceRestarts < 1) {
+        // One automatic ICE restart before asking the user.
         rec.iceRestarts += 1;
         setStatus('Reconnecting...');
-        try { rec.pc.restartIce(); } catch (e) { dropPeer(rec, true); }
+        rec.wantIceRestart = true;
+        try { if (rec.pc.restartIce) rec.pc.restartIce(); } catch (e) {}
         if (rec.initiator || rec.established) negotiate(rec);
+        rec.dropTimer = setTimeout(function () {
+          if (call && rec.pc && rec.state !== 'connected') markFailed(rec);
+        }, 8000);
+        // Show Failed + Retry straight away too, so there is always a
+        // clear next step if the automatic restart does not land.
+        markFailed(rec);
       } else {
-        dropPeer(rec, true);
+        markFailed(rec);
       }
     } else if (stateName === 'closed') {
       dropPeer(rec, false);
@@ -985,6 +1060,20 @@
       return;
     }
 
+    if (kind === 'raise-hand' || kind === 'call-reaction' ||
+        kind === 'call-chat') {
+      if (!call || (room && call.room !== room)) return;
+      var who = nameOf(fromId, payload.fromName);
+      if (kind === 'raise-hand') H.toast(who + ' raised their hand');
+      else if (kind === 'call-reaction')
+        H.toast(who + ' ' + (payload.emoji || ''));
+      else if (payload.text) H.toast(who + ': ' + payload.text);
+      var handPeer = call.peers.get(fromId);
+      if (handPeer && handPeer.tile && kind === 'raise-hand') {
+        handPeer.tile.note.textContent = 'hand raised';
+      }
+      return;
+    }
     // Everything below is about a call we are already part of.
     if (!call) return;
     if (callId && call.callId !== callId) return;
@@ -1008,7 +1097,9 @@
         return;
       }
       if (call.phase === 'outgoing') call.phase = 'active';
-      createPeer(fromId, true);
+      // Huddle joiners offer to us themselves. Offering back at the
+      // same time causes glare and failed negotiation, so wait.
+      createPeer(fromId, !(payload.huddle && call.huddle));
       return;
     }
     if (kind === 'decline') {
@@ -1055,7 +1146,12 @@
     }
     if (kind === 'ice') {
       var candidate = payload.candidate && typeof payload.candidate === 'object'
-        ? payload.candidate : payload;
+        ? payload.candidate
+        : (payload.candidate === null ? null : {
+            candidate: payload.candidate, sdpMid: payload.sdpMid,
+            sdpMLineIndex: payload.sdpMLineIndex,
+            usernameFragment: payload.usernameFragment
+          });
       var icePeer = call.peers.get(fromId);
       if (!icePeer) {
         // Arrived before the peer exists. Queue it for createPeer.
