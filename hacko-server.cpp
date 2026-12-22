@@ -13511,6 +13511,216 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
   return false;
 }
 
+
+// ---- SQL viewer (admin only, read only) ----
+// Lists databases and tables and shows the first 50 rows of a table
+// exactly as stored, so encrypted fields stay encrypted on screen.
+// There is no SQL input: database and table names must match the
+// live list before they are quoted into a fixed SELECT, and every
+// other value is bound. Works on MySQL and SQLite. Caller does not
+// hold g_dbMutex; this takes it so a save cannot rewrite a table
+// halfway through a read.
+static std::string sqlViewQuote(const std::string& name) {
+  std::string out;
+  char q = g_useMysql ? '`' : '"';
+  out += q;
+  for (char c : name) {
+    if (c == q) out += q;
+    out += c;
+  }
+  out += q;
+  return out;
+}
+static std::string sqlViewCellText(const std::string& raw) {
+  std::string text = raw;
+  if (text.size() > 300)
+    text = text.substr(0, 300) + "... (" +
+           std::to_string(raw.size()) + " chars)";
+  // Keep the JSON valid whatever is stored: drop control bytes and
+  // broken UTF-8 sequences.
+  std::string clean;
+  for (size_t i = 0; i < text.size();) {
+    unsigned char c = static_cast<unsigned char>(text[i]);
+    if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') { i++; continue; }
+    if (c < 0x80) { clean += text[i]; i++; continue; }
+    size_t extra = (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2
+                   : (c & 0xF8) == 0xF0 ? 3 : 0;
+    bool ok = extra > 0 && i + extra < text.size();
+    for (size_t j = 1; ok && j <= extra; j++)
+      ok = (static_cast<unsigned char>(text[i + j]) & 0xC0) == 0x80;
+    if (!ok) { clean += '?'; i++; continue; }
+    clean.append(text, i, extra + 1);
+    i += extra + 1;
+  }
+  return clean;
+}
+static std::string sqlViewCurrentDb() {
+  if (g_useMysql) {
+    size_t slash = g_mysqlDesc.rfind('/');
+    return slash == std::string::npos ? g_mysqlDesc
+                                      : g_mysqlDesc.substr(slash + 1);
+  }
+  size_t slash = g_dbPath.rfind('/');
+  return slash == std::string::npos ? g_dbPath
+                                    : g_dbPath.substr(slash + 1);
+}
+static std::vector<std::string> sqlViewDatabases() {
+  std::vector<std::string> out;
+  if (g_useMysql) {
+    Stmt st("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA "
+            "ORDER BY SCHEMA_NAME");
+    while (st.stepRow()) out.push_back(st.text(0));
+  } else {
+    out.push_back(sqlViewCurrentDb());
+  }
+  return out;
+}
+static std::vector<std::string> sqlViewTableNames(
+    const std::string& dbName) {
+  std::vector<std::string> out;
+  if (g_useMysql) {
+    Stmt st("SELECT TABLE_NAME FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA = ?1 AND TABLE_TYPE = ?2 "
+            "ORDER BY TABLE_NAME");
+    st.bind(1, dbName);
+    st.bind(2, "BASE TABLE");
+    while (st.stepRow()) out.push_back(st.text(0));
+  } else {
+    Stmt st("SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name");
+    while (st.stepRow()) out.push_back(st.text(0));
+  }
+  return out;
+}
+static long long sqlViewCount(const std::string& dbName,
+                              const std::string& table) {
+  std::string from = g_useMysql
+      ? sqlViewQuote(dbName) + "." + sqlViewQuote(table)
+      : sqlViewQuote(table);
+  Stmt st(("SELECT COUNT(*) FROM " + from).c_str());
+  if (!st.stepRow()) return -1;
+  return st.integer(0);
+}
+static bool handleSqlViewer(const User& user,
+                            const std::string& route,
+                            const std::string& method,
+                            const std::map<std::string, std::string>& query,
+                            Response& out) {
+  if (route != "/api/admin/sql" && route != "/api/admin/sql/table")
+    return false;
+  if (method != "GET") {
+    out = errorResponse(405, "Read only.");
+    return true;
+  }
+  if (!isAdminOrAbove(user)) {
+    out = errorResponse(403, "Admins only.");
+    return true;
+  }
+  std::lock_guard<std::mutex> lock(g_dbMutex);
+  std::vector<std::string> databases = sqlViewDatabases();
+  auto wanted = query.find("db");
+  std::string dbName = wanted == query.end() || wanted->second.empty()
+      ? sqlViewCurrentDb() : wanted->second;
+  bool knownDb = false;
+  for (auto& name : databases) if (name == dbName) knownDb = true;
+  if (!knownDb) {
+    out = errorResponse(404, "No such database.");
+    return true;
+  }
+  if (route == "/api/admin/sql") {
+    auditDetail("sql_view", "user=" + user.username + " db=" + dbName);
+    Json root = Json::object();
+    root.set("engine", Json::string(g_useMysql ? "MySQL" : "SQLite"));
+    root.set("database", Json::string(dbName));
+    Json dbs = Json::array();
+    for (auto& name : databases) dbs.arr.push_back(Json::string(name));
+    root.set("databases", dbs);
+    Json tables = Json::array();
+    for (auto& name : sqlViewTableNames(dbName)) {
+      Json t = Json::object();
+      t.set("name", Json::string(name));
+      long long rows = sqlViewCount(dbName, name);
+      t.set("rows", rows < 0 ? Json() : Json::number(
+          static_cast<double>(rows)));
+      tables.arr.push_back(t);
+    }
+    root.set("tables", tables);
+    out = jsonResponse(200, root);
+    return true;
+  }
+  auto wantedTable = query.find("name");
+  std::string table = wantedTable == query.end() ? "" : wantedTable->second;
+  bool knownTable = false;
+  for (auto& name : sqlViewTableNames(dbName))
+    if (name == table) knownTable = true;
+  if (!knownTable) {
+    out = errorResponse(404, "No such table.");
+    return true;
+  }
+  auditDetail("sql_view_table", "user=" + user.username + " db=" + dbName +
+                                    " table=" + table);
+  Json columns = Json::array();
+  std::vector<std::string> columnNames;
+  if (g_useMysql) {
+    Stmt st("SELECT COLUMN_NAME, COLUMN_TYPE FROM "
+            "information_schema.COLUMNS WHERE TABLE_SCHEMA = ?1 "
+            "AND TABLE_NAME = ?2 ORDER BY ORDINAL_POSITION");
+    st.bind(1, dbName);
+    st.bind(2, table);
+    while (st.stepRow()) {
+      Json c = Json::object();
+      c.set("name", Json::string(st.text(0)));
+      c.set("type", Json::string(st.text(1)));
+      columnNames.push_back(st.text(0));
+      columns.arr.push_back(c);
+    }
+  } else {
+    Stmt st(("PRAGMA table_info(" + sqlViewQuote(table) + ")").c_str());
+    while (st.stepRow()) {
+      Json c = Json::object();
+      c.set("name", Json::string(st.text(1)));
+      c.set("type", Json::string(st.text(2)));
+      columnNames.push_back(st.text(1));
+      columns.arr.push_back(c);
+    }
+  }
+  std::string from = g_useMysql
+      ? sqlViewQuote(dbName) + "." + sqlViewQuote(table)
+      : sqlViewQuote(table);
+  Json rows = Json::array();
+  {
+    Stmt st(("SELECT * FROM " + from + " LIMIT 50").c_str());
+    while (st.stepRow()) {
+      Json row = Json::array();
+      for (size_t col = 0; col < columnNames.size(); col++) {
+        bool isNull;
+        if (g_useMysql) {
+          isNull = st.rowAt_ == 0 || st.rowAt_ > st.rows_.size() ||
+                   col >= st.rows_[st.rowAt_ - 1].size() ||
+                   st.rows_[st.rowAt_ - 1][col].isNull;
+        } else {
+          isNull = !st.s ||
+                   sqlite3_column_type(st.s, static_cast<int>(col)) == 5;
+        }
+        row.arr.push_back(isNull
+            ? Json()
+            : Json::string(sqlViewCellText(
+                  st.text(static_cast<int>(col)))));
+      }
+      rows.arr.push_back(row);
+    }
+  }
+  Json root = Json::object();
+  root.set("database", Json::string(dbName));
+  root.set("table", Json::string(table));
+  root.set("columns", columns);
+  root.set("rows", rows);
+  long long total = sqlViewCount(dbName, table);
+  root.set("total", Json::number(static_cast<double>(total < 0 ? 0 : total)));
+  out = jsonResponse(200, root);
+  return true;
+}
+
 static Response handleApi(const Request& req) {
   const std::string& route = req.path;
   const std::string& method = req.method;
@@ -13590,6 +13800,11 @@ static Response handleApi(const Request& req) {
   Json okJson = Json::object();
   okJson.set("ok", Json::boolean(true));
 
+  {
+    Response sqlRes;
+    if (handleSqlViewer(user, route, method, query, sqlRes))
+      return sqlRes;
+  }
   {
     Response featureRes;
     if (handleFeatures(req, auth, route, method, parts, query, featureRes))
@@ -15011,7 +15226,11 @@ static Response handleStatic(const Request& req) {
       {"/sw.js", {"sw.js", "text/javascript; charset=utf-8"}},
       {"/icon.svg", {"icon.svg", "image/svg+xml"}},
       {"/js/memory.js", {"js/memory.js", "text/javascript; charset=utf-8"}},
-      {"/css/memory.css", {"css/memory.css", "text/css; charset=utf-8"}}};
+      {"/css/memory.css", {"css/memory.css", "text/css; charset=utf-8"}},
+      {"/sql", {"sql.html", "text/html; charset=utf-8"}},
+      {"/sql.html", {"sql.html", "text/html; charset=utf-8"}},
+      {"/js/sql.js", {"js/sql.js", "text/javascript; charset=utf-8"}},
+      {"/css/sql.css", {"css/sql.css", "text/css; charset=utf-8"}}};
   auto it = files.find(req.path);
   if (it == files.end()) {
     if (req.path.find("..") != std::string::npos ||

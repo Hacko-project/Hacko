@@ -42,6 +42,8 @@ int sqlite3_step(sqlite3_stmt* stmt);
 const unsigned char* sqlite3_column_text(sqlite3_stmt* stmt, int col);
 int64_t sqlite3_column_int64(sqlite3_stmt* stmt, int col);
 int sqlite3_column_type(sqlite3_stmt* stmt, int col);
+int sqlite3_column_count(sqlite3_stmt* stmt);
+const char* sqlite3_column_name(sqlite3_stmt* stmt, int col);
 int sqlite3_finalize(sqlite3_stmt* stmt);
 }
 

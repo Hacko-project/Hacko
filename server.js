@@ -1875,7 +1875,11 @@ const STATIC_FILES = {
   '/icons/icon.svg': ['icons/icon.svg', 'image/svg+xml'],
   '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
   '/js/memory.js': ['js/memory.js', 'text/javascript; charset=utf-8'],
-  '/css/memory.css': ['css/memory.css', 'text/css; charset=utf-8']
+  '/css/memory.css': ['css/memory.css', 'text/css; charset=utf-8'],
+  '/sql': ['sql.html', 'text/html; charset=utf-8'],
+  '/sql.html': ['sql.html', 'text/html; charset=utf-8'],
+  '/js/sql.js': ['js/sql.js', 'text/javascript; charset=utf-8'],
+  '/css/sql.css': ['css/sql.css', 'text/css; charset=utf-8']
 };
 // Static files: gzip text, cache versioned js/css for a year,
 // never cache the page or the service worker. File bytes and their
@@ -8645,6 +8649,149 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
   return false;
 }
 
+
+// ---- SQL viewer (admin only, read only) ----
+// Lists databases and tables and shows the first 50 rows of a table
+// exactly as stored, so encrypted fields stay encrypted on screen.
+// There is no SQL input: database and table names must match the
+// live list before they are quoted into a fixed SELECT, and every
+// other value is bound. Works on MySQL and SQLite.
+const SQL_VIEW_ROWS = 50;
+const SQL_VIEW_CELL = 300;
+function sqlViewCell(value) {
+  if (value === null || value === undefined) return null;
+  if (Buffer.isBuffer(value)) value = value.toString('utf8');
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'number' || typeof value === 'boolean')
+    return value;
+  const text = String(value);
+  return text.length > SQL_VIEW_CELL
+    ? text.slice(0, SQL_VIEW_CELL) + '... (' + text.length + ' chars)'
+    : text;
+}
+function sqlQuoteMysql(name) {
+  return '`' + String(name).replace(/`/g, '``') + '`';
+}
+function sqlQuoteSqlite(name) {
+  return '"' + String(name).replace(/"/g, '""') + '"';
+}
+function sqlViewDatabases() {
+  if (USE_MYSQL) {
+    return mysql.query(
+      'SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ' +
+      'ORDER BY SCHEMA_NAME').map(r => String(r[0]));
+  }
+  return [path.basename(DB_FILE)];
+}
+function sqlViewTableNames(dbName) {
+  if (USE_MYSQL) {
+    return mysql.query(
+      'SELECT TABLE_NAME FROM information_schema.TABLES ' +
+      'WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = ? ORDER BY TABLE_NAME',
+      [dbName, 'BASE TABLE']).map(r => String(r[0]));
+  }
+  return sql.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' " +
+    "AND name NOT LIKE 'sqlite_%' ORDER BY name").all()
+    .map(r => String(r.name));
+}
+function sqlViewTables(dbName) {
+  const names = sqlViewTableNames(dbName);
+  if (USE_MYSQL) {
+    return names.map(name => {
+      let rows = null;
+      try {
+        const counted = mysql.query('SELECT COUNT(*) FROM ' +
+          sqlQuoteMysql(dbName) + '.' + sqlQuoteMysql(name));
+        rows = Number(counted[0][0]);
+      } catch (e) {}
+      return { name, rows };
+    });
+  }
+  return names.map(name => {
+    let rows = null;
+    try {
+      rows = Number(sql.prepare('SELECT COUNT(*) AS n FROM ' +
+        sqlQuoteSqlite(name)).get().n);
+    } catch (e) {}
+    return { name, rows };
+  });
+}
+function sqlViewTable(dbName, table) {
+  if (USE_MYSQL) {
+    const columns = mysql.query(
+      'SELECT COLUMN_NAME, COLUMN_TYPE FROM ' +
+      'information_schema.COLUMNS WHERE TABLE_SCHEMA = ? ' +
+      'AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION',
+      [dbName, table]).map(r => ({ name: String(r[0]), type: String(r[1]) }));
+    const from = sqlQuoteMysql(dbName) + '.' + sqlQuoteMysql(table);
+    const total = Number(mysql.query(
+      'SELECT COUNT(*) FROM ' + from)[0][0]);
+    const rows = mysql.query(
+      'SELECT * FROM ' + from + ' LIMIT ' + SQL_VIEW_ROWS)
+      .map(row => row.map(sqlViewCell));
+    return { columns, rows, total };
+  }
+  const columns = sql.prepare(
+    'PRAGMA table_info(' + sqlQuoteSqlite(table) + ')').all()
+    .map(r => ({ name: String(r.name), type: String(r.type || '') }));
+  const total = Number(sql.prepare('SELECT COUNT(*) AS n FROM ' +
+    sqlQuoteSqlite(table)).get().n);
+  const rows = sql.prepare('SELECT * FROM ' + sqlQuoteSqlite(table) +
+    ' LIMIT ' + SQL_VIEW_ROWS).all()
+    .map(row => columns.map(c => sqlViewCell(row[c.name])));
+  return { columns, rows, total };
+}
+function handleSqlViewer(req, res, url, user, method, route) {
+  if (route !== '/api/admin/sql' && route !== '/api/admin/sql/table')
+    return false;
+  if (method !== 'GET') {
+    sendError(res, 405, 'Read only.');
+    return true;
+  }
+  if (!isAdmin(user)) {
+    sendError(res, 403, 'Admins only.');
+    return true;
+  }
+  try {
+    const databases = sqlViewDatabases();
+    const wanted = url.searchParams.get('db') || '';
+    const current = USE_MYSQL ? MYSQL_CONFIG.database
+      : path.basename(DB_FILE);
+    const dbName = wanted || current;
+    if (!databases.includes(dbName)) {
+      sendError(res, 404, 'No such database.');
+      return true;
+    }
+    if (route === '/api/admin/sql') {
+      audit('sql_view', 'user=' + user.username + ' db=' + dbName);
+      sendJson(res, 200, {
+        engine: USE_MYSQL ? 'MySQL' : 'SQLite',
+        database: dbName, databases,
+        tables: sqlViewTables(dbName)
+      });
+      return true;
+    }
+    const table = url.searchParams.get('name') || '';
+    const known = sqlViewTableNames(dbName);
+    if (!known.includes(table)) {
+      sendError(res, 404, 'No such table.');
+      return true;
+    }
+    audit('sql_view_table',
+      'user=' + user.username + ' db=' + dbName + ' table=' + table);
+    const view = sqlViewTable(dbName, table);
+    sendJson(res, 200, {
+      database: dbName, table,
+      columns: view.columns, rows: view.rows, total: view.total
+    });
+    return true;
+  } catch (e) {
+    sendError(res, 500, 'Could not read the database.');
+    return true;
+  }
+}
+
 async function handleApi(req, res, url) {
   const method = req.method;
   const route = url.pathname;
@@ -8807,6 +8954,8 @@ async function handleApi(req, res, url) {
     }
   }
 
+  if (handleSqlViewer(req, res, url, user, method, route))
+    return;
   if (await handleMemoryRoutes(req, res, url, user, method, route, parts))
     return;
   if (await handleOAuthAdmin(req, res, url, user, method, route, parts))

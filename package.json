@@ -16,7 +16,8 @@
     "test:call": "node test-call.js",
     "test:turn": "node test-turn.js",
     "test:mysql": "node test-mysql.js",
-    "test:mysql-node": "node test-mysql-node.js"
+    "test:mysql-node": "node test-mysql-node.js",
+    "test:sql": "node test-sql.js"
   },
   "version": "0.3.0"
 }

@@ -103,5 +103,10 @@ SQLite by default, zero setup. Set `HACKO_DB=mysql` plus
 MariaDB instead. Both the C++ server and the Node fallback support
 it, same tables and encryption either way, no npm packages needed.
 On Windows, `scripts\setup-windows-mysql.bat` does the whole setup
-and opens http://localhost:3000. Docker and phpMyAdmin setup is in
-SERVER.md.
+and opens http://localhost:3000 plus the SQL viewer. Docker and
+phpMyAdmin setup is in SERVER.md.
+
+To see the databases, log in as admin and open
+http://localhost:3000/sql. It lists databases and tables with row
+counts and shows the first 50 rows of a table as stored, so
+encrypted fields look like random text. Read only, admins only.

@@ -590,7 +590,9 @@ async function runFlow(label, mysqlEnv, mockState) {
     await stopServer(server);
     server = startServer(Object.assign({}, env,
       { HACKO_ENCRYPTION_KEY: NEW_KEY }));
-    check(label + ': restart with rotated key', await waitForServer(server));
+    const rotatedStarted = await waitForServer(server);
+    if (!rotatedStarted) console.log(server.log);
+    check(label + ': restart with rotated key', rotatedStarted);
     const relogin2 = makeClient();
     await relogin2.call('GET', '/');
     const login2 = await relogin2.call('POST', '/api/login',

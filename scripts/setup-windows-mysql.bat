@@ -178,8 +178,11 @@ rem ---- Start Hacko and open it ----
 echo Starting Hacko. Keep this window open while you use it.
 echo Press Ctrl+C in this window to stop Hacko.
 echo Hacko will open at http://localhost:3000
+echo SQL viewer: http://localhost:3000/sql
+echo Log in first with your admin account, then open the SQL page
+echo to see the databases and tables.
 echo.
-start /b cmd /c "timeout /t 3 >nul & start http://localhost:3000"
+start /b cmd /c "timeout /t 3 >nul & start http://localhost:3000 & timeout /t 2 >nul & start http://localhost:3000/sql"
 cd /d "!REPO_DIR!"
 node server.js
 echo.

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hacko SQL</title>
+<meta name="theme-color" content="#111111">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/css/sql.css?v=1">
+</head>
+<body>
+<header class="sql-head">
+  <a class="sql-back" href="/">Hacko</a>
+  <h1>SQL</h1>
+  <span id="sql-engine" class="sql-engine"></span>
+  <button type="button" id="sql-refresh">Refresh</button>
+</header>
+<p class="sql-note">Read only. Values are shown as stored, so encrypted
+fields look like random text. First 50 rows of a table.</p>
+<div id="sql-status" class="sql-status" role="status"></div>
+<main class="sql-main">
+  <section class="sql-side">
+    <h2>Databases</h2>
+    <div id="sql-databases" class="sql-list"></div>
+    <h2>Tables</h2>
+    <div id="sql-tables" class="sql-list"></div>
+  </section>
+  <section class="sql-view">
+    <h2 id="sql-table-title">Pick a table</h2>
+    <div id="sql-columns" class="sql-columns"></div>
+    <div class="sql-grid-wrap">
+      <table id="sql-grid" class="sql-grid"></table>
+    </div>
+  </section>
+</main>
+<script src="/js/sql.js?v=1"></script>
+</body>
+</html>

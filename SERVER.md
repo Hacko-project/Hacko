@@ -81,7 +81,9 @@ the MySQL service is running, then run
 path under Program Files, asks for the MySQL root password on that
 PC only, creates the `hacko` database and user, writes `.env`,
 clones or updates Hacko if needed, starts the Node server and opens
-http://localhost:3000. The root password is not saved. Run the same
+http://localhost:3000 and the SQL viewer at http://localhost:3000/sql.
+Log in with the admin account first, then the SQL page shows the
+databases and tables. The root password is not saved. Run the same
 file again to start Hacko later; it keeps the encryption key and
 database password already in `.env`.
 
@@ -117,7 +119,14 @@ Hacko runs on http://localhost:3000, data lives in MariaDB in the
 `hacko-mysql-data` volume. Back up `.env` somewhere safe. Losing
 the encryption key loses the encrypted data.
 
-To look at the database in a browser with phpMyAdmin:
+Hacko has a built in SQL viewer: log in as admin and open
+http://localhost:3000/sql. It lists databases and tables with row
+counts and shows columns plus the first 50 rows of a table, values
+exactly as stored, so encrypted columns look like random text. It
+is read only and admins only, with no SQL input box. It works on
+MySQL and SQLite, on both servers.
+
+To look at the database in a browser with phpMyAdmin instead:
 
 ```
 docker compose --profile phpmyadmin up -d phpmyadmin mysql
