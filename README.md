@@ -109,4 +109,6 @@ phpMyAdmin setup is in SERVER.md.
 To see the databases, log in as admin and open
 http://localhost:3000/sql. It lists databases and tables with row
 counts and shows the first 50 rows of a table as stored, so
-encrypted fields look like random text. Read only, admins only.
+encrypted fields look like random text. Password hashes, salts,
+token hashes and other credential values are hidden. Read only,
+admins only.

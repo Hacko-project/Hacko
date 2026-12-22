@@ -13514,12 +13514,17 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
 
 // ---- SQL viewer (admin only, read only) ----
 // Lists databases and tables and shows the first 50 rows of a table
-// exactly as stored, so encrypted fields stay encrypted on screen.
-// There is no SQL input: database and table names must match the
-// live list before they are quoted into a fixed SELECT, and every
-// other value is bound. Works on MySQL and SQLite. Caller does not
-// hold g_dbMutex; this takes it so a save cannot rewrite a table
-// halfway through a read.
+// as stored, so encrypted fields stay encrypted on screen, except
+// credential columns (password hashes, salts, session/API/webhook
+// token hashes, TOTP and SSO secrets, keys and the like), whose
+// values are replaced server-side with [hidden] so an admin session
+// or a curl with an admin cookie cannot read them out. Column names,
+// types and row counts stay visible. There is no SQL input: database
+// and table names must match the live list before they are quoted
+// into a fixed SELECT, and every other value is bound. Works on
+// MySQL and SQLite. Caller does not hold g_dbMutex; this takes it so
+// a save cannot rewrite a table halfway through a read. Keep this
+// rule in step with server.js.
 static std::string sqlViewQuote(const std::string& name) {
   std::string out;
   char q = g_useMysql ? '`' : '"';
@@ -13530,6 +13535,88 @@ static std::string sqlViewQuote(const std::string& name) {
   }
   out += q;
   return out;
+}
+// Token-based so harmless columns stay visible: keyword, keyboard,
+// iterations, username_enc, text_enc, totp_enabled and the channel
+// is_private/private flag are not credentials. A bare key/k column is
+// the name column of a key/value table, not a key itself; api_key,
+// private_key, key_hash and friends are hidden.
+static bool sqlViewSensitiveColumn(const std::string& name) {
+  std::vector<std::string> tokens;
+  std::string token;
+  for (size_t i = 0; i < name.size(); i++) {
+    char c = name[i];
+    bool upper = c >= 'A' && c <= 'Z';
+    bool alnum = upper || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9');
+    if (alnum && upper && !token.empty() &&
+        ((name[i - 1] >= 'a' && name[i - 1] <= 'z') ||
+         (name[i - 1] >= '0' && name[i - 1] <= '9'))) {
+      tokens.push_back(token);
+      token.clear();
+    }
+    if (alnum) {
+      token += upper ? static_cast<char>(c - 'A' + 'a') : c;
+    } else if (!token.empty()) {
+      tokens.push_back(token);
+      token.clear();
+    }
+  }
+  if (!token.empty()) tokens.push_back(token);
+  std::string joined;
+  for (auto& t : tokens) joined += t;
+  // HMAC blind index of the username.
+  if (joined == "usernameindex" || joined == "usernameidx")
+    return true;
+  static const char* compounds[] = {"password", "passwd", "passhash",
+      "apikey", "privatekey", "signingkey", "secretkey",
+      "clientsecret", "tokenhash", "secrethash"};
+  for (const char* c : compounds)
+    if (joined.find(c) != std::string::npos) return true;
+  static const char* bad[] = {"pass", "pwd", "salt", "hash", "secret",
+      "secrets", "token", "tokens", "csrf", "credential",
+      "credentials", "authentication"};
+  auto has = [&](const char* want) {
+    for (auto& t : tokens) if (t == want) return true;
+    return false;
+  };
+  for (const char* b : bad) if (has(b)) return true;
+  if (has("key") && joined != "key") return true;
+  if (has("private") &&
+      !(tokens.size() == 1 ||
+        (tokens.size() == 2 && tokens[0] == "is"))) return true;
+  if (has("totp")) {
+    bool flagOnly = true;
+    for (auto& t : tokens)
+      if (t != "totp" && t != "enabled" && t != "required" &&
+          t != "verified") flagOnly = false;
+    if (!flagOnly) return true;
+  }
+  return false;
+}
+// Generic key/value rows (meta, kv, extras_kv): the value column has
+// a harmless name, so decide from the key in the same row. This
+// covers meta wrapped_data_key/verifier and secret-bearing extras
+// keys (SSO config, OAuth clients/codes, SCIM token, signing key,
+// passkeys) whose values are encrypted JSON but still not shown.
+static bool sqlViewSensitiveKey(const std::string& keyText) {
+  std::string key;
+  for (char c : keyText)
+    key += (c >= 'A' && c <= 'Z')
+        ? static_cast<char>(c - 'A' + 'a') : c;
+  if (key == "schema" || key == "schema_version" ||
+      key == "key_version") return false;
+  static const char* prefixes[] = {"wrapped_data_key", "verifier",
+      "key_check", "oauthsigningkey", "oauthclient", "oauthaccess",
+      "oauthrefresh", "oauthcode", "oidc:config", "scim:token",
+      "passkeys", "passkey_challenges"};
+  for (const char* p : prefixes) {
+    std::string prefix(p);
+    if (key == prefix ||
+        key.rfind(prefix + ":", 0) == 0 ||
+        key.rfind(prefix + "_", 0) == 0) return true;
+  }
+  return sqlViewSensitiveColumn(key);
 }
 static std::string sqlViewCellText(const std::string& raw) {
   std::string text = raw;
@@ -13690,22 +13777,53 @@ static bool handleSqlViewer(const User& user,
   Json rows = Json::array();
   {
     Stmt st(("SELECT * FROM " + from + " LIMIT 50").c_str());
+    auto lowerName = [](const std::string& s) {
+      std::string out;
+      for (char c : s)
+        out += (c >= 'A' && c <= 'Z')
+            ? static_cast<char>(c - 'A' + 'a') : c;
+      return out;
+    };
+    long long keyIdx = -1, valIdx = -1;
+    for (size_t col = 0; col < columnNames.size(); col++) {
+      std::string n = lowerName(columnNames[col]);
+      if (n == "key" || n == "k") keyIdx = static_cast<long long>(col);
+      if (n == "value" || n == "v" || n == "v_enc")
+        valIdx = static_cast<long long>(col);
+    }
     while (st.stepRow()) {
-      Json row = Json::array();
+      std::vector<std::string> raw(columnNames.size());
+      std::vector<bool> nulls(columnNames.size(), false);
       for (size_t col = 0; col < columnNames.size(); col++) {
-        bool isNull;
         if (g_useMysql) {
-          isNull = st.rowAt_ == 0 || st.rowAt_ > st.rows_.size() ||
+          nulls[col] = st.rowAt_ == 0 || st.rowAt_ > st.rows_.size() ||
                    col >= st.rows_[st.rowAt_ - 1].size() ||
                    st.rows_[st.rowAt_ - 1][col].isNull;
         } else {
-          isNull = !st.s ||
+          nulls[col] = !st.s ||
                    sqlite3_column_type(st.s, static_cast<int>(col)) == 5;
         }
-        row.arr.push_back(isNull
-            ? Json()
-            : Json::string(sqlViewCellText(
-                  st.text(static_cast<int>(col)))));
+        if (!nulls[col]) raw[col] = st.text(static_cast<int>(col));
+      }
+      bool hideValue = keyIdx >= 0 && valIdx >= 0 &&
+          !nulls[static_cast<size_t>(keyIdx)] &&
+          sqlViewSensitiveKey(raw[static_cast<size_t>(keyIdx)]);
+      Json row = Json::array();
+      for (size_t col = 0; col < columnNames.size(); col++) {
+        if (nulls[col]) {
+          row.arr.push_back(Json());
+        } else if (sqlViewSensitiveColumn(columnNames[col]) ||
+                   (hideValue &&
+                    static_cast<long long>(col) == valIdx) ||
+                   // An invite code is a bearer credential; other
+                   // code columns stay visible.
+                   (lowerName(table) == "invites" &&
+                    lowerName(columnNames[col]) == "code")) {
+          row.arr.push_back(Json::string("[hidden]"));
+        } else {
+          row.arr.push_back(
+              Json::string(sqlViewCellText(raw[col])));
+        }
       }
       rows.arr.push_back(row);
     }

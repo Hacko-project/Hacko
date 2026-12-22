@@ -8652,12 +8652,83 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
 
 // ---- SQL viewer (admin only, read only) ----
 // Lists databases and tables and shows the first 50 rows of a table
-// exactly as stored, so encrypted fields stay encrypted on screen.
-// There is no SQL input: database and table names must match the
-// live list before they are quoted into a fixed SELECT, and every
-// other value is bound. Works on MySQL and SQLite.
+// as stored, so encrypted fields stay encrypted on screen, except
+// credential columns (password hashes, salts, session/API/webhook
+// token hashes, TOTP and SSO secrets, keys and the like), whose
+// values are replaced server-side with [hidden] so an admin session
+// or a curl with an admin cookie cannot read them out. Column names,
+// types and row counts stay visible. There is no SQL input: database
+// and table names must match the live list before they are quoted
+// into a fixed SELECT, and every other value is bound. Works on
+// MySQL and SQLite. Keep this rule in step with hacko-server.cpp.
 const SQL_VIEW_ROWS = 50;
 const SQL_VIEW_CELL = 300;
+const SQL_VIEW_HIDDEN = '[hidden]';
+// Token-based so harmless columns stay visible: keyword, keyboard,
+// iterations, username_enc, text_enc, totp_enabled and the channel
+// is_private/private flag are not credentials. A bare key/k column is
+// the name column of a key/value table, not a key itself; api_key,
+// private_key, key_hash and friends are hidden.
+function sqlViewSensitiveColumn(name) {
+  const raw = String(name || '');
+  const tokens = raw.replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const joined = tokens.join('');
+  if (joined === 'usernameindex' || joined === 'usernameidx')
+    return true; // HMAC blind index of the username
+  const compounds = ['password', 'passwd', 'passhash', 'apikey',
+    'privatekey', 'signingkey', 'secretkey', 'clientsecret',
+    'tokenhash', 'secrethash'];
+  if (compounds.some(c => joined.includes(c))) return true;
+  const bad = ['pass', 'pwd', 'salt', 'hash', 'secret', 'secrets',
+    'token', 'tokens', 'csrf', 'credential', 'credentials',
+    'authentication'];
+  if (tokens.some(t => bad.includes(t))) return true;
+  if (tokens.includes('key') && joined !== 'key') return true;
+  if (tokens.includes('private') &&
+      !(tokens.length === 1 ||
+        (tokens.length === 2 && tokens[0] === 'is'))) return true;
+  if (tokens.includes('totp') &&
+      !tokens.every(t => ['totp', 'enabled', 'required',
+        'verified'].includes(t))) return true;
+  return false;
+}
+// Generic key/value rows (meta, kv, extras_kv): the value column has
+// a harmless name, so decide from the key in the same row. This
+// covers meta wrapped_data_key/verifier and secret-bearing extras
+// keys (SSO config, OAuth clients/codes, SCIM token, signing key,
+// passkeys) whose values are encrypted JSON but still not shown.
+function sqlViewSensitiveKey(keyText) {
+  const key = String(keyText || '').toLowerCase();
+  if (['schema', 'schema_version', 'key_version'].includes(key))
+    return false;
+  const prefixes = ['wrapped_data_key', 'verifier', 'key_check',
+    'oauthsigningkey', 'oauthclient', 'oauthaccess', 'oauthrefresh',
+    'oauthcode', 'oidc:config', 'scim:token', 'passkeys',
+    'passkey_challenges'];
+  return prefixes.some(p => key === p || key.startsWith(p + ':') ||
+    key.startsWith(p + '_')) || sqlViewSensitiveColumn(key);
+}
+function sqlViewRow(columns, values, table) {
+  const names = columns.map(c => String(c.name).toLowerCase());
+  const keyIdx = names.findIndex(n => n === 'key' || n === 'k');
+  const valIdx = names.findIndex(n =>
+    n === 'value' || n === 'v' || n === 'v_enc');
+  const hideValue = keyIdx >= 0 && valIdx >= 0 &&
+    values[keyIdx] !== null && values[keyIdx] !== undefined &&
+    sqlViewSensitiveKey(Buffer.isBuffer(values[keyIdx])
+      ? values[keyIdx].toString('utf8') : values[keyIdx]);
+  return values.map((value, i) => {
+    if (value === null || value === undefined) return null;
+    if (sqlViewSensitiveColumn(columns[i].name) ||
+        (hideValue && i === valIdx) ||
+        // An invite code is a bearer credential; other code
+        // columns (status codes and the like) stay visible.
+        (String(table).toLowerCase() === 'invites' &&
+         names[i] === 'code')) return SQL_VIEW_HIDDEN;
+    return sqlViewCell(value);
+  });
+}
 function sqlViewCell(value) {
   if (value === null || value === undefined) return null;
   if (Buffer.isBuffer(value)) value = value.toString('utf8');
@@ -8729,7 +8800,7 @@ function sqlViewTable(dbName, table) {
       'SELECT COUNT(*) FROM ' + from)[0][0]);
     const rows = mysql.query(
       'SELECT * FROM ' + from + ' LIMIT ' + SQL_VIEW_ROWS)
-      .map(row => row.map(sqlViewCell));
+      .map(row => sqlViewRow(columns, row, table));
     return { columns, rows, total };
   }
   const columns = sql.prepare(
@@ -8739,7 +8810,8 @@ function sqlViewTable(dbName, table) {
     sqlQuoteSqlite(table)).get().n);
   const rows = sql.prepare('SELECT * FROM ' + sqlQuoteSqlite(table) +
     ' LIMIT ' + SQL_VIEW_ROWS).all()
-    .map(row => columns.map(c => sqlViewCell(row[c.name])));
+    .map(row => sqlViewRow(columns,
+      columns.map(c => row[c.name]), table));
   return { columns, rows, total };
 }
 function handleSqlViewer(req, res, url, user, method, route) {

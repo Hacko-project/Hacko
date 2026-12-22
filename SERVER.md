@@ -122,7 +122,9 @@ the encryption key loses the encrypted data.
 Hacko has a built in SQL viewer: log in as admin and open
 http://localhost:3000/sql. It lists databases and tables with row
 counts and shows columns plus the first 50 rows of a table, values
-exactly as stored, so encrypted columns look like random text. It
+as stored, so encrypted columns look like random text. Password
+hashes, salts, token hashes and other credential values are
+replaced with [hidden], so they cannot be read out through it. It
 is read only and admins only, with no SQL input box. It works on
 MySQL and SQLite, on both servers.
 

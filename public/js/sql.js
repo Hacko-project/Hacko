@@ -1,6 +1,7 @@
 'use strict';
 // Hacko SQL viewer. Read only: lists databases and tables, shows the
-// first 50 rows of a table as stored. Admin session required; the API
+// first 50 rows of a table as stored, with credential values
+// redacted by the server. Admin session required; the API
 // enforces that, this page only renders what it returns.
 (function () {
   var statusEl = document.getElementById('sql-status');

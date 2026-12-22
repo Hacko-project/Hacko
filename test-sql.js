@@ -124,6 +124,91 @@ async function exercise(label, base, engine) {
   check(label + ': username stored encrypted, not plaintext',
     !flat.includes('sqladmin') && !flat.includes('SQL Admin'));
 
+  // Credential columns are redacted server-side: an admin session (or
+  // a curl with an admin cookie) must not read password hashes or
+  // salts out of the viewer. Column names stay, values do not.
+  const cell = (view, colName, row) => {
+    const idx = (view.data.columns || [])
+      .findIndex(c => c.name === colName);
+    return idx < 0 ? undefined : row[idx];
+  };
+  const allHidden = (view, colName) =>
+    (view.data.columns || []).some(c => c.name === colName) &&
+    view.data.rows.length > 0 &&
+    view.data.rows.every(row => {
+      const v = cell(view, colName, row);
+      return v === null || v === '[hidden]';
+    }) &&
+    view.data.rows.some(row => cell(view, colName, row) === '[hidden]');
+  check(label + ': pass_hash values redacted, not real hashes',
+    allHidden(users, 'pass_hash'));
+  check(label + ': salt values redacted, not real salts',
+    allHidden(users, 'salt'));
+  check(label + ': totp_secret_enc values redacted',
+    allHidden(users, 'totp_secret_enc'));
+  const blindIdx = colNames.includes('username_index')
+    ? 'username_index' : 'username_idx';
+  check(label + ': username blind index redacted',
+    allHidden(users, blindIdx));
+  // Harmless columns stay visible: the encrypted username is shown
+  // as ciphertext (not plaintext, not hidden) and flags/counts show.
+  check(label + ': username_enc shown encrypted, not hidden',
+    users.data.rows.every(row => {
+      const v = cell(users, 'username_enc', row);
+      return typeof v === 'string' && v !== '[hidden]' &&
+        !v.includes('sqladmin');
+    }));
+  check(label + ': totp_enabled flag still visible',
+    users.data.rows.every(row =>
+      cell(users, 'totp_enabled', row) !== '[hidden]'));
+  if (colNames.includes('iterations')) {
+    check(label + ': iterations still visible',
+      users.data.rows.every(row =>
+        cell(users, 'iterations', row) !== '[hidden]'));
+  }
+
+  const sessions = await admin.call(
+    'GET', '/api/admin/sql/table?name=sessions');
+  check(label + ': session token_hash values redacted',
+    sessions.status === 200 && allHidden(sessions, 'token_hash'));
+  check(label + ': session csrf_hash values redacted',
+    sessions.status === 200 && allHidden(sessions, 'csrf_hash'));
+
+  const channels = await admin.call(
+    'GET', '/api/admin/sql/table?name=channels');
+  const privateCol = (channels.data.columns || [])
+    .some(c => c.name === 'is_private') ? 'is_private' : 'private';
+  check(label + ': channel private flag still visible',
+    channels.status === 200 &&
+    channels.data.rows.every(row =>
+      cell(channels, privateCol, row) !== '[hidden]'));
+
+  // Generic key/value tables: secret-bearing keys hide their value
+  // (meta wrapped_data_key/verifier, kv key_check), plain ones show.
+  for (const kvTable of ['meta', 'kv']) {
+    if (!tables.includes(kvTable)) continue;
+    const kv = await admin.call(
+      'GET', '/api/admin/sql/table?name=' + kvTable);
+    const keyCol = (kv.data.columns || []).some(c => c.name === 'key')
+      ? 'key' : 'k';
+    const valCol = (kv.data.columns || []).some(c => c.name === 'value')
+      ? 'value' : 'v';
+    const secretKeys = ['wrapped_data_key', 'verifier', 'key_check'];
+    const secretRows = (kv.data.rows || []).filter(row =>
+      secretKeys.includes(cell(kv, keyCol, row)));
+    check(label + ': ' + kvTable +
+      ' secret key values redacted',
+      kv.status === 200 && secretRows.length > 0 &&
+      secretRows.every(row =>
+        cell(kv, valCol, row) === '[hidden]'));
+    const plainRows = (kv.data.rows || []).filter(row =>
+      ['schema', 'schema_version', 'key_version']
+        .includes(cell(kv, keyCol, row)));
+    check(label + ': ' + kvTable + ' plain values still visible',
+      plainRows.length > 0 &&
+      plainRows.every(row => cell(kv, valCol, row) !== '[hidden]'));
+  }
+
   const byDb = await admin.call('GET', '/api/admin/sql?db=' +
     encodeURIComponent(list.data.database));
   check(label + ': explicit db works', byDb.status === 200);
