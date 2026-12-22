@@ -6,6 +6,23 @@ messages, slash commands, webhooks, canvas, tasks, events, bookmarks,
 custom emoji, invite links, roles, 2FA, voice notes, and voice/video
 calls with screen share.
 
+Slack parity round: huddles, canvas docs, lists with board view,
+clips, workflow builder (manual, keyword and schedule triggers),
+local thread and channel summaries, activity, later with saved
+sections, DMs and unreads views, explore, search history, user
+groups, broadcast mention controls, external invites, join requests,
+guest accounts, channel managers, shared channels, posting
+permissions, retention and file retention, DLP and moderation rules,
+analytics, compliance export records, audit filters, SSO, SCIM and
+key management config pages, session and password policy, IP
+allowlist, outgoing webhooks, bot apps, API tokens, custom profile
+fields, org chart, status presets, notification schedules, email
+digest, push and desktop notification settings, devices, onboarding
+checklist, sidebar sections, templates gallery, message templates,
+quick replies, autocomplete, emoji aliases, right click message menu,
+file comments, versions and share expiry, call history, device
+picker, raise hand and call reactions. Open More tools in the app.
+
 Data is in SQLite (`hacko.db`). Usernames, emails, bios, status and
 message text are encrypted in the database with AES-256-GCM. Passwords
 are hashed with PBKDF2-HMAC-SHA256, never stored plain. Sessions and
@@ -41,6 +58,7 @@ encryption included. C++ is the main one.
 ```
 node test-cpp.js
 node test.js
+node test-slack.js
 ```
 
 sami9889

@@ -128,7 +128,6 @@ sql.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; ' +
   'PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
 sql.exec(`
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS extras (k TEXT PRIMARY KEY, v_enc TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY, username_enc TEXT NOT NULL,
   username_idx TEXT NOT NULL UNIQUE, display_name_enc TEXT NOT NULL,
@@ -206,6 +205,27 @@ CREATE TABLE IF NOT EXISTS reads (
   user_id TEXT NOT NULL, room TEXT NOT NULL, ts INTEGER NOT NULL,
   PRIMARY KEY (user_id, room));
 `);
+// Feature key/value rows live in extras_kv. The extras table holds the
+// typed Slack-style extras (canvas docs, lists, workflows and so on).
+// Older databases named the kv table extras; move its rows across.
+sql.exec('CREATE TABLE IF NOT EXISTS extras_kv ' +
+  '(k TEXT PRIMARY KEY, v_enc TEXT NOT NULL)');
+{
+  const cols = sql.prepare('PRAGMA table_info(extras)').all()
+    .map(r => r.name);
+  if (cols.includes('k')) {
+    sql.exec('INSERT OR IGNORE INTO extras_kv (k, v_enc) ' +
+      'SELECT k, v_enc FROM extras; DROP TABLE extras;');
+  }
+}
+sql.exec(`
+CREATE TABLE IF NOT EXISTS extras (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, owner_id TEXT NOT NULL,
+  room TEXT NOT NULL, target_id TEXT, data_enc TEXT NOT NULL,
+  created INTEGER NOT NULL, updated INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS extras_kind_room ON extras(kind, room);
+CREATE INDEX IF NOT EXISTS extras_owner ON extras(owner_id);
+`);
 try { fs.chmodSync(DB_FILE, 0o600); } catch (e) {}
 // Refuse to start with the wrong key instead of serving garbage.
 {
@@ -253,6 +273,15 @@ function normalizeDb(store) {
   store.scheduled = store.scheduled || [];
   store.webhooks = store.webhooks || [];
   store.extras = store.extras || {};
+  store.slackExtras = Array.isArray(store.slackExtras)
+    ? store.slackExtras.filter(e => e && e.id && e.kind) : [];
+  for (const e of store.slackExtras) {
+    e.room = e.room || ''; e.targetId = e.targetId || null;
+    if (!e.data || typeof e.data !== 'object' || Array.isArray(e.data))
+      e.data = {};
+    e.created = e.created || Date.now();
+    e.updated = e.updated || e.created;
+  }
   for (const u of store.users) {
     u.bio = u.bio || ''; u.timezone = u.timezone || '';
     u.dnd = !!u.dnd; u.statusEmoji = u.statusEmoji || '';
@@ -444,8 +473,14 @@ function loadFromSql() {
   }
   // Read receipts live in extras so they survive restarts too.
   const extras = {};
-  for (const r of q('SELECT * FROM extras'))
+  for (const r of q('SELECT * FROM extras_kv'))
     extras[r.k] = decJson('extras.value', r.v_enc, null);
+  const slackExtras = q('SELECT * FROM extras ORDER BY created').map(r => ({
+    id: r.id, kind: r.kind, ownerId: r.owner_id, room: r.room || '',
+    targetId: r.target_id || null,
+    data: decJson('extras.data', r.data_enc, {}),
+    created: r.created, updated: r.updated
+  }));
   for (const [k, v] of Object.entries(extras)) {
     if (k.startsWith('seen:') && Array.isArray(v)) {
       const m = msgById.get(k.slice(5));
@@ -453,7 +488,7 @@ function loadFromSql() {
     }
   }
   return normalizeDb({
-    users, sessions, channels, messages, reads, files, extras,
+    users, sessions, channels, messages, reads, files, extras, slackExtras,
     reminders: q('SELECT * FROM reminders').map(r => ({
       id: r.id, userId: r.user_id, messageId: r.message_id, room: r.room,
       text: dec('reminder.text', r.text_enc), fireAt: r.fire_at,
@@ -509,10 +544,18 @@ function saveDb() {
       for (const table of ['poll_votes', 'polls', 'saved', 'attachments',
         'reactions', 'channel_members', 'sessions', 'webhooks', 'reads',
         'reminders', 'scheduled', 'messages', 'files', 'channels',
-        'users', 'extras']) {
+        'users', 'extras_kv', 'extras']) {
         sql.prepare('DELETE FROM ' + table).run();
       }
-      const insExtra = sql.prepare('INSERT INTO extras (k, v_enc) VALUES (?, ?)');
+      const insExtra = sql.prepare(
+        'INSERT INTO extras_kv (k, v_enc) VALUES (?, ?)');
+      const insSlack = sql.prepare(
+        'INSERT INTO extras VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+      for (const e of db.slackExtras || []) {
+        insSlack.run(e.id, e.kind, e.ownerId, e.room || '',
+          e.targetId || null, encJson('extras.data', e.data || {}),
+          e.created || Date.now(), e.updated || e.created || Date.now());
+      }
       for (const [k, v] of Object.entries(db.extras || {})) {
         if (v !== undefined && !k.startsWith('seen:'))
           insExtra.run(k, encJson('extras.value', v));
@@ -685,7 +728,13 @@ function materialize(channel) {
   channel.members = effectiveMembers(channel);
   channel.membersSet = true;
 }
+function explicitMember(channel, userId) {
+  return (channel.members || []).includes(userId);
+}
+function isGuest(user) { return !!user && user.role === 'guest'; }
 function canSeeChannel(user, channel) {
+  // Guests only see channels they were explicitly added to.
+  if (isGuest(user)) return explicitMember(channel, user.id);
   return !channel.private || isMember(channel, user.id);
 }
 function dmParts(room) {
@@ -707,7 +756,9 @@ function canAccessRoom(user, room) {
 function isJoined(user, room) {
   if (dmParts(room)) return canAccessRoom(user, room);
   const channel = findChannel(room);
-  return !!channel && isMember(channel, user.id);
+  if (!channel) return false;
+  if (isGuest(user)) return explicitMember(channel, user.id);
+  return isMember(channel, user.id);
 }
 function canPost(user, room) {
   if (!isJoined(user, room)) return false;
@@ -932,7 +983,7 @@ function channelJson(channel, user) {
     createdBy: channel.createdBy, created: channel.created,
     private: !!channel.private, archived: !!channel.archived,
     members, memberCount: members.length,
-    joined: isMember(channel, user.id),
+    joined: isJoined(user, channel.id),
     unread: unreadCount(user, channel.id),
     mentions: unreadMentions(user, channel.id),
     pinnedCount: db.messages.filter(
@@ -987,11 +1038,13 @@ const STATIC_FILES = {
   '/js/panels.js': ['js/panels.js', 'text/javascript; charset=utf-8'],
   '/js/settings.js': ['js/settings.js', 'text/javascript; charset=utf-8'],
   '/js/call.js': ['js/call.js', 'text/javascript; charset=utf-8'],
+  '/js/slack.js': ['js/slack.js', 'text/javascript; charset=utf-8'],
   '/css/base.css': ['css/base.css', 'text/css; charset=utf-8'],
   '/css/layout.css': ['css/layout.css', 'text/css; charset=utf-8'],
   '/css/messages.css': ['css/messages.css', 'text/css; charset=utf-8'],
   '/css/modals.css': ['css/modals.css', 'text/css; charset=utf-8'],
-  '/css/panels.css': ['css/panels.css', 'text/css; charset=utf-8']
+  '/css/panels.css': ['css/panels.css', 'text/css; charset=utf-8'],
+  '/css/slack.css': ['css/slack.css', 'text/css; charset=utf-8']
 };
 function serveStatic(req, res, urlPath) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -1200,6 +1253,12 @@ function postBlock(user, room, text) {
         return [429, 'Slow mode is on. Wait a bit.'];
     }
   }
+  if (text && !dmParts(room)) {
+    const posting = postingBlock(user, room, text);
+    if (posting) return posting;
+    const moderated = moderationBlock(user, room, text);
+    if (moderated) return moderated;
+  }
   if (text) {
     const lower = text.toLowerCase();
     for (const word of wordFilter()) {
@@ -1304,6 +1363,1195 @@ function botOnMessage(msg) {
   db.messages.push(botMsg);
   return botMsg;
 }
+// Slack-style extras: one typed store for canvas docs, lists, workflows,
+// templates, policies, tokens and the rest. Rows live in the extras table
+// with the data JSON encrypted; db.slackExtras is the in-memory model and
+// saveDb rewrites the table with prepared statements like everything else.
+const EXTRA_PRIVATE_KINDS = [
+  'message_template', 'quick_reply', 'saved_section', 'later_item',
+  'search_history', 'status_preset', 'sidebar_section', 'section_channel',
+  'notification_schedule', 'email_digest', 'mobile_push',
+  'desktop_notification', 'device', 'onboarding', 'emoji_alias',
+  'profile_extra', 'call_history', 'missed_call', 'focus_setting',
+  'accessibility_setting', 'api_token', 'personal_note', 'search_preset'
+];
+const EXTRA_CHANNEL_KINDS = [
+  'canvas_doc', 'list_board', 'list_item', 'huddle_note', 'workflow',
+  'clip', 'file_comment', 'file_version', 'file_share', 'message_report',
+  'join_request', 'external_invite', 'channel_manager', 'shared_channel',
+  'channel_permission', 'posting_permission', 'retention_policy',
+  'file_retention', 'moderation_rule', 'dlp_rule'
+];
+const EXTRA_WORKSPACE_KINDS = [
+  'user_group', 'bot_app', 'outgoing_webhook', 'canvas_template',
+  'list_template', 'workflow_template', 'channel_template',
+  'custom_profile_field', 'org_chart', 'guest_access'
+];
+const EXTRA_ADMIN_KINDS = [
+  'role_permission', 'sso_config', 'scim_config', 'ekm_config',
+  'compliance_export', 'domain_setting', 'session_policy',
+  'password_policy', 'ip_allowlist', 'audit_saved_filter',
+  'data_retention', 'invite_approval'
+];
+const EXTRA_SCOPE = {};
+for (const kind of EXTRA_PRIVATE_KINDS) EXTRA_SCOPE[kind] = 'private';
+for (const kind of EXTRA_CHANNEL_KINDS) EXTRA_SCOPE[kind] = 'channel';
+for (const kind of EXTRA_WORKSPACE_KINDS) EXTRA_SCOPE[kind] = 'workspace';
+for (const kind of EXTRA_ADMIN_KINDS) EXTRA_SCOPE[kind] = 'admin';
+// Channel kinds only a mod, admin or the channel creator may write.
+const EXTRA_CHANNEL_RESTRICTED = new Set([
+  'external_invite', 'channel_manager', 'shared_channel',
+  'channel_permission', 'posting_permission', 'retention_policy',
+  'file_retention', 'moderation_rule', 'dlp_rule'
+]);
+// Workspace kinds only an admin may write.
+const EXTRA_WORKSPACE_ADMIN = new Set([
+  'bot_app', 'outgoing_webhook', 'custom_profile_field', 'org_chart',
+  'guest_access'
+]);
+// Workspace kinds whose data may hold secrets, so reads stay with admins.
+const EXTRA_WORKSPACE_SECRET = new Set(['bot_app', 'outgoing_webhook']);
+const EXTRA_TOKEN_KINDS = new Set(['api_token', 'external_invite']);
+const EXTRA_MAX_DATA = 20000;
+
+function extraItems(kind, room) {
+  return (db.slackExtras || []).filter(e =>
+    (!kind || e.kind === kind) && (room === undefined || e.room === room));
+}
+function channelCreator(user, room) {
+  const channel = findChannel(room);
+  return !!channel && channel.createdBy === user.id;
+}
+function channelPrivileged(user, room) {
+  return isMod(user) || channelCreator(user, room);
+}
+function cleanExtraData(value, depth) {
+  if (depth > 8) return null;
+  if (Array.isArray(value))
+    return value.slice(0, 500).map(v => cleanExtraData(v, depth + 1));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (['__proto__', 'constructor', 'prototype', 'tokenHash'].includes(k))
+        continue;
+      out[k] = cleanExtraData(v, depth + 1);
+    }
+    return out;
+  }
+  if (typeof value === 'number' && !Number.isFinite(value)) return null;
+  return value;
+}
+function validExtraData(value, depth) {
+  if (depth > 6) return false;
+  if (typeof value === 'string')
+    return value.length <= 8000 &&
+      !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value);
+  if (Array.isArray(value))
+    return value.length <= 500 &&
+      value.every(v => validExtraData(v, depth + 1));
+  if (value && typeof value === 'object')
+    return Object.entries(value).every(([k, v]) =>
+      k.length <= 200 && validExtraData(v, depth + 1));
+  return true;
+}
+function extraJson(item) {
+  const data = Object.assign({}, item.data);
+  delete data.tokenHash;
+  return {
+    id: item.id, kind: item.kind, scope: EXTRA_SCOPE[item.kind] || '',
+    ownerId: item.ownerId, room: item.room || '',
+    targetId: item.targetId || null, data,
+    created: item.created, updated: item.updated
+  };
+}
+function extraVisible(user, item) {
+  const scope = EXTRA_SCOPE[item.kind];
+  if (scope === 'private') return item.ownerId === user.id;
+  if (scope === 'admin') return isAdmin(user);
+  if (scope === 'workspace') return true;
+  if (scope === 'channel') {
+    if (item.kind === 'join_request')
+      return item.ownerId === user.id ||
+        channelPrivileged(user, item.room);
+    if (item.kind === 'message_report')
+      return item.ownerId === user.id || isMod(user);
+    return canAccessRoom(user, item.room);
+  }
+  return false;
+}
+// Returns [status, message] when creating this extra is blocked.
+function extraCreateBlock(user, kind, room) {
+  const scope = EXTRA_SCOPE[kind];
+  if (user.banned) return [403, 'Your account is banned.'];
+  if (scope === 'private') return null;
+  if (scope === 'admin')
+    return isAdmin(user) ? null : [403, 'Admins only.'];
+  if (scope === 'workspace') {
+    if (isGuest(user)) return [403, 'Guests cannot do that.'];
+    if (kind === 'user_group')
+      return isMod(user) ? null : [403, 'Mods and admins only.'];
+    if (EXTRA_WORKSPACE_ADMIN.has(kind))
+      return isAdmin(user) ? null : [403, 'Admins only.'];
+    return null;
+  }
+  // Channel scope.
+  const channel = findChannel(room);
+  if (kind === 'join_request') {
+    if (!channel) return [400, 'Channel not found.'];
+    return null;
+  }
+  if (dmParts(room)) {
+    const dmKinds = ['canvas_doc', 'list_board', 'list_item',
+      'huddle_note', 'clip', 'workflow', 'file_comment'];
+    if (!dmKinds.includes(kind))
+      return [400, 'That kind needs a channel.'];
+    if (!canAccessRoom(user, room))
+      return [403, 'No access to that channel.'];
+    return null;
+  }
+  if (!channel) return [404, 'Channel not found.'];
+  if (EXTRA_CHANNEL_RESTRICTED.has(kind)) {
+    return channelPrivileged(user, room) ? null
+      : [403, 'Only a mod, admin or the channel creator can do that.'];
+  }
+  if (!canAccessRoom(user, room) || !isJoined(user, room))
+    return [403, 'No access to that channel.'];
+  return null;
+}
+// Returns [status, message] when patching or deleting is blocked.
+function extraWriteBlock(user, item, isDelete, patchData) {
+  const scope = EXTRA_SCOPE[item.kind];
+  if (user.banned) return [403, 'Your account is banned.'];
+  if (scope === 'private')
+    return item.ownerId === user.id ? null
+      : [403, 'Only the owner can do that.'];
+  if (scope === 'admin')
+    return isAdmin(user) ? null : [403, 'Admins only.'];
+  if (scope === 'workspace') {
+    if (item.kind === 'user_group')
+      return isMod(user) ? null : [403, 'Mods and admins only.'];
+    if (EXTRA_WORKSPACE_ADMIN.has(item.kind))
+      return isAdmin(user) ? null : [403, 'Admins only.'];
+    return (item.ownerId === user.id || isMod(user)) ? null
+      : [403, 'Only the owner or a mod can do that.'];
+  }
+  // Channel scope.
+  if (item.kind === 'join_request') {
+    if (channelPrivileged(user, item.room)) return null;
+    if (item.ownerId === user.id) {
+      if (isDelete) return null;
+      if (patchData && 'status' in patchData &&
+          patchData.status !== item.data.status)
+        return [403, 'Only a mod, admin or the channel creator can decide that.'];
+      return null;
+    }
+    return [403, 'No access to that request.'];
+  }
+  if (item.kind === 'message_report')
+    return (item.ownerId === user.id || isMod(user)) ? null
+      : [403, 'Only the reporter or a mod can do that.'];
+  if (EXTRA_CHANNEL_RESTRICTED.has(item.kind))
+    return channelPrivileged(user, item.room) ? null
+      : [403, 'Only a mod, admin or the channel creator can do that.'];
+  if (isDelete)
+    return (item.ownerId === user.id ||
+      channelPrivileged(user, item.room)) ? null
+      : [403, 'Only the owner or a mod can do that.'];
+  // Collaborative channel docs: any joined member may edit.
+  return isJoined(user, item.room) ? null
+    : [403, 'No access to that channel.'];
+}
+function broadcastExtra(event, item) {
+  const payload = { item: extraJson(item) };
+  const scope = EXTRA_SCOPE[item.kind];
+  if (scope === 'private') return broadcast(event, payload, [item.ownerId]);
+  if (scope === 'admin' || EXTRA_WORKSPACE_SECRET.has(item.kind)) {
+    const admins = db.users.filter(u => !u.bot && isAdmin(u)).map(u => u.id);
+    if (!admins.includes(item.ownerId)) admins.push(item.ownerId);
+    return broadcast(event, payload, admins);
+  }
+  if (item.kind === 'join_request' || item.kind === 'message_report') {
+    const mods = db.users.filter(u => !u.bot && isMod(u)).map(u => u.id);
+    const channel = findChannel(item.room);
+    if (channel && !mods.includes(channel.createdBy))
+      mods.push(channel.createdBy);
+    if (!mods.includes(item.ownerId)) mods.push(item.ownerId);
+    return broadcast(event, payload, mods);
+  }
+  if (scope === 'channel') return broadcastToRoom(event, payload, item.room);
+  return broadcast(event, payload);
+}
+function visibleExtras(user, kind, room, targetId) {
+  return extraItems(kind, room)
+    .filter(e => extraVisible(user, e) &&
+      (targetId === undefined || e.targetId === targetId))
+    .sort((a, b) => a.created - b.created)
+    .slice(0, 500)
+    .map(extraJson);
+}
+function bearerAuth(req) {
+  const authz = req.headers.authorization || '';
+  const match = authz.match(/^Bearer\s+(.+)$/i);
+  if (!match) return null;
+  const hash = sha256Hex(match[1].trim());
+  const item = extraItems('api_token')
+    .find(e => e.data && e.data.tokenHash === hash);
+  if (!item) return null;
+  const user = findUser(item.ownerId);
+  if (!user || user.bot || user.banned) return null;
+  let scopes = item.data.scopes || item.data.scope || ['read'];
+  if (typeof scopes === 'string') scopes = scopes.split(/[\s,]+/);
+  if (!Array.isArray(scopes)) scopes = [];
+  return { user, item, scopes: scopes.map(s => String(s).toLowerCase()) };
+}
+
+// Posting permission and broadcast mention rules from channel extras.
+function roleAllowed(user, channel, rule) {
+  const value = String(rule || '').toLowerCase();
+  if (['everyone', 'members', 'member', 'all', 'anyone'].includes(value))
+    return true;
+  if (['none', 'nobody', 'no-one', 'no_one'].includes(value)) return false;
+  if (['creator', 'owner', 'channel_creator'].includes(value))
+    return isAdmin(user) || channel.createdBy === user.id;
+  if (value.includes('admin'))
+    return isAdmin(user) || channel.createdBy === user.id;
+  if (value.includes('manager'))
+    return isMod(user) || channel.createdBy === user.id ||
+      extraItems('channel_manager', channel.id)
+        .some(e => e.targetId === user.id ||
+          (e.data && e.data.userId === user.id));
+  if (value.includes('mod'))
+    return isMod(user) || channel.createdBy === user.id;
+  return true;
+}
+function postingBlock(user, room, text) {
+  const channel = findChannel(room);
+  if (!channel) return null;
+  const rules = extraItems('posting_permission', room)
+    .concat(extraItems('channel_permission', room));
+  const broadcastMention = /(^|\s)@(channel|everyone|here)\b/i.test(text);
+  for (const item of rules) {
+    const d = item.data || {};
+    if (d.userId === user.id && (d.canPost === false || d.post === false))
+      return [403, 'You cannot post in that channel.'];
+    if (item.kind === 'channel_permission' && d.group &&
+        d.canPost === false) {
+      const group = String(d.group).toLowerCase();
+      const mine = isAdmin(user) ? 'admins'
+        : isMod(user) ? 'mods' : isGuest(user) ? 'guests' : 'members';
+      if (group === mine || (group === 'members' && mine !== 'guests'))
+        return [403, 'You cannot post in that channel.'];
+    }
+    const who = typeof d.whoCanPost === 'string' ? d.whoCanPost
+      : typeof d.post === 'string' ? d.post
+      : typeof d.posting === 'string' ? d.posting
+      : typeof d.canPost === 'string' ? d.canPost
+      : typeof d.mode === 'string' ? d.mode : null;
+    if (who && !roleAllowed(user, channel, who))
+      return [403, 'Posting is restricted in that channel.'];
+    if (broadcastMention) {
+      const rule = d.whoCanBroadcast !== undefined ? d.whoCanBroadcast
+        : d.broadcast !== undefined ? d.broadcast
+        : d.broadcastMentions !== undefined ? d.broadcastMentions
+        : d.mentions !== undefined ? d.mentions
+        : d.allowBroadcast === false ? 'none' : undefined;
+      if (rule !== undefined && !roleAllowed(user, channel, rule))
+        return [403, 'Broadcast mentions are restricted in that channel.'];
+    }
+  }
+  return null;
+}
+// DLP and moderation rules from channel extras.
+function ruleAction(item) {
+  const raw = String((item.data || {}).action || 'block').toLowerCase();
+  if (raw.includes('block') || raw.includes('delete') ||
+      raw.includes('deny') || raw.includes('reject') ||
+      raw.includes('timeout') || raw.includes('ban')) return 'block';
+  if (raw.includes('redact')) return 'redact';
+  if (raw.includes('flag') || raw.includes('warn') ||
+      raw.includes('report')) return 'flag';
+  return raw;
+}
+function rulePattern(item) {
+  const d = item.data || {};
+  const pattern = d.pattern || d.keyword || d.term || d.match ||
+    d.rule || '';
+  return typeof pattern === 'string' && pattern.length <= 200
+    ? pattern : '';
+}
+function ruleMatches(item, text) {
+  const pattern = rulePattern(item);
+  if (!pattern) return false;
+  if (item.data && item.data.regex) {
+    try { return new RegExp(pattern, 'i').test(text); }
+    catch (e) { return false; }
+  }
+  return text.toLowerCase().includes(pattern.toLowerCase());
+}
+function moderationBlock(user, room, text) {
+  for (const item of extraItems('moderation_rule', room)) {
+    const d = item.data || {};
+    if (Number(d.maxCapsPercent) > 0) {
+      const letters = text.replace(/[^a-zA-Z]/g, '');
+      const upper = text.replace(/[^A-Z]/g, '');
+      if (letters.length >= 5 &&
+          upper.length * 100 > Number(d.maxCapsPercent) * letters.length)
+        return [400, 'That message has too many capital letters.'];
+    }
+    if (d.blockLinks && /https?:\/\/|www\./i.test(text))
+      return [400, 'Links are not allowed in that channel.'];
+  }
+  for (const kind of ['dlp_rule', 'moderation_rule']) {
+    for (const item of extraItems(kind, room)) {
+      if (ruleAction(item) !== 'block') continue;
+      if (ruleMatches(item, text)) {
+        return [400, kind === 'dlp_rule'
+          ? 'That message was blocked by a data loss prevention rule.'
+          : 'That message was blocked by a moderation rule.'];
+      }
+    }
+  }
+  return null;
+}
+function moderationRedact(room, text) {
+  let out = text;
+  for (const kind of ['dlp_rule', 'moderation_rule']) {
+    for (const item of extraItems(kind, room)) {
+      if (ruleAction(item) !== 'redact') continue;
+      const pattern = rulePattern(item);
+      if (!pattern) continue;
+      try {
+        const re = item.data.regex
+          ? new RegExp(pattern, 'gi')
+          : new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+        out = out.replace(re, '[redacted]');
+      } catch (e) {}
+    }
+  }
+  return out;
+}
+function moderationFlag(user, room, msg) {
+  for (const kind of ['dlp_rule', 'moderation_rule']) {
+    for (const item of extraItems(kind, room)) {
+      if (ruleAction(item) !== 'flag') continue;
+      if (!ruleMatches(item, msg.text)) continue;
+      const mods = db.users.filter(u => !u.bot && isMod(u)).map(u => u.id);
+      broadcast('moderation_flag', {
+        room, messageId: msg.id, fromUserId: user.id, ruleId: item.id, kind
+      }, mods);
+    }
+  }
+}
+function groupMentionEvents(user, room, text, msg) {
+  for (const item of extraItems('user_group')) {
+    const d = item.data || {};
+    const handle = String(d.handle || d.name || '').trim().toLowerCase()
+      .replace(/^@/, '').replace(/\s+/g, '-');
+    if (!handle || handle.length > 60) continue;
+    const re = new RegExp('(^|\\s)@' +
+      handle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i');
+    if (!re.test(text)) continue;
+    const members = (d.memberIds || d.members || d.userIds || [])
+      .filter(id => typeof id === 'string' && id !== user.id &&
+        findUser(id) && canAccessRoom(findUser(id), room));
+    if (!members.length) continue;
+    const payload = {
+      groupId: item.id, group: handle, handle, room,
+      messageId: msg.id, authorId: user.id, fromUserId: user.id,
+      memberIds: members
+    };
+    broadcast('mention', payload, members);
+    broadcast('user_group_mention', payload, members);
+  }
+}
+
+// Workflows: steps stored on a workflow extra, run by hand, by keyword
+// trigger on message post, or on a simple interval from the background loop.
+function fillTemplate(text, ctx) {
+  return String(text || '')
+    .replace(/\{\{\s*user\s*\}\}/g, ctx.username || '')
+    .replace(/\{\{\s*username\s*\}\}/g, ctx.username || '')
+    .replace(/\{\{\s*channel\s*\}\}/g, ctx.channelName || '')
+    .replace(/\{\{\s*room\s*\}\}/g, ctx.room || '')
+    .replace(/\{\{\s*text\s*\}\}/g, ctx.text || '')
+    .replace(/\{\{\s*keyword\s*\}\}/g, ctx.keyword || '');
+}
+function runWorkflow(item, actor, ctx) {
+  const context = Object.assign({
+    username: actor.username, room: item.room,
+    channelName: (findChannel(item.room) || {}).name || '',
+    text: '', keyword: ''
+  }, ctx || {});
+  let steps = Array.isArray(item.data.steps) ? item.data.steps : [];
+  if (!steps.length) {
+    steps = [
+      item.data.stepMessage
+        ? { type: 'post_message', text: item.data.stepMessage } : null,
+      item.data.stepDmUser
+        ? { type: 'send_dm', userId: item.data.stepDmUser,
+            text: item.data.stepDmText || '' } : null,
+      item.data.stepTask
+        ? { type: 'create_task', title: item.data.stepTask } : null
+    ].filter(Boolean);
+  }
+  const results = [];
+  for (const step of steps.slice(0, 20)) {
+    const rawType = step && String(step.type || '');
+    const type = { message: 'post_message', dm: 'send_dm',
+      task: 'create_task' }[rawType] || rawType;
+    try {
+      if (type === 'post_message') {
+        const room = String(step.room || item.room || '');
+        const text = fillTemplate(step.text, context).trim();
+        if (!text || !validText(text, 4000))
+          throw new Error('Message text is not valid.');
+        if (!canPost(actor, room))
+          throw new Error('No access to that channel.');
+        const blocked = moderationBlock(actor, room, text);
+        if (blocked) throw new Error(blocked[1]);
+        const msg = newMessage({
+          room, authorId: actor.id, text: '[workflow] ' + text
+        });
+        db.messages.push(msg);
+        broadcastToRoom('message',
+          { message: decorateMessage(msg) }, room);
+        results.push({ type, ok: true, messageId: msg.id, room });
+      } else if (type === 'send_dm') {
+        const target = findUser(step.userId || step.to || step.user) ||
+          db.users.find(u => u.username ===
+            String(step.username || '').trim().toLowerCase() && !u.bot);
+        if (!target || target.bot) throw new Error('User not found.');
+        const text = fillTemplate(step.text, context).trim();
+        if (!text || !validText(text, 4000))
+          throw new Error('Message text is not valid.');
+        const room = dmRoomId(actor.id, target.id);
+        const msg = newMessage({
+          room, authorId: actor.id, text: '[workflow] ' + text
+        });
+        db.messages.push(msg);
+        broadcastToRoom('message',
+          { message: decorateMessage(msg) }, room);
+        results.push({ type, ok: true, messageId: msg.id, room });
+      } else if (type === 'create_task') {
+        const title = fillTemplate(step.title, context).trim();
+        if (!title || title.length > 200)
+          throw new Error('Task title is not valid.');
+        const task = {
+          id: makeId('x'), ownerId: actor.id,
+          created: Date.now(), updated: Date.now(), title,
+          room: String(step.room || item.room || ''),
+          assigneeId: step.assigneeId || null, done: false,
+          dueAt: Number(step.dueAt || 0),
+          notes: String(step.notes || '').slice(0, 1000)
+        };
+        setExtra('task:' + task.id, task);
+        if (!Array.isArray(db.slackExtras)) db.slackExtras = [];
+        db.slackExtras.push({
+          id: makeId('x'), kind: 'list_item', ownerId: actor.id,
+          room: task.room, targetId: null,
+          data: { title, done: false, status: 'todo',
+            workflowId: item.id },
+          created: Date.now(), updated: Date.now()
+        });
+        results.push({ type, ok: true, taskId: task.id });
+      } else {
+        results.push({ type, ok: false, error: 'Unknown step type.' });
+      }
+    } catch (e) {
+      results.push({ type, ok: false, error: e.message });
+    }
+  }
+  item.data.lastRunAt = Date.now();
+  item.updated = Date.now();
+  saveDb();
+  return results;
+}
+function workflowKeywordTrigger(msg) {
+  const author = findUser(msg.authorId);
+  if (!author || author.bot || msg.deleted) return;
+  for (const item of extraItems('workflow', msg.room)) {
+    const d = item.data || {};
+    const trigger = (d.trigger && typeof d.trigger === 'object')
+      ? d.trigger : {};
+    if (typeof d.trigger === 'string' &&
+        ['manual', 'schedule'].includes(d.trigger) &&
+        d.triggerType !== 'keyword')
+      continue;
+    const keyword = d.keyword || trigger.keyword || d.triggerKeyword ||
+      (d.triggerType === 'keyword' && typeof d.trigger === 'string'
+        ? d.trigger : '');
+    if (!keyword || typeof keyword !== 'string') continue;
+    if (!msg.text.toLowerCase().includes(keyword.toLowerCase())) continue;
+    const owner = findUser(item.ownerId);
+    const actor = owner && !owner.bot ? owner : author;
+    runWorkflow(item, actor, {
+      username: author.username, text: msg.text, keyword
+    });
+  }
+}
+
+// Huddles: in-memory presence per room, broadcast over SSE.
+const huddles = new Map();
+function huddleParticipants(room) {
+  const members = huddles.get(room);
+  if (!members) return [];
+  return [...members.values()].map(p => {
+    const u = findUser(p.userId);
+    return {
+      userId: p.userId,
+      username: u ? u.username : '',
+      displayName: u ? (u.displayName || u.username) : '',
+      joinedAt: p.joinedAt, muted: !!p.muted,
+      sharing: !!p.sharing, handRaised: !!p.handRaised
+    };
+  });
+}
+function broadcastHuddle(room) {
+  const payload = { room, participants: huddleParticipants(room) };
+  broadcastToRoom('huddle_state', payload, room);
+  broadcastToRoom('huddle_update', payload, room);
+}
+
+// Background slack work: scheduled workflows and retention soft-deletes.
+const workflowScheduleSeen = new Map();
+let lastRetentionRun = 0;
+function retentionSeconds(data) {
+  const d = data || {};
+  const direct = Number(d.maxAgeSec || d.seconds || 0);
+  if (direct > 0) return direct;
+  const minutes = Number(d.minutes || d.maxAgeMinutes || 0);
+  if (minutes > 0) return minutes * 60;
+  const hours = Number(d.hours || d.maxAgeHours || 0);
+  if (hours > 0) return hours * 3600;
+  const days = Number(d.days || d.retentionDays || d.maxAgeDays || 0);
+  if (days > 0) return days * 86400;
+  return 0;
+}
+function slackBackground(now) {
+  for (const item of extraItems('workflow')) {
+    const d = item.data || {};
+    const every = Number(d.scheduleEverySec || d.everySec ||
+      d.intervalSec ||
+      (d.schedule && typeof d.schedule === 'object'
+        ? d.schedule.everySec : 0) || 0);
+    if ((!every || every < 1) && typeof d.schedule === 'string' &&
+        /^\d{1,2}:\d{2}$/.test(d.schedule)) {
+      const parts = d.schedule.split(':').map(Number);
+      const when = new Date(now);
+      const stamp = when.getFullYear() + '-' + when.getMonth() + '-' +
+        when.getDate() + ' ' + d.schedule;
+      if (when.getHours() === parts[0] && when.getMinutes() === parts[1] &&
+          workflowScheduleSeen.get(item.id) !== stamp) {
+        workflowScheduleSeen.set(item.id, stamp);
+        const owner = findUser(item.ownerId);
+        if (owner && !owner.bot && !owner.banned)
+          runWorkflow(item, owner, {});
+      }
+      continue;
+    }
+    if (!every || every < 1) continue;
+    const last = workflowScheduleSeen.get(item.id);
+    if (last === undefined) {
+      workflowScheduleSeen.set(item.id, now);
+      continue;
+    }
+    if (now - last < every * 1000) continue;
+    workflowScheduleSeen.set(item.id, now);
+    const owner = findUser(item.ownerId);
+    if (owner && !owner.bot && !owner.banned) runWorkflow(item, owner, {});
+  }
+  if (now - lastRetentionRun < 1000) return;
+  lastRetentionRun = now;
+  const roomPolicy = new Map();
+  for (const item of extraItems('retention_policy')) {
+    const sec = retentionSeconds(item.data);
+    if (!sec) continue;
+    if (!roomPolicy.has(item.room) || sec < roomPolicy.get(item.room))
+      roomPolicy.set(item.room, sec);
+  }
+  let globalSec = 0;
+  for (const item of extraItems('data_retention')) {
+    const sec = retentionSeconds(item.data);
+    if (sec && (!globalSec || sec < globalSec)) globalSec = sec;
+  }
+  const filePolicy = new Map();
+  for (const item of extraItems('file_retention')) {
+    const sec = retentionSeconds(item.data);
+    if (!sec) continue;
+    if (!filePolicy.has(item.room) || sec < filePolicy.get(item.room))
+      filePolicy.set(item.room, sec);
+  }
+  if (!roomPolicy.size && !globalSec && !filePolicy.size) return;
+  let changed = false;
+  for (const msg of db.messages) {
+    if (msg.deleted) continue;
+    const sec = roomPolicy.get(msg.room) || globalSec;
+    const fileSec = filePolicy.get(msg.room);
+    const due = (sec && msg.ts < now - sec * 1000) ||
+      (fileSec && (msg.attachments || []).length &&
+        msg.ts < now - fileSec * 1000);
+    if (!due) continue;
+    msg.deleted = true;
+    msg.text = '';
+    msg.history = [];
+    msg.attachments = [];
+    msg.pinned = false;
+    changed = true;
+    broadcastToRoom('message_update',
+      { message: decorateMessage(msg) }, msg.room);
+  }
+  if (changed) saveDb();
+}
+
+// Routes for extras and the features built on them. Returns true when the
+// route was handled.
+async function handleSlackRoutes(req, res, url, user, method, route, parts) {
+  if (route === '/api/extras' && method === 'GET') {
+    const kind = url.searchParams.get('kind') || '';
+    if (kind && !EXTRA_SCOPE[kind])
+      return sendError(res, 400, 'Kind is not valid.'), true;
+    const room = url.searchParams.has('room')
+      ? url.searchParams.get('room') : undefined;
+    const targetId = url.searchParams.has('targetId')
+      ? url.searchParams.get('targetId') : undefined;
+    const items = visibleExtras(user, kind || null, room, targetId);
+    sendJson(res, 200, { items, extras: items });
+    return true;
+  }
+  if (route === '/api/extras' && method === 'POST') {
+    const body = await readBody(req);
+    const kind = String(body.kind || '');
+    if (!EXTRA_SCOPE[kind]) {
+      sendError(res, 400, 'Kind is not valid.');
+      return true;
+    }
+    const room = String(body.room || body.channelId || '');
+    if (room.length > 80 || /[^a-zA-Z0-9_.-]/.test(room)) {
+      sendError(res, 400, 'Room is not valid.');
+      return true;
+    }
+    const targetId = body.targetId || body.target || null;
+    if (targetId !== null &&
+        (typeof targetId !== 'string' || targetId.length > 80)) {
+      sendError(res, 400, 'Target is not valid.');
+      return true;
+    }
+    let data;
+    if (body.data && typeof body.data === 'object' &&
+        !Array.isArray(body.data)) {
+      data = body.data;
+    } else if (body.data !== undefined) {
+      sendError(res, 400, 'Data must be an object.');
+      return true;
+    } else {
+      data = Object.assign({}, body);
+      delete data.kind; delete data.room;
+      delete data.channelId; delete data.targetId; delete data.target;
+    }
+    data = cleanExtraData(data, 0);
+    delete data.token;
+    if (!validExtraData(data, 1) ||
+        JSON.stringify(data).length > EXTRA_MAX_DATA) {
+      sendError(res, 400, 'Data is not valid or is too large.');
+      return true;
+    }
+    if ((data.name !== undefined &&
+          (typeof data.name !== 'string' || data.name.length > 200)) ||
+        (data.title !== undefined &&
+          (typeof data.title !== 'string' || data.title.length > 200))) {
+      sendError(res, 400, 'Name is not valid.');
+      return true;
+    }
+    if (kind === 'workflow' && data.steps !== undefined &&
+        (!Array.isArray(data.steps) || data.steps.length > 20 ||
+         data.steps.some(st => !st || typeof st !== 'object' ||
+           !['post_message', 'send_dm', 'create_task', 'message', 'dm',
+              'task'].includes(String(st.type || ''))))) {
+      sendError(res, 400, 'Workflow steps are not valid.');
+      return true;
+    }
+    if (kind === 'user_group') {
+      const members = data.memberIds || data.members || data.userIds;
+      if (members !== undefined &&
+          (!Array.isArray(members) || members.length > 200 ||
+           members.some(id => typeof id !== 'string'))) {
+        sendError(res, 400, 'Members are not valid.');
+        return true;
+      }
+    }
+    const blocked = extraCreateBlock(user, kind, room);
+    if (blocked) {
+      sendError(res, blocked[0], blocked[1]);
+      return true;
+    }
+    if (kind === 'join_request') {
+      const dupe = extraItems('join_request', room).some(e =>
+        e.ownerId === user.id &&
+        (!e.data.status || e.data.status === 'pending'));
+      if (dupe) {
+        sendError(res, 409, 'You already asked to join that channel.');
+        return true;
+      }
+      data.status = data.status || 'pending';
+    }
+    let token = null;
+    if (EXTRA_TOKEN_KINDS.has(kind)) {
+      token = (kind === 'api_token' ? 'hacko_' : 'ext_') +
+        crypto.randomBytes(24).toString('hex');
+      data.tokenHash = sha256Hex(token);
+      if (kind === 'api_token') {
+        let scopes = data.scopes || data.scope || ['read'];
+        if (typeof scopes === 'string') scopes = scopes.split(/[\s,]+/);
+        data.scopes = (Array.isArray(scopes) ? scopes : ['read'])
+          .map(s => String(s).toLowerCase()).filter(Boolean).slice(0, 10);
+        delete data.scope;
+      } else {
+        data.status = data.status || 'pending';
+        if (!data.expiresAt && data.expires) {
+          const parsed = Date.parse(String(data.expires));
+          if (Number.isFinite(parsed)) data.expiresAt = parsed;
+        }
+        if (!data.expiresAt)
+          data.expiresAt = Date.now() + 7 * 24 * 3600 * 1000;
+      }
+    }
+    const item = {
+      id: makeId('x'), kind, ownerId: user.id, room,
+      targetId: targetId || null, data,
+      created: Date.now(), updated: Date.now()
+    };
+    if (!Array.isArray(db.slackExtras)) db.slackExtras = [];
+    db.slackExtras.push(item);
+    saveDb();
+    audit('extra_created', 'user=' + user.username + ' kind=' + kind +
+      (room ? ' room=' + room : ''));
+    broadcastExtra('extra_created', item);
+    const out = { item: extraJson(item) };
+    if (token) {
+      out.token = token;
+      if (kind === 'api_token') out.apiToken = token;
+      if (kind === 'external_invite') out.inviteToken = token;
+      out.item = Object.assign({}, out.item, { token });
+    }
+    sendJson(res, 201, out);
+    return true;
+  }
+  if (parts.length === 3 && parts[1] === 'extras' &&
+      ['GET', 'PATCH', 'DELETE'].includes(method)) {
+    const item = (db.slackExtras || []).find(e => e.id === parts[2]);
+    if (!item) {
+      sendError(res, 404, 'Not found.');
+      return true;
+    }
+    if (!extraVisible(user, item)) {
+      const scope = EXTRA_SCOPE[item.kind];
+      sendError(res, scope === 'workspace' || scope === 'admin' ? 403 : 404,
+        scope === 'workspace' || scope === 'admin'
+          ? 'No access to that.' : 'Not found.');
+      return true;
+    }
+    if (method === 'GET') {
+      sendJson(res, 200, { item: extraJson(item) });
+      return true;
+    }
+    if (method === 'DELETE') {
+      const blocked = extraWriteBlock(user, item, true, null);
+      if (blocked) {
+        sendError(res, blocked[0], blocked[1]);
+        return true;
+      }
+      db.slackExtras = db.slackExtras.filter(e => e.id !== item.id);
+      saveDb();
+      broadcastExtra('extra_deleted', item);
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+    const body = await readBody(req);
+    let patch;
+    if (body.data && typeof body.data === 'object' &&
+        !Array.isArray(body.data)) {
+      patch = body.data;
+    } else if (body.data !== undefined) {
+      sendError(res, 400, 'Data must be an object.');
+      return true;
+    } else {
+      patch = Object.assign({}, body);
+      delete patch.kind; delete patch.room; delete patch.id;
+    }
+    patch = cleanExtraData(patch, 0);
+    delete patch.token;
+    const blocked = extraWriteBlock(user, item, false, patch);
+    if (blocked) {
+      sendError(res, blocked[0], blocked[1]);
+      return true;
+    }
+    const merged = Object.assign({}, item.data, patch);
+    if (item.data.tokenHash) merged.tokenHash = item.data.tokenHash;
+    if (!validExtraData(merged, 1) ||
+        JSON.stringify(merged).length > EXTRA_MAX_DATA) {
+      sendError(res, 400, 'Data is not valid or is too large.');
+      return true;
+    }
+    if (typeof body.room === 'string' && body.room !== item.room) {
+      if (body.room.length > 80 || /[^a-zA-Z0-9_.-]/.test(body.room)) {
+        sendError(res, 400, 'Room is not valid.');
+        return true;
+      }
+      if (EXTRA_SCOPE[item.kind] === 'channel' && !isMod(user)) {
+        const moveBlock = extraCreateBlock(user, item.kind, body.room);
+        if (moveBlock) {
+          sendError(res, moveBlock[0], moveBlock[1]);
+          return true;
+        }
+      }
+      item.room = body.room;
+    }
+    if (typeof body.targetId === 'string') {
+      if (body.targetId.length > 80) {
+        sendError(res, 400, 'Target is not valid.');
+        return true;
+      }
+      item.targetId = body.targetId || null;
+    }
+    item.data = merged;
+    item.updated = Date.now();
+    let joinedChannel = null;
+    if (item.kind === 'join_request' && patch.status === 'approved') {
+      const channel = findChannel(item.room);
+      const requester = findUser(item.ownerId);
+      if (channel && requester) {
+        materialize(channel);
+        if (!channel.members.includes(requester.id))
+          channel.members.push(requester.id);
+        joinedChannel = channel;
+      }
+    }
+    saveDb();
+    broadcastExtra('extra_updated', item);
+    if (joinedChannel) {
+      broadcastChannel(joinedChannel, user);
+      broadcast('join_request_approved', {
+        item: extraJson(item),
+        channel: channelJson(joinedChannel, findUser(item.ownerId) || user)
+      }, [item.ownerId]);
+    }
+    sendJson(res, 200, { item: extraJson(item) });
+    return true;
+  }
+  if (route === '/api/external/accept' && method === 'POST') {
+    const body = await readBody(req);
+    const token = String(body.token || '');
+    if (!token) {
+      sendError(res, 400, 'Token is not valid.');
+      return true;
+    }
+    const hash = sha256Hex(token);
+    const item = extraItems('external_invite')
+      .find(e => e.data && e.data.tokenHash === hash);
+    if (!item) {
+      sendError(res, 404, 'Invite not found.');
+      return true;
+    }
+    if (item.data.usedAt || item.data.usedBy ||
+        item.data.status === 'accepted') {
+      sendError(res, 404, 'Invite not found.');
+      return true;
+    }
+    if (item.data.expiresAt && item.data.expiresAt < Date.now()) {
+      sendError(res, 404, 'Invite not found.');
+      return true;
+    }
+    const channel = findChannel(item.room);
+    if (!channel) {
+      sendError(res, 404, 'Channel not found.');
+      return true;
+    }
+    materialize(channel);
+    if (!channel.members.includes(user.id)) channel.members.push(user.id);
+    if (item.data.guest && !isMod(user)) user.role = 'guest';
+    item.data.usedAt = Date.now();
+    item.data.usedBy = user.id;
+    item.data.acceptedBy = user.id;
+    item.data.status = 'accepted';
+    item.updated = Date.now();
+    saveDb();
+    audit('external_invite_accepted', 'user=' + user.username +
+      ' room=' + item.room);
+    broadcastExtra('extra_updated', item);
+    broadcastChannel(channel, user);
+    sendJson(res, 200, {
+      ok: true, room: item.room, item: extraJson(item),
+      channel: channelJson(channel, user)
+    });
+    return true;
+  }
+  if (route === '/api/workflows/run' && method === 'POST') {
+    const body = await readBody(req);
+    const id = String(body.workflowId || body.id || '');
+    const item = extraItems('workflow').find(e => e.id === id);
+    if (!item || !extraVisible(user, item)) {
+      sendError(res, 404, 'Workflow not found.');
+      return true;
+    }
+    if (item.ownerId !== user.id && !isMod(user)) {
+      sendError(res, 403,
+        'Only the workflow creator or a mod can run it.');
+      return true;
+    }
+    const results = runWorkflow(item, user, {
+      text: String(body.text || '').slice(0, 1000)
+    });
+    sendJson(res, 200, {
+      ok: true, workflowId: item.id,
+      ran: results.filter(r => r.ok).length, results
+    });
+    return true;
+  }
+  if (route === '/api/summary' && method === 'GET') {
+    const room = url.searchParams.get('room') ||
+      url.searchParams.get('channel') || '';
+    if (!canAccessRoom(user, room)) {
+      sendError(res, 403, 'No access to that room.');
+      return true;
+    }
+    const limit = Math.max(1, Math.min(200,
+      Number(url.searchParams.get('limit') || 50)));
+    const parentId = url.searchParams.get('parentId') || '';
+    const msgs = db.messages
+      .filter(m => m.room === room && !m.deleted && m.text &&
+        (!parentId || m.id === parentId || m.parentId === parentId))
+      .sort((a, b) => a.ts - b.ts)
+      .slice(-limit);
+    const stop = new Set(('the a an and or but if then else for to of in ' +
+      'on at by with is are was were be been it its this that these those ' +
+      'i you he she we they me him her us them my your his our their ' +
+      'do does did have has had will would can could should not no yes ' +
+      'so as from just').split(' '));
+    const freq = {};
+    for (const m of msgs) {
+      for (const word of m.text.toLowerCase().match(/[a-z0-9']+/g) || []) {
+        if (word.length > 2 && !stop.has(word))
+          freq[word] = (freq[word] || 0) + 1;
+      }
+    }
+    const scored = msgs.map((m, idx) => {
+      const words = (m.text.toLowerCase().match(/[a-z0-9']+/g) || [])
+        .filter(w => w.length > 2 && !stop.has(w));
+      const score = words.length
+        ? words.reduce((sum, w) => sum + (freq[w] || 0), 0) /
+          Math.sqrt(words.length)
+        : 0;
+      return { m, idx, score };
+    });
+    const picked = scored.slice()
+      .sort((a, b) => b.score - a.score)
+      .slice(0, Math.min(5, msgs.length))
+      .sort((a, b) => a.idx - b.idx);
+    const bullets = picked.map(({ m }) => {
+      const author = findUser(m.authorId);
+      return {
+        messageId: m.id, authorId: m.authorId,
+        author: m.webhookName ||
+          (author ? (author.displayName || author.username) : 'unknown'),
+        text: m.text, ts: m.ts
+      };
+    });
+    const decisions = msgs
+      .filter(m => /\b(decided|decision|agreed|going with|we will)\b/i
+        .test(m.text))
+      .slice(-5)
+      .map(m => ({ messageId: m.id, authorId: m.authorId,
+        text: m.text, ts: m.ts }));
+    const questions = msgs
+      .filter(m => m.text.trim().endsWith('?'))
+      .slice(-5)
+      .map(m => ({ messageId: m.id, authorId: m.authorId,
+        text: m.text, ts: m.ts }));
+    sendJson(res, 200, {
+      room,
+      summary: bullets.map(b => b.text),
+      summaryText: bullets.map(b => b.text).join(' '),
+      bullets,
+      decisions: decisions.map(d => d.text),
+      questions: questions.map(q => q.text),
+      messageCount: msgs.length,
+      participants: [...new Set(msgs.map(m => {
+        const author = findUser(m.authorId);
+        return m.webhookName ||
+          (author ? (author.displayName || author.username) : 'unknown');
+      }))],
+      participantIds: [...new Set(msgs.map(m => m.authorId))],
+      generatedAt: Date.now()
+    });
+    return true;
+  }
+  if (route === '/api/analytics' && method === 'GET') {
+    if (!isAdmin(user)) {
+      sendError(res, 403, 'Admins only.');
+      return true;
+    }
+    const live = db.messages.filter(m => !m.deleted);
+    const byDay = {};
+    for (const m of live) {
+      const day = new Date(m.ts).toISOString().slice(0, 10);
+      byDay[day] = (byDay[day] || 0) + 1;
+    }
+    const messagesByDay = [];
+    for (let i = 13; i >= 0; i--) {
+      const day = new Date(Date.now() - i * 86400000)
+        .toISOString().slice(0, 10);
+      messagesByDay.push({ day, count: byDay[day] || 0 });
+    }
+    const byRoom = {};
+    const byAuthor = {};
+    let reactions = 0;
+    for (const m of live) {
+      byRoom[m.room] = (byRoom[m.room] || 0) + 1;
+      byAuthor[m.authorId] = (byAuthor[m.authorId] || 0) + 1;
+      for (const voters of Object.values(m.reactions || {}))
+        reactions += voters.length;
+    }
+    const extrasByKind = {};
+    for (const e of db.slackExtras || [])
+      extrasByKind[e.kind] = (extrasByKind[e.kind] || 0) + 1;
+    const searchCounts = {};
+    for (const e of extraItems('search_history')) {
+      const q = String((e.data || {}).q || (e.data || {}).query || '');
+      if (q) searchCounts[q] = (searchCounts[q] || 0) + 1;
+    }
+    sendJson(res, 200, {
+      totals: {
+        users: db.users.filter(u => !u.bot).length,
+        channels: db.channels.length,
+        messages: live.length,
+        files: db.files.length,
+        reactions,
+        pins: live.filter(m => m.pinned).length,
+        extras: (db.slackExtras || []).length
+      },
+      byDay: messagesByDay,
+      activeUsers7d: new Set(live
+        .filter(m => m.ts > Date.now() - 7 * 86400000)
+        .map(m => m.authorId)).size,
+      topUsers: Object.entries(byAuthor)
+        .sort((a, b) => b[1] - a[1]).slice(0, 10)
+        .map(([userId, count]) => ({
+          userId,
+          username: (findUser(userId) || {}).username || userId,
+          displayName: (findUser(userId) || {}).displayName || userId,
+          count
+        })),
+      searches: Object.entries(searchCounts)
+        .sort((a, b) => b[1] - a[1]).slice(0, 10)
+        .map(([q, count]) => ({ q, count })),
+      users: db.users.filter(u => !u.bot).length,
+      channels: db.channels.length,
+      messages: live.length,
+      files: db.files.length,
+      reactions,
+      threads: live.filter(m => m.parentId).length,
+      activeUsers: new Set(live
+        .filter(m => m.ts > Date.now() - 7 * 86400000)
+        .map(m => m.authorId)).size,
+      extras: (db.slackExtras || []).length,
+      extrasByKind,
+      messagesByDay,
+      topChannels: Object.entries(byRoom)
+        .sort((a, b) => b[1] - a[1]).slice(0, 10)
+        .map(([room, count]) => ({
+          room,
+          name: (findChannel(room) || {}).name || room,
+          count
+        })),
+      topPosters: Object.entries(byAuthor)
+        .sort((a, b) => b[1] - a[1]).slice(0, 10)
+        .map(([userId, count]) => ({
+          userId,
+          username: (findUser(userId) || {}).username || userId,
+          count
+        }))
+    });
+    return true;
+  }
+  if (route === '/api/huddles' && method === 'GET') {
+    const roomParam = url.searchParams.get('room');
+    if (roomParam) {
+      if (!canAccessRoom(user, roomParam)) {
+        sendError(res, 403, 'No access to that room.');
+        return true;
+      }
+      const participants = huddleParticipants(roomParam);
+      sendJson(res, 200, {
+        room: roomParam, participants,
+        huddle: { room: roomParam, participants }
+      });
+      return true;
+    }
+    const list = [];
+    for (const room of huddles.keys()) {
+      if (!canAccessRoom(user, room)) continue;
+      const participants = huddleParticipants(room);
+      if (participants.length) list.push({ room, participants });
+    }
+    sendJson(res, 200, { huddles: list });
+    return true;
+  }
+  if (route === '/api/huddles/state' && method === 'GET') {
+    const room = url.searchParams.get('room') || '';
+    if (!canAccessRoom(user, room)) {
+      sendError(res, 403, 'No access to that room.');
+      return true;
+    }
+    const participants = huddleParticipants(room);
+    sendJson(res, 200, {
+      room, participants, huddle: { room, participants }
+    });
+    return true;
+  }
+  if ((route === '/api/huddles/join' || route === '/api/huddles/leave' ||
+       route === '/api/huddles/state') && method === 'POST') {
+    const body = await readBody(req);
+    const room = String(body.room || body.channelId || '');
+    if (!canAccessRoom(user, room) || !isJoined(user, room)) {
+      sendError(res, 403, 'No access to that channel.');
+      return true;
+    }
+    if (!huddles.has(room)) huddles.set(room, new Map());
+    const members = huddles.get(room);
+    if (route === '/api/huddles/join' ||
+        route === '/api/huddles/state') {
+      const existing = members.get(user.id);
+      if (route === '/api/huddles/state' && !existing) {
+        sendError(res, 404, 'You are not in that huddle.');
+        return true;
+      }
+      members.set(user.id, {
+        userId: user.id,
+        joinedAt: existing ? existing.joinedAt : Date.now(),
+        muted: body.muted !== undefined ? !!body.muted
+          : !!(existing && existing.muted),
+        sharing: body.sharing !== undefined ? !!body.sharing
+          : !!(existing && existing.sharing),
+        handRaised: body.handRaised !== undefined ? !!body.handRaised
+          : !!(existing && existing.handRaised)
+      });
+      if (route === '/api/huddles/join')
+        broadcastToRoom('huddle_join', { room, userId: user.id }, room);
+    } else {
+      members.delete(user.id);
+      broadcastToRoom('huddle_leave',
+        { room, userId: user.id }, room);
+    }
+    broadcastHuddle(room);
+    const participants = huddleParticipants(room);
+    sendJson(res, 200, {
+      ok: true, room, participants, huddle: { room, participants }
+    });
+    return true;
+  }
+  return false;
+}
+
 function isPrivateIp(ip) {
   if (net.isIPv4(ip)) {
     const p = ip.split('.').map(Number);
@@ -1525,6 +2773,25 @@ async function handleApi(req, res, url) {
     return handleWebhookPost(req, res, parts[2]);
   }
 
+  if (method === 'GET' && (route === '/api/me' || route === '/api/extras') &&
+      /^Bearer\s+/i.test(req.headers.authorization || '')) {
+    const bearer = bearerAuth(req);
+    if (!bearer) return sendError(res, 401, 'Bad token.');
+    if (!bearer.scopes.includes('read') && !bearer.scopes.includes('*') &&
+        !bearer.scopes.includes('admin'))
+      return sendError(res, 403, 'That token cannot read.');
+    bearer.item.data.lastUsedAt = Date.now();
+    saveDb();
+    if (route === '/api/me') return sendJson(res, 200, stateFor(bearer.user));
+    const kind = url.searchParams.get('kind') || '';
+    if (kind && !EXTRA_SCOPE[kind])
+      return sendError(res, 400, 'Kind is not valid.');
+    const room = url.searchParams.has('room')
+      ? url.searchParams.get('room') : undefined;
+    const items = visibleExtras(bearer.user, kind || null, room, undefined);
+    return sendJson(res, 200, { items, extras: items });
+  }
+
   const auth = currentSession(req);
   if (!auth) return sendError(res, 401, 'Not logged in.');
   const user = auth.user;
@@ -1534,6 +2801,9 @@ async function handleApi(req, res, url) {
       return sendError(res, 403, 'Bad request. Reload the page and try again.');
     }
   }
+
+  if (await handleSlackRoutes(req, res, url, user, method, route, parts))
+    return;
 
   if (route === '/api/logout' && method === 'POST') {
     delete db.sessions[auth.hash];
@@ -1647,11 +2917,14 @@ async function handleApi(req, res, url) {
   }
   if (route === '/api/channels/browse' && method === 'GET') {
     return sendJson(res, 200, {
-      channels: db.channels.filter(c => !c.private && !c.archived)
+      channels: db.channels.filter(c => !c.private && !c.archived &&
+        (!isGuest(user) || explicitMember(c, user.id)))
         .map(c => channelJson(c, user))
     });
   }
   if (route === '/api/channels' && method === 'POST') {
+    if (isGuest(user))
+      return sendError(res, 403, 'Guests cannot create channels.');
     const body = await readBody(req);
     const name = String(body.name || '').trim().toLowerCase()
       .replace(/\s+/g, '-').replace(/[^a-z0-9-_]/g, '')
@@ -1743,6 +3016,8 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { channel: channelJson(channel, user) });
     }
     if (sub === 'join' && method === 'POST') {
+      if (isGuest(user) && !explicitMember(channel, user.id))
+        return sendError(res, 403, 'Guests can only join channels they are invited to.');
       if (channel.private && !isMember(channel, user.id))
         return sendError(res, 403, 'That channel is private.');
       if (channel.archived && !isMember(channel, user.id))
@@ -1766,6 +3041,8 @@ async function handleApi(req, res, url) {
     }
     if (sub === 'invite' && method === 'POST') {
       const body = await readBody(req);
+      if (isGuest(user))
+        return sendError(res, 403, 'Guests cannot invite people.');
       if (!isMember(channel, user.id) && !user.admin)
         return sendError(res, 403, 'Only members can invite people.');
       const target = findUser(body.userId) ||
@@ -1999,7 +3276,7 @@ async function handleApi(req, res, url) {
       return sendError(res, 429, 'Slow down a bit.');
     const body = await readBody(req);
     const room = String(body.room || '');
-    const text = String(body.text || '').trim();
+    let text = String(body.text || '').trim();
     const sendAt = Number(body.sendAt || 0);
     const hasAttachments = Array.isArray(body.attachments) &&
       body.attachments.length > 0;
@@ -2046,6 +3323,7 @@ async function handleApi(req, res, url) {
       saveDb();
       return sendJson(res, 201, { scheduled: scheduledJson(scheduled) });
     }
+    text = moderationRedact(room, text);
     const msg = newMessage({
       room, authorId: user.id, text, parentId, attachments, quoteId
     });
@@ -2068,6 +3346,9 @@ async function handleApi(req, res, url) {
           { message: decorateMessage(parent) }, room);
       }
     }
+    groupMentionEvents(user, room, text, msg);
+    moderationFlag(user, room, msg);
+    workflowKeywordTrigger(msg);
     return sendJson(res, 201, { message: decorated });
   }
   if (route === '/api/polls' && method === 'POST') {
@@ -2980,7 +4261,7 @@ async function handleApi(req, res, url) {
           ' target=' + target.username);
       } else {
         const role = String(body.role || '');
-        if (!['admin', 'mod', 'member'].includes(role))
+        if (!['admin', 'mod', 'member', 'guest'].includes(role))
           return sendError(res, 400, 'Role is not valid.');
         target.role = role;
         target.admin = role === 'admin';
@@ -3229,15 +4510,30 @@ async function handleApi(req, res, url) {
   if ((route === '/api/call/signal' || route === '/api/calls/signal' ||
        route === '/api/call-signal') && method === 'POST') {
     const body = await readBody(req);
-    const target = targetUser(body);
-    if (!target || target.bot || target.id === user.id)
-      return sendError(res, 400, 'User not found.');
     const kinds = ['offer','answer','ice','hangup','ring','accept',
-      'decline','join','leave','end','screen-start','screen-stop'];
+      'decline','join','leave','end','screen-start','screen-stop',
+      'huddle-join','huddle-leave','raise-hand','call-reaction',
+      'call-chat'];
     const kind = String(body.kind || body.type || '');
     if (!kinds.includes(kind))
       return sendError(res, 400, 'Call signal is not valid.');
     const room = String(body.room || '');
+    const target = findUser(body.toUserId) || targetUser(body);
+    if (!target || target.bot || target.id === user.id) {
+      // Huddle style signals can go to the whole room with no target.
+      if (room && !dmParts(room) && canAccessRoom(user, room) &&
+          isJoined(user, room)) {
+        if (JSON.stringify(body.data || null).length > 16000)
+          return sendError(res, 400, 'Call signal is too large.');
+        broadcastToRoom('call_signal', {
+          fromUserId: user.id, toUserId: null, room, kind, type: kind,
+          signal: body.signal !== undefined ? body.signal : null,
+          data: body.data !== undefined ? body.data : null
+        }, room);
+        return sendJson(res, 200, { ok: true });
+      }
+      return sendError(res, 400, 'User not found.');
+    }
     if (room && !room.startsWith('dm.') &&
         (!canAccessRoom(user, room) || !canAccessRoom(target, room)))
       return sendError(res, 403, 'Not a member of that channel.');
@@ -3296,6 +4592,7 @@ async function handleApi(req, res, url) {
 // Reminders and scheduled messages.
 const backgroundTimer = setInterval(() => {
   const now = Date.now();
+  try { slackBackground(now); } catch (e) {}
   let changed = false;
   for (const r of db.reminders) {
     if (!r.done && r.fireAt <= now) {

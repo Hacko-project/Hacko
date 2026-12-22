@@ -176,6 +176,12 @@ struct CustomEmoji {
 struct SavedSearch {
   std::string id, userId, q;
 };
+// Generic feature record. dataJson is a JSON object string, encrypted at
+// rest in the extras table like message text.
+struct Extra {
+  std::string id, kind, ownerId, room, targetId, dataJson;
+  long long created = 0, updated = 0;
+};
 struct Db {
   std::vector<User> users;
   std::vector<Channel> channels;
@@ -202,6 +208,7 @@ struct Db {
   std::vector<Bookmark> bookmarks;
   std::vector<CustomEmoji> emoji;
   std::vector<SavedSearch> savedSearches;
+  std::vector<Extra> extras;
   std::vector<std::string> wordFilter;
   std::string workspaceName = "Hacko";
   std::string workspaceIcon;
@@ -767,6 +774,13 @@ CREATE TABLE IF NOT EXISTS custom_emoji(
 CREATE TABLE IF NOT EXISTS saved_searches(
   id TEXT PRIMARY KEY, user_id TEXT NOT NULL, q TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS word_filter(word TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS extras(
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, owner_id TEXT NOT NULL,
+  room TEXT NOT NULL, target_id TEXT NOT NULL, data_enc TEXT NOT NULL,
+  created INTEGER NOT NULL, updated INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_extras_kind_owner ON extras(kind, owner_id);
+CREATE INDEX IF NOT EXISTS idx_extras_kind_room ON extras(kind, room);
+CREATE INDEX IF NOT EXISTS idx_extras_owner ON extras(owner_id);
 )SQL";
 
 // Caller holds g_dbMutex. Syncs the whole in-memory model to SQL in one
@@ -788,7 +802,7 @@ static bool saveDbLocked() {
                         "canvas", "tasks", "events", "bookmarks", "drafts",
                         "room_prefs", "thread_follows", "blocks", "user_mutes",
                         "keyword_alerts", "saved_searches", "login_history",
-                        "commands", "autoreplies", "custom_emoji", "word_filter",
+                        "commands", "autoreplies", "custom_emoji", "word_filter", "extras",
                         "audit", "workspace", "messages", "files", "channels",
                         "users", "meta"})
     del(t);
@@ -1046,6 +1060,14 @@ static bool saveDbLocked() {
   for (auto& w : g_db.wordFilter)
     run("INSERT OR IGNORE INTO word_filter VALUES(?1)",
         [&](Stmt& st) { st.bind(1, w); });
+  for (auto& e : g_db.extras)
+    run("INSERT INTO extras VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        [&](Stmt& st) {
+          st.bind(1, e.id); st.bind(2, e.kind); st.bind(3, e.ownerId);
+          st.bind(4, e.room); st.bind(5, e.targetId);
+          st.bind(6, encryptField(e.dataJson));
+          st.bind(7, e.created); st.bind(8, e.updated);
+        });
   if (!ok) {
     sqlExec("ROLLBACK");
     std::cerr << "[hacko] could not save database\n";
@@ -1410,6 +1432,16 @@ static bool loadFromSql() {
       g_db.savedSearches.push_back({ss.text(0), ss.text(1), ss.text(2)});
     Stmt wf("SELECT word FROM word_filter");
     while (wf.ok() && wf.stepRow()) g_db.wordFilter.push_back(wf.text(0));
+    Stmt ex("SELECT id,kind,owner_id,room,target_id,data_enc,created,updated "
+            "FROM extras ORDER BY created, id");
+    while (ex.ok() && ex.stepRow()) {
+      Extra e;
+      e.id = ex.text(0); e.kind = ex.text(1); e.ownerId = ex.text(2);
+      e.room = ex.text(3); e.targetId = ex.text(4);
+      dec(ex.text(5), e.dataJson);
+      e.created = ex.integer(6); e.updated = ex.integer(7);
+      if (!e.id.empty() && !e.kind.empty()) g_db.extras.push_back(e);
+    }
   }
   return ok && !g_db.users.empty();
 }

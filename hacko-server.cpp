@@ -297,14 +297,23 @@ static std::vector<std::string> dmAudience(const std::string& room) {
   out.push_back(rest.substr(dot + 1));
   return out;
 }
+static bool isGuestLocked(const std::string& userId) {
+  const User* u = findUserLocked(userId);
+  return u && u->role == "guest";
+}
 static bool isChannelMemberLocked(const Channel& c, const std::string& userId) {
-  if (!c.membersSet && !c.isPrivate) return true;  // old/seeded public channel
+  // Guests only count as members when they are on the explicit list.
+  if (!c.membersSet && !c.isPrivate && !isGuestLocked(userId))
+    return true;  // old/seeded public channel
   return containsId(c.members, userId);
 }
 static std::vector<std::string> effectiveMembersLocked(const Channel& c) {
   if (!c.membersSet && !c.isPrivate) {
     std::vector<std::string> out;
-    for (auto& u : g_db.users) if (!u.bot) out.push_back(u.id);
+    for (auto& u : g_db.users)
+      if (!u.bot && u.role != "guest") out.push_back(u.id);
+    for (auto& id : c.members)
+      if (!containsId(out, id)) out.push_back(id);
     return out;
   }
   return c.members;
@@ -317,6 +326,7 @@ static void materializeMembersLocked(Channel& c) {
   c.membersSet = true;
 }
 static bool canSeeChannelLocked(const User& user, const Channel& c) {
+  if (user.role == "guest") return isChannelMemberLocked(c, user.id);
   return !c.isPrivate || isChannelMemberLocked(c, user.id);
 }
 // Read access: DM participant, private member, or anyone for public preview.
@@ -379,6 +389,438 @@ static bool containsWordFilteredLocked(const std::string& text) {
     if (!word.empty() && lower.find(word) != std::string::npos) return true;
   return false;
 }
+// ---- Generic extras (Slack parity features) ----
+// Forward declarations for helpers defined below.
+static Json decorateMessageLocked(const Message& m, const std::string& viewerId);
+static std::string dmRoomId(const std::string& a, const std::string& b);
+static std::string postBlockReasonLocked(const User& user,
+                                         const std::string& room,
+                                         const std::string& text, int& status);
+
+// Scope: 1 private, 2 channel, 3 workspace, 4 admin, 0 unknown kind.
+static int extraScope(const std::string& kind) {
+  static const char* privateKinds[] = {
+      "message_template", "quick_reply", "saved_section", "later_item",
+      "search_history", "status_preset", "sidebar_section", "section_channel",
+      "notification_schedule", "email_digest", "mobile_push",
+      "desktop_notification", "device", "onboarding", "emoji_alias",
+      "profile_extra", "call_history", "missed_call", "focus_setting",
+      "accessibility_setting", "api_token", "personal_note", "search_preset"};
+  static const char* channelKinds[] = {
+      "canvas_doc", "list_board", "list_item", "huddle_note", "workflow",
+      "clip", "file_comment", "file_version", "file_share", "message_report",
+      "join_request", "external_invite", "channel_manager", "shared_channel",
+      "channel_permission", "posting_permission", "retention_policy",
+      "file_retention", "moderation_rule", "dlp_rule"};
+  static const char* workspaceKinds[] = {
+      "user_group", "bot_app", "outgoing_webhook", "canvas_template",
+      "list_template", "workflow_template", "channel_template",
+      "custom_profile_field", "org_chart", "guest_access"};
+  static const char* adminKinds[] = {
+      "role_permission", "sso_config", "scim_config", "ekm_config",
+      "compliance_export", "domain_setting", "session_policy",
+      "password_policy", "ip_allowlist", "audit_saved_filter",
+      "data_retention", "invite_approval"};
+  for (auto* k : privateKinds) if (kind == k) return 1;
+  for (auto* k : channelKinds) if (kind == k) return 2;
+  for (auto* k : workspaceKinds) if (kind == k) return 3;
+  for (auto* k : adminKinds) if (kind == k) return 4;
+  return 0;
+}
+static bool extraKindIn(const std::string& kind, const char* const* list,
+                        size_t count) {
+  for (size_t i = 0; i < count; i++) if (kind == list[i]) return true;
+  return false;
+}
+// Channel kinds a mod, admin or the channel creator may write.
+static bool extraRestrictedChannelKind(const std::string& kind) {
+  static const char* kinds[] = {
+      "external_invite", "channel_manager", "shared_channel",
+      "channel_permission", "posting_permission", "retention_policy",
+      "file_retention", "moderation_rule", "dlp_rule"};
+  return extraKindIn(kind, kinds, sizeof(kinds) / sizeof(kinds[0]));
+}
+// Channel kinds allowed in a DM room.
+static bool extraDmKind(const std::string& kind) {
+  static const char* kinds[] = {"canvas_doc", "list_board", "list_item",
+                                "huddle_note", "clip", "workflow",
+                                "file_comment"};
+  return extraKindIn(kind, kinds, sizeof(kinds) / sizeof(kinds[0]));
+}
+// Workspace kinds needing more than a plain member to write.
+// Returns 2 for mod and above, 3 for admin and above, 0 for any member.
+static int extraWorkspaceWriteLevel(const std::string& kind) {
+  if (kind == "user_group") return 2;
+  static const char* adminKinds[] = {"bot_app", "outgoing_webhook",
+      "custom_profile_field", "org_chart", "guest_access"};
+  if (extraKindIn(kind, adminKinds, sizeof(adminKinds) / sizeof(adminKinds[0])))
+    return 3;
+  return 0;
+}
+static bool extraData(const Extra& extra, Json& out) {
+  JsonParser parser(extra.dataJson);
+  if (!parser.parse(out) || out.type != Json::Obj) {
+    out = Json::object();
+    return false;
+  }
+  return true;
+}
+static void jsonRemoveKey(Json& obj, const std::string& key) {
+  if (obj.type != Json::Obj) return;
+  obj.obj.erase(std::remove_if(obj.obj.begin(), obj.obj.end(),
+      [&](const std::pair<std::string, Json>& kv) { return kv.first == key; }),
+      obj.obj.end());
+}
+static Json extraJson(const Extra& extra) {
+  Json data;
+  extraData(extra, data);
+  // Token hashes never leave the server.
+  jsonRemoveKey(data, "token");
+  jsonRemoveKey(data, "tokenHash");
+  Json j = Json::object();
+  j.set("id", Json::string(extra.id));
+  j.set("kind", Json::string(extra.kind));
+  j.set("ownerId", Json::string(extra.ownerId));
+  j.set("room", Json::string(extra.room));
+  j.set("targetId", Json::string(extra.targetId));
+  j.set("data", data);
+  j.set("created", Json::number(static_cast<double>(extra.created)));
+  j.set("updated", Json::number(static_cast<double>(extra.updated)));
+  return j;
+}
+static bool validExtraString(const std::string& s) {
+  return s.size() <= 8000 && validUtf8(s) && !hasControl(s, true);
+}
+static bool validExtraValue(const Json& value, int depth) {
+  if (depth > 6) return false;
+  switch (value.type) {
+    case Json::Null:
+    case Json::Bool:
+      return true;
+    case Json::Num:
+      return std::isfinite(value.num);
+    case Json::Str:
+      return validExtraString(value.str);
+    case Json::Arr:
+      if (value.arr.size() > 200) return false;
+      for (auto& item : value.arr)
+        if (!validExtraValue(item, depth + 1)) return false;
+      return true;
+    case Json::Obj:
+      if (value.obj.size() > 200) return false;
+      for (auto& kv : value.obj) {
+        if (kv.first.size() > 200 || !validUtf8(kv.first) ||
+            hasControl(kv.first, false))
+          return false;
+        if (!validExtraValue(kv.second, depth + 1)) return false;
+      }
+      return true;
+  }
+  return false;
+}
+static bool validExtraDataObject(const Json& data) {
+  return data.type == Json::Obj && validExtraValue(data, 1) &&
+         jsonStringify(data).size() <= 20000;
+}
+static bool validExtraTargetId(const std::string& targetId) {
+  if (targetId.size() > 80) return false;
+  for (char c : targetId) {
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' ||
+              c == ':';
+    if (!ok) return false;
+  }
+  return true;
+}
+static bool isChannelManagerLocked(const User& user, const std::string& room) {
+  for (auto& extra : g_db.extras) {
+    if (extra.kind != "channel_manager" || extra.room != room) continue;
+    if (extra.targetId == user.id) return true;
+    Json data;
+    if (extraData(extra, data) && data.getStr("userId") == user.id)
+      return true;
+  }
+  return false;
+}
+// Caller holds g_dbMutex.
+static bool canReadExtraLocked(const User& user, const Extra& extra) {
+  int scope = extraScope(extra.kind);
+  if (scope == 1) return extra.ownerId == user.id;
+  if (scope == 4) return isAdminOrAbove(user);
+  if (scope == 3) return true;
+  if (scope == 2) {
+    if (extra.kind == "join_request" || extra.kind == "message_report")
+      return extra.ownerId == user.id || isModOrAbove(user);
+    return canAccessRoomLocked(user, extra.room);
+  }
+  return false;
+}
+// Caller holds g_dbMutex. Create permission for a kind in a room.
+static bool canCreateExtraLocked(const User& user, const std::string& kind,
+                                 const std::string& room, int& status,
+                                 std::string& error) {
+  status = 403;
+  error = "You cannot do that.";
+  int scope = extraScope(kind);
+  if (scope == 0) { status = 400; error = "Kind is not valid."; return false; }
+  if (scope == 1) return true;
+  if (scope == 4) {
+    if (isAdminOrAbove(user)) return true;
+    error = "Admins only.";
+    return false;
+  }
+  if (scope == 3) {
+    int level = extraWorkspaceWriteLevel(kind);
+    if (level == 3 && !isAdminOrAbove(user)) {
+      error = "Admins only.";
+      return false;
+    }
+    if (level == 2 && !isModOrAbove(user)) {
+      error = "Mods only.";
+      return false;
+    }
+    if (level == 0 && user.role == "guest") return false;
+    return true;
+  }
+  // Channel scope.
+  if (room.empty()) {
+    status = 400;
+    error = "Room is required.";
+    return false;
+  }
+  if (room.rfind("dm.", 0) == 0) {
+    if (!extraDmKind(kind)) {
+      status = 400;
+      error = "That kind needs a channel.";
+      return false;
+    }
+    if (!canAccessRoomLocked(user, room)) return false;
+    return true;
+  }
+  const Channel* channel = findChannelLocked(room);
+  if (!channel) {
+    status = 404;
+    error = "Channel not found.";
+    return false;
+  }
+  if (kind == "join_request") return true;  // even private, not a member
+  if (extraRestrictedChannelKind(kind)) {
+    if (isModOrAbove(user) || channel->createdBy == user.id) return true;
+    error = "Only mods or the channel creator can do that.";
+    return false;
+  }
+  if (!isJoinedRoomLocked(user, room)) {
+    error = "Join the channel to do that.";
+    return false;
+  }
+  return true;
+}
+// Caller holds g_dbMutex. Update and delete permission for an existing item.
+static bool canModifyExtraLocked(const User& user, const Extra& extra) {
+  int scope = extraScope(extra.kind);
+  if (scope == 1) return extra.ownerId == user.id;
+  if (scope == 4) return isAdminOrAbove(user);
+  if (scope == 3) {
+    int level = extraWorkspaceWriteLevel(extra.kind);
+    if (level == 3) return isAdminOrAbove(user);
+    if (level == 2) return isModOrAbove(user);
+    return extra.ownerId == user.id || isAdminOrAbove(user);
+  }
+  if (scope == 2) {
+    if (extraRestrictedChannelKind(extra.kind)) {
+      const Channel* channel = findChannelLocked(extra.room);
+      return isModOrAbove(user) ||
+             (channel && channel->createdBy == user.id);
+    }
+    if (extra.kind == "join_request" || extra.kind == "message_report")
+      return extra.ownerId == user.id || isModOrAbove(user);
+    if (extra.kind == "canvas_doc" || extra.kind == "list_board" ||
+        extra.kind == "list_item" || extra.kind == "huddle_note")
+      return isJoinedRoomLocked(user, extra.room);
+    return extra.ownerId == user.id || isModOrAbove(user);
+  }
+  return false;
+}
+
+// Workflow execution. Caller holds g_dbMutex and broadcasts the generated
+// messages after dropping the lock.
+struct GeneratedMsg {
+  std::string room;
+  Json decorated;
+};
+static const char* WORKFLOW_MARKER = "[workflow] ";
+static bool runWorkflowStepsLocked(Extra workflow, User runner,
+                                   std::vector<GeneratedMsg>& generated,
+                                   int& ran, std::string& error) {
+  ran = 0;
+  error = "Workflow is not valid.";
+  Json data;
+  if (!extraData(workflow, data)) return false;
+  Json stepsHolder = Json::array();
+  const Json* steps = data.find("steps");
+  if (!steps || steps->type != Json::Arr || steps->arr.empty()) {
+    // Panel shape: stepMessage / stepDmUser+stepDmText / stepTask.
+    if (!trim(data.getStr("stepMessage")).empty()) {
+      Json st = Json::object();
+      st.set("type", Json::string("post_message"));
+      st.set("text", Json::string(data.getStr("stepMessage")));
+      stepsHolder.arr.push_back(st);
+    }
+    if (!data.getStr("stepDmUser").empty()) {
+      Json st = Json::object();
+      st.set("type", Json::string("send_dm"));
+      st.set("userId", Json::string(data.getStr("stepDmUser")));
+      st.set("text", Json::string(data.getStr("stepDmText")));
+      stepsHolder.arr.push_back(st);
+    }
+    if (!trim(data.getStr("stepTask")).empty()) {
+      Json st = Json::object();
+      st.set("type", Json::string("create_task"));
+      st.set("title", Json::string(data.getStr("stepTask")));
+      stepsHolder.arr.push_back(st);
+    }
+    steps = &stepsHolder;
+  }
+  if (steps->arr.empty() || steps->arr.size() > 10) {
+    error = "Workflow needs 1 to 10 steps.";
+    return false;
+  }
+  struct Plan {
+    std::string type, room, userId, text, title;
+  };
+  std::vector<Plan> plans;
+  for (auto& step : steps->arr) {
+    if (step.type != Json::Obj) return false;
+    Plan plan;
+    plan.type = step.getStr("type");
+    if (plan.type == "message") plan.type = "post_message";
+    if (plan.type == "dm") plan.type = "send_dm";
+    if (plan.type == "task") plan.type = "create_task";
+    plan.room = step.getStr("room", workflow.room);
+    if (plan.room.empty()) plan.room = workflow.room;
+    plan.userId = step.getStr("userId");
+    plan.text = trim(step.getStr("text"));
+    plan.title = trim(step.getStr("title", plan.text));
+    if (plan.type == "post_message") {
+      if (plan.room.empty() || !validRoomId(plan.room) ||
+          plan.text.empty() || plan.text.size() > 3900 ||
+          hasControl(plan.text, true) || !validUtf8(plan.text)) {
+        error = "Workflow step is not valid.";
+        return false;
+      }
+      if (!canPostRoomLocked(runner, plan.room)) {
+        error = "Workflow cannot post in that room.";
+        return false;
+      }
+      int blockStatus = 403;
+      std::string reason =
+          postBlockReasonLocked(runner, plan.room, plan.text, blockStatus);
+      if (!reason.empty()) { error = reason; return false; }
+    } else if (plan.type == "send_dm") {
+      const User* target = findUserLocked(plan.userId);
+      if (!target || target->bot || plan.text.empty() ||
+          plan.text.size() > 3900 || hasControl(plan.text, true) ||
+          !validUtf8(plan.text)) {
+        error = "Workflow step is not valid.";
+        return false;
+      }
+      plan.room = dmRoomId(runner.id, plan.userId);
+      int blockStatus = 403;
+      std::string reason =
+          postBlockReasonLocked(runner, plan.room, plan.text, blockStatus);
+      if (!reason.empty()) { error = reason; return false; }
+    } else if (plan.type == "create_task") {
+      if (plan.title.empty() || plan.title.size() > 300 ||
+          hasControl(plan.title, true) || !validUtf8(plan.title)) {
+        error = "Workflow step is not valid.";
+        return false;
+      }
+      if (!plan.room.empty() &&
+          (!validRoomId(plan.room) || !canPostRoomLocked(runner, plan.room))) {
+        error = "Workflow cannot use that room.";
+        return false;
+      }
+    } else {
+      error = "Workflow step type is not valid.";
+      return false;
+    }
+    plans.push_back(plan);
+  }
+  for (auto& plan : plans) {
+    if (plan.type == "post_message" || plan.type == "send_dm") {
+      Message msg;
+      msg.id = makeId("m");
+      msg.room = plan.room;
+      msg.authorId = runner.id;
+      msg.text = std::string(WORKFLOW_MARKER) + plan.text;
+      msg.ts = nowMs();
+      g_db.messages.push_back(msg);
+      GeneratedMsg out;
+      out.room = plan.room;
+      out.decorated = decorateMessageLocked(g_db.messages.back(), runner.id);
+      generated.push_back(out);
+    } else if (plan.type == "create_task") {
+      Extra item;
+      item.id = makeId("x");
+      item.kind = "list_item";
+      item.ownerId = runner.id;
+      item.room = plan.room;
+      Json itemData = Json::object();
+      itemData.set("title", Json::string(plan.title));
+      itemData.set("done", Json::boolean(false));
+      itemData.set("status", Json::string("todo"));
+      itemData.set("workflowId", Json::string(workflow.id));
+      item.dataJson = jsonStringify(itemData);
+      item.created = item.updated = nowMs();
+      g_db.extras.push_back(item);
+      if (!plan.room.empty() && plan.room.rfind("dm.", 0) != 0 &&
+          findChannelLocked(plan.room)) {
+        TaskItem task;
+        task.id = makeId("task");
+        task.channelId = plan.room;
+        task.title = plan.title;
+        task.createdBy = runner.id;
+        task.created = nowMs();
+        g_db.tasks.push_back(task);
+      }
+    }
+    ran++;
+  }
+  return true;
+}
+// Last keyword or scheduled run per workflow, for pacing. Guarded by
+// g_dbMutex like the other pacing maps.
+static std::map<std::string, long long> g_workflowLastRunAt;
+
+// Huddles: in-memory only, room to participants.
+struct HuddleParticipant {
+  std::string userId;
+  bool muted = false;
+  bool sharing = false;
+  long long joinedAt = 0;
+};
+static std::mutex g_huddleMutex;
+static std::map<std::string, std::vector<HuddleParticipant>> g_huddles;
+static Json huddleParticipantsJson(
+    const std::vector<HuddleParticipant>& participants) {
+  Json list = Json::array();
+  for (auto& p : participants) {
+    Json j = Json::object();
+    j.set("userId", Json::string(p.userId));
+    j.set("muted", Json::boolean(p.muted));
+    j.set("sharing", Json::boolean(p.sharing));
+    j.set("joinedAt", Json::number(static_cast<double>(p.joinedAt)));
+    list.arr.push_back(j);
+  }
+  return list;
+}
+static std::vector<HuddleParticipant> huddleSnapshot(const std::string& room) {
+  std::lock_guard<std::mutex> lock(g_huddleMutex);
+  auto it = g_huddles.find(room);
+  return it == g_huddles.end() ? std::vector<HuddleParticipant>()
+                               : it->second;
+}
+
 // Slow mode and autoreply pacing. Only touched while holding g_dbMutex.
 static std::map<std::string, long long> g_lastPostAt;
 static std::map<std::string, long long> g_lastAutoreplyAt;
@@ -396,6 +838,86 @@ static std::string postBlockReasonLocked(const User& user,
   if (!text.empty() && containsWordFilteredLocked(text)) {
     status = 400;
     return "That message contains a blocked word.";
+  }
+  if (channel && !text.empty()) {
+    // Channel rules stored as extras: broadcast mentions, DLP keywords
+    // and moderation limits.
+    std::string lower = toLower(text);
+    bool broadcastMention =
+        lower.find("@channel") != std::string::npos ||
+        lower.find("@here") != std::string::npos ||
+        lower.find("@everyone") != std::string::npos;
+    for (auto& extra : g_db.extras) {
+      if (extra.room != room) continue;
+      if (extra.kind != "posting_permission" && extra.kind != "dlp_rule" &&
+          extra.kind != "moderation_rule" &&
+          extra.kind != "channel_permission")
+        continue;
+      Json data;
+      if (!extraData(extra, data)) continue;
+      if (extra.kind == "posting_permission") {
+        std::string whoPost = data.getStr("whoCanPost");
+        if ((whoPost == "mods" && !isModOrAbove(user) &&
+             !isChannelManagerLocked(user, room)) ||
+            (whoPost == "managers" && !isModOrAbove(user) &&
+             !isChannelManagerLocked(user, room))) {
+          status = 403;
+          return "You cannot post in this channel.";
+        }
+        std::string whoBroadcast = data.getStr("whoCanBroadcast",
+                                               data.getStr("broadcast"));
+        if (broadcastMention &&
+            (whoBroadcast == "nobody" ||
+             (whoBroadcast == "mods" && !isModOrAbove(user) &&
+              !isChannelManagerLocked(user, room)))) {
+          status = 403;
+          return "Only mods can mention the whole channel here.";
+        }
+      }
+      if (extra.kind == "channel_permission") {
+        std::string group = toLower(data.getStr("group"));
+        bool mine = (group == "members" && user.role == "member") ||
+                    (group == "guests" && user.role == "guest") ||
+                    (group == "mods" && user.role == "mod") ||
+                    (group == "admins" && isAdminOrAbove(user));
+        const Json* canPost = data.find("canPost");
+        if (mine && canPost && canPost->type == Json::Bool &&
+            !canPost->b && !isAdminOrAbove(user)) {
+          status = 403;
+          return "You cannot post in this channel.";
+        }
+      }
+      if (extra.kind == "dlp_rule") {
+        std::string keyword = toLower(trim(data.getStr("keyword", data.getStr("pattern", data.getStr("rule")))));
+        if (!keyword.empty() && lower.find(keyword) != std::string::npos) {
+          auditDetail("dlp_blocked", "user=" + user.username + " room=" + room);
+          status = 400;
+          return "That message was blocked by a data loss prevention rule.";
+        }
+      }
+      if (extra.kind == "moderation_rule") {
+        const Json* caps = data.find("maxCapsPercent");
+        if (caps && caps->type == Json::Num && caps->num > 0) {
+          long long letters = 0, upper = 0;
+          for (char c : text) {
+            if (c >= 'a' && c <= 'z') letters++;
+            else if (c >= 'A' && c <= 'Z') { letters++; upper++; }
+          }
+          if (letters >= 5 &&
+              upper * 100 > static_cast<long long>(caps->num) * letters) {
+            status = 400;
+            return "That message has too many capital letters.";
+          }
+        }
+        if (data.getBool("blockLinks") &&
+            (lower.find("http://") != std::string::npos ||
+             lower.find("https://") != std::string::npos ||
+             lower.find("www.") != std::string::npos)) {
+          status = 400;
+          return "Links are not allowed in this channel.";
+        }
+      }
+    }
   }
   if (channel && channel->slowModeSec > 0 && !isModOrAbove(user)) {
     auto it = g_lastPostAt.find(user.id + "|" + room);
@@ -885,16 +1407,30 @@ static void broadcastToRoom(const std::string& event, const Json& data,
     return;
   }
   std::vector<std::string> members;
-  bool isPrivate = false;
+  bool restricted = false;
   {
     std::lock_guard<std::mutex> lock(g_dbMutex);
     const Channel* c = findChannelLocked(room);
     if (c && c->isPrivate) {
-      isPrivate = true;
+      restricted = true;
       members = effectiveMembersLocked(*c);
+    } else if (c) {
+      // Public rooms go to everyone except guests who are not members.
+      std::vector<std::string> effective = effectiveMembersLocked(*c);
+      bool anyGuestOutsider = false;
+      for (auto& u : g_db.users)
+        if (u.role == "guest" && !containsId(effective, u.id))
+          anyGuestOutsider = true;
+      if (anyGuestOutsider) {
+        restricted = true;
+        for (auto& u : g_db.users)
+          if (!u.bot &&
+              (u.role != "guest" || containsId(effective, u.id)))
+            members.push_back(u.id);
+      }
     }
   }
-  if (isPrivate) broadcast(event, data, &members);
+  if (restricted) broadcast(event, data, &members);
   else broadcast(event, data, nullptr);
 }
 static void broadcastChannel(const std::string& event, const Channel& channel,
@@ -1318,6 +1854,7 @@ static void backgroundLoop() {
     struct DueMessage { Json decorated; std::string room; Json parent; bool hasParent; };
     std::vector<DueReminder> dueReminders;
     std::vector<DueMessage> dueMessages;
+    std::vector<GeneratedMsg> workflowMsgs;
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
       long long now = nowMs();
@@ -1367,6 +1904,101 @@ static void backgroundLoop() {
         }
         dueMessages.push_back(due);
       }
+      // Scheduled workflows, checked about once a second.
+      static long long lastWorkflowCheck = 0;
+      if (now - lastWorkflowCheck >= 1000) {
+        lastWorkflowCheck = now;
+        std::vector<Extra> dueWorkflows;
+        for (auto& extra : g_db.extras) {
+          if (extra.kind != "workflow") continue;
+          Json data;
+          if (!extraData(extra, data)) continue;
+          if (data.getStr("triggerType", data.getStr("trigger")) != "schedule")
+            continue;
+          long long lastRun = data.getInt("lastRunAt");
+          long long everySec = data.getInt("scheduleEverySec",
+                                           data.getInt("everySec"));
+          if (everySec >= 60) {
+            if (lastRun <= 0) lastRun = extra.created;
+            if (lastRun + everySec * 1000 <= now) dueWorkflows.push_back(extra);
+            continue;
+          }
+          std::string at = trim(data.getStr("schedule"));
+          if (at.size() == 5 && at[2] == ':') {
+            int hh = std::atoi(at.substr(0, 2).c_str());
+            int mm = std::atoi(at.substr(3, 2).c_str());
+            std::time_t t = static_cast<std::time_t>(now / 1000);
+            std::tm local{};
+            localtime_r(&t, &local);
+            if (local.tm_hour == hh && local.tm_min == mm &&
+                now - lastRun > 60000)
+              dueWorkflows.push_back(extra);
+          }
+        }
+        for (auto& workflow : dueWorkflows) {
+          // Stamp lastRunAt first so a failing workflow cannot hot loop.
+          for (auto& extra : g_db.extras) {
+            if (extra.id != workflow.id) continue;
+            Json data;
+            extraData(extra, data);
+            data.set("lastRunAt", Json::number(static_cast<double>(now)));
+            extra.dataJson = jsonStringify(data);
+            extra.updated = now;
+            workflow = extra;
+            break;
+          }
+          changed = true;
+          g_workflowLastRunAt[workflow.id] = now;
+          const User* owner = findUserLocked(workflow.ownerId);
+          if (!owner || owner->bot) continue;
+          int ran = 0;
+          std::string error;
+          std::vector<GeneratedMsg> generated;
+          if (runWorkflowStepsLocked(workflow, *owner, generated, ran, error))
+            for (auto& msg : generated) workflowMsgs.push_back(msg);
+        }
+      }
+      // Retention, checked every 30 seconds. Messages past the limit are
+      // soft deleted (text and attachments cleared). File retention soft
+      // deletes messages carrying attachments past the limit rather than
+      // removing file records other messages may still reference.
+      static long long lastRetentionCheck = 0;
+      if (now - lastRetentionCheck >= 30000) {
+        lastRetentionCheck = now;
+        struct Policy { std::string room; double days; bool filesOnly; };
+        std::vector<Policy> policies;
+        for (auto& extra : g_db.extras) {
+          bool global = extra.kind == "data_retention";
+          bool channelPolicy = extra.kind == "retention_policy";
+          bool filePolicy = extra.kind == "file_retention";
+          if (!global && !channelPolicy && !filePolicy) continue;
+          Json data;
+          if (!extraData(extra, data)) continue;
+          const Json* days = data.find("days");
+          if (!days || days->type != Json::Num || days->num <= 0) continue;
+          if (!global && extra.room.empty()) continue;
+          policies.push_back({global ? std::string() : extra.room,
+                              days->num, filePolicy});
+        }
+        int work = 0;
+        for (auto& policy : policies) {
+          long long cutoff =
+              now - static_cast<long long>(policy.days * 24 * 3600 * 1000);
+          for (auto& m : g_db.messages) {
+            if (work >= 500) break;
+            if (m.deleted || m.ts >= cutoff) continue;
+            if (!policy.room.empty() && m.room != policy.room) continue;
+            if (policy.filesOnly && m.attachments.empty()) continue;
+            m.deleted = true;
+            m.text.clear();
+            m.attachments.clear();
+            m.pinned = false;
+            work++;
+            changed = true;
+          }
+          if (work >= 500) break;
+        }
+      }
       if (changed) {
         g_db.scheduled = pending;
         // Keep the reminder list from growing forever.
@@ -1384,6 +2016,10 @@ static void backgroundLoop() {
       data.set("reminder", reminderJson(due.reminder));
       std::vector<std::string> only{due.reminder.userId};
       broadcast("reminder", data, &only);
+    }
+    for (auto& msg : workflowMsgs) {
+      Json data = Json::object(); data.set("message", msg.decorated);
+      broadcastToRoom("message", data, msg.room);
     }
     for (auto& due : dueMessages) {
       Json data = Json::object(); data.set("message", due.decorated);
@@ -1775,6 +2411,9 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       dropUser(g_db.drafts); dropUser(g_db.roomPrefs);
       dropUser(g_db.threadFollows); dropUser(g_db.keywordAlerts);
       dropUser(g_db.savedSearches); dropUser(g_db.loginHistory);
+      g_db.extras.erase(std::remove_if(g_db.extras.begin(), g_db.extras.end(),
+          [&](const Extra& e) { return e.ownerId == user.id; }),
+          g_db.extras.end());
       g_db.blocks.erase(std::remove_if(g_db.blocks.begin(), g_db.blocks.end(),
           [&](const PairRel& r) {
             return r.userId == user.id || r.targetId == user.id;
@@ -2619,7 +3258,8 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
     std::string targetId = body.getStr("userId");
     std::string role = body.getStr("role");
-    if (role != "owner" && role != "admin" && role != "mod" && role != "member")
+    if (role != "owner" && role != "admin" && role != "mod" && role != "member" &&
+        role != "guest")
       return featErr(out, 400, "Role is not valid.");
     if (role == "owner" && user.role != "owner")
       return featErr(out, 403, "Only the owner can make another owner.");
@@ -3151,7 +3791,8 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     std::string room = body.getStr("room");
     static const char* kinds[] = {"offer", "answer", "ice", "hangup", "ring",
         "accept", "decline", "join", "leave", "end", "screen-start",
-        "screen-stop"};
+        "screen-stop", "huddle-join", "huddle-leave", "raise-hand",
+        "call-reaction", "call-chat"};
     bool kindOk = false;
     for (auto* k : kinds) if (kind == k) kindOk = true;
     if (!kindOk) return featErr(out, 400, "Call signal is not valid.");
@@ -3187,6 +3828,587 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     out = jsonResponse(200, okJson);
     return true;
   }
+  // ---- Generic extras ----
+  if (route == "/api/extras" && method == "GET") {
+    if (!rateAllow("extras-read:" + user.id, 600, 60))
+      return featErr(out, 429, "Slow down a bit.");
+    std::string kind = query.count("kind") ? query.at("kind") : "";
+    std::string room = query.count("room") ? query.at("room") : "";
+    std::string targetId = query.count("targetId") ? query.at("targetId") : "";
+    if (!kind.empty() && extraScope(kind) == 0)
+      return featErr(out, 400, "Kind is not valid.");
+    if (!room.empty() && !validRoomId(room))
+      return featErr(out, 400, "Room is not valid.");
+    std::lock_guard<std::mutex> lock(g_dbMutex);
+    Json items = Json::array();
+    for (auto& extra : g_db.extras) {
+      if (!kind.empty() && extra.kind != kind) continue;
+      if (!room.empty() && extra.room != room) continue;
+      if (!targetId.empty() && extra.targetId != targetId) continue;
+      if (!canReadExtraLocked(user, extra)) continue;
+      items.arr.push_back(extraJson(extra));
+      if (items.arr.size() >= 2000) break;
+    }
+    Json root = Json::object();
+    root.set("items", items);
+    out = jsonResponse(200, root);
+    return true;
+  }
+  if (route == "/api/extras" && method == "POST") {
+    if (!rateAllow("extras:" + user.id, 300, 60))
+      return featErr(out, 429, "Slow down a bit.");
+    if (!bodyFieldIs(body, "kind", Json::Str) ||
+        !bodyFieldIs(body, "room", Json::Str) ||
+        !bodyFieldIs(body, "targetId", Json::Str))
+      return featErr(out, 400, "Item is not valid.");
+    std::string kind = body.getStr("kind");
+    std::string room = body.getStr("room");
+    std::string targetId = body.getStr("targetId");
+    if (extraScope(kind) == 0)
+      return featErr(out, 400, "Kind is not valid.");
+    if (!room.empty() && !validRoomId(room))
+      return featErr(out, 400, "Room is not valid.");
+    if (!validExtraTargetId(targetId))
+      return featErr(out, 400, "Target is not valid.");
+    Json data = Json::object();
+    const Json* dataField = body.find("data");
+    if (dataField) {
+      if (dataField->type != Json::Obj)
+        return featErr(out, 400, "Data must be an object.");
+      data = *dataField;
+    }
+    jsonRemoveKey(data, "token");
+    jsonRemoveKey(data, "tokenHash");
+    if (!validExtraDataObject(data))
+      return featErr(out, 400, "Data is not valid or is too large.");
+    std::string plainToken;
+    bool tokenKind = kind == "external_invite" || kind == "api_token";
+    Json root = Json::object();
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      int status = 403;
+      std::string error;
+      if (!canCreateExtraLocked(user, kind, room, status, error))
+        return featErr(out, status, error);
+      long long owned = 0, ownedKind = 0;
+      for (auto& extra : g_db.extras) {
+        if (extra.ownerId != user.id) continue;
+        owned++;
+        if (extra.kind == kind) ownedKind++;
+      }
+      if (owned >= 2000)
+        return featErr(out, 400, "Too many items.");
+      if (extraScope(kind) == 1 && ownedKind >= 200)
+        return featErr(out, 400, "Too many items of that kind.");
+      if (tokenKind) {
+        plainToken = randomHex(32);
+        data.set("tokenHash", Json::string(toHex(sha256(plainToken))));
+      }
+      Extra extra;
+      extra.id = makeId("x");
+      extra.kind = kind;
+      extra.ownerId = user.id;
+      extra.room = room;
+      extra.targetId = targetId;
+      extra.dataJson = jsonStringify(data);
+      extra.created = extra.updated = nowMs();
+      g_db.extras.push_back(extra);
+      saveDbLocked();
+      root.set("item", extraJson(extra));
+    }
+    if (kind == "external_invite")
+      root.set("inviteToken", Json::string(plainToken));
+    if (kind == "api_token")
+      root.set("apiToken", Json::string(plainToken));
+    out = jsonResponse(201, root);
+    return true;
+  }
+  if (parts.size() == 3 && parts[0] == "api" && parts[1] == "extras" &&
+      (method == "PATCH" || method == "DELETE")) {
+    if (!rateAllow("extras:" + user.id, 300, 60))
+      return featErr(out, 429, "Slow down a bit.");
+    std::string id = parts[2];
+    if (!validRoomId(id)) return featErr(out, 404, "Item not found.");
+    Channel joinedChannel;
+    bool joinedChannelChanged = false;
+    Json root = Json::object();
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      Extra* extra = nullptr;
+      for (auto& item : g_db.extras)
+        if (item.id == id) extra = &item;
+      if (!extra) return featErr(out, 404, "Item not found.");
+      if (!canModifyExtraLocked(user, *extra))
+        return featErr(out, 403, "You cannot do that.");
+      if (method == "DELETE") {
+        g_db.extras.erase(std::remove_if(g_db.extras.begin(), g_db.extras.end(),
+            [&](const Extra& item) { return item.id == id; }),
+            g_db.extras.end());
+        saveDbLocked();
+        out = jsonResponse(200, okJson);
+        return true;
+      }
+      if (!bodyFieldIs(body, "room", Json::Str) ||
+          !bodyFieldIs(body, "targetId", Json::Str))
+        return featErr(out, 400, "Item is not valid.");
+      std::string newRoom = body.find("room") ? body.getStr("room")
+                                              : extra->room;
+      std::string newTarget = body.find("targetId")
+          ? body.getStr("targetId") : extra->targetId;
+      if (!newRoom.empty() && !validRoomId(newRoom))
+        return featErr(out, 400, "Room is not valid.");
+      if (!validExtraTargetId(newTarget))
+        return featErr(out, 400, "Target is not valid.");
+      if (newRoom != extra->room && extraScope(extra->kind) == 2 &&
+          !isModOrAbove(user)) {
+        int status = 403;
+        std::string error;
+        if (!canCreateExtraLocked(user, extra->kind, newRoom, status, error))
+          return featErr(out, status, error);
+      }
+      Json data;
+      extraData(*extra, data);
+      std::string savedTokenHash = data.getStr("tokenHash");
+      if (body.find("data")) {
+        const Json* dataField = body.find("data");
+        if (dataField->type != Json::Obj)
+          return featErr(out, 400, "Data must be an object.");
+        data = *dataField;
+        jsonRemoveKey(data, "token");
+        jsonRemoveKey(data, "tokenHash");
+        if (!validExtraDataObject(data))
+          return featErr(out, 400, "Data is not valid or is too large.");
+        if (!savedTokenHash.empty())
+          data.set("tokenHash", Json::string(savedTokenHash));
+      }
+      bool approving = extra->kind == "join_request" &&
+                       data.getStr("status") == "approved";
+      if (approving && !isModOrAbove(user))
+        return featErr(out, 403, "Only mods can approve join requests.");
+      extra->room = newRoom;
+      extra->targetId = newTarget;
+      extra->dataJson = jsonStringify(data);
+      extra->updated = nowMs();
+      if (approving) {
+        Channel* channel = findChannelMutLocked(extra->room);
+        if (channel) {
+          materializeMembersLocked(*channel);
+          if (!containsId(channel->members, extra->ownerId))
+            channel->members.push_back(extra->ownerId);
+          joinedChannel = *channel;
+          joinedChannelChanged = true;
+        }
+      }
+      saveDbLocked();
+      root.set("item", extraJson(*extra));
+    }
+    if (joinedChannelChanged)
+      broadcastChannel("channel_updated", joinedChannel, user);
+    out = jsonResponse(200, root);
+    return true;
+  }
+  if (route == "/api/external/accept" && method == "POST") {
+    if (!rateAllow("external-accept:" + user.id, 30, 60) ||
+        !rateAllow("external-accept-ip:" + req.ip, 60, 60))
+      return featErr(out, 429, "Slow down a bit.");
+    std::string token = trim(body.getStr("token"));
+    if (token.empty() || token.size() > 200)
+      return featErr(out, 404, "Invite not found.");
+    std::string hash = toHex(sha256(token));
+    Channel joinedChannel;
+    std::string room;
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      Extra* invite = nullptr;
+      Json inviteData;
+      for (auto& extra : g_db.extras) {
+        if (extra.kind != "external_invite") continue;
+        Json data;
+        if (!extraData(extra, data)) continue;
+        std::string stored = data.getStr("tokenHash");
+        if (!stored.empty() && constantTimeEqual(stored, hash)) {
+          invite = &extra;
+          inviteData = data;
+          break;
+        }
+      }
+      if (!invite) return featErr(out, 404, "Invite not found.");
+      long long expiresAt = inviteData.getInt("expiresAt");
+      if (!inviteData.getStr("usedBy").empty() ||
+          (expiresAt > 0 && expiresAt <= nowMs()))
+        return featErr(out, 404, "Invite not found.");
+      Channel* channel = findChannelMutLocked(invite->room);
+      if (!channel) return featErr(out, 404, "Invite not found.");
+      materializeMembersLocked(*channel);
+      if (!containsId(channel->members, user.id))
+        channel->members.push_back(user.id);
+      joinedChannel = *channel;
+      room = invite->room;
+      inviteData.set("usedBy", Json::string(user.id));
+      inviteData.set("usedAt", Json::number(static_cast<double>(nowMs())));
+      invite->dataJson = jsonStringify(inviteData);
+      invite->updated = nowMs();
+      saveDbLocked();
+    }
+    broadcastChannel("channel_updated", joinedChannel, user);
+    Json root = Json::object();
+    root.set("ok", Json::boolean(true));
+    root.set("room", Json::string(room));
+    out = jsonResponse(200, root);
+    return true;
+  }
+  if (route == "/api/summary" && method == "GET") {
+    if (!rateAllow("summary:" + user.id, 60, 60))
+      return featErr(out, 429, "Slow down a bit.");
+    std::string room = query.count("room") ? query.at("room") : "";
+    std::string parentId = query.count("parentId") ? query.at("parentId") : "";
+    std::lock_guard<std::mutex> lock(g_dbMutex);
+    if (!canAccessRoomLocked(user, room))
+      return featErr(out, 403, "No access to that room.");
+    std::vector<const Message*> msgs;
+    for (auto& m : g_db.messages) {
+      if (m.room != room || m.deleted || m.text.empty()) continue;
+      if (!parentId.empty() && m.id != parentId && m.parentId != parentId)
+        continue;
+      msgs.push_back(&m);
+    }
+    std::sort(msgs.begin(), msgs.end(),
+              [](const Message* a, const Message* b) { return a->ts < b->ts; });
+    if (msgs.size() > 200) msgs.erase(msgs.begin(), msgs.end() - 200);
+    struct Sentence {
+      std::string text;
+      size_t order = 0;
+      double score = 0;
+      bool question = false;
+      bool decision = false;
+    };
+    std::vector<Sentence> sentences;
+    std::map<std::string, int> freq;
+    std::vector<std::string> participants;
+    static const char* stopwords[] = {
+        "the", "and", "for", "that", "this", "with", "you", "are", "was",
+        "were", "have", "has", "had", "will", "would", "can", "could",
+        "should", "from", "they", "them", "then", "than", "but", "not",
+        "all", "any", "our", "out", "who", "what", "when", "where", "why",
+        "how", "its", "it", "is", "in", "on", "to", "of", "a", "an", "i",
+        "we", "he", "she", "my", "your", "me", "do", "does", "did", "so",
+        "if", "or", "as", "at", "be", "been", "just", "like", "get"};
+    auto wordsOf = [](const std::string& text) {
+      std::vector<std::string> words;
+      std::string current;
+      for (char c : toLower(text)) {
+        if (c >= 'a' && c <= 'z') current += c;
+        else {
+          if (!current.empty()) words.push_back(current);
+          current.clear();
+        }
+      }
+      if (!current.empty()) words.push_back(current);
+      return words;
+    };
+    auto isStop = [&](const std::string& word) {
+      for (auto* stop : stopwords) if (word == stop) return true;
+      return word.size() < 3;
+    };
+    size_t order = 0;
+    for (auto* m : msgs) {
+      const User* author = findUserLocked(m->authorId);
+      std::string name = !m->webhookName.empty() ? m->webhookName
+          : (author ? (author->displayName.empty() ? author->username
+                                                   : author->displayName)
+                    : "unknown");
+      if (!containsId(participants, name)) participants.push_back(name);
+      std::string current;
+      auto flush = [&](char terminator) {
+        std::string text = trim(current);
+        current.clear();
+        if (text.size() < 3) return;
+        if (terminator && text.back() != terminator) text += terminator;
+        Sentence sentence;
+        sentence.text = text;
+        sentence.order = order++;
+        sentence.question = terminator == '?';
+        std::string lower = toLower(text);
+        static const char* decisionWords[] = {
+            "decided", "decision", "agreed", "agree to", "action",
+            "todo", "to do", "will do", "lets ", "let's", "plan is",
+            "going with", "chosen", "approved"};
+        for (auto* word : decisionWords)
+          if (lower.find(word) != std::string::npos) sentence.decision = true;
+        for (auto& word : wordsOf(text))
+          if (!isStop(word)) freq[word]++;
+        sentences.push_back(sentence);
+      };
+      for (char c : m->text) {
+        if (c == '.' || c == '!' || c == '?') flush(c);
+        else if (c == '\n') flush(0);
+        else current += c;
+      }
+      flush(0);
+    }
+    for (auto& sentence : sentences) {
+      auto words = wordsOf(sentence.text);
+      double score = 0;
+      int counted = 0;
+      for (auto& word : words) {
+        if (isStop(word)) continue;
+        score += freq[word];
+        counted++;
+      }
+      sentence.score = counted ? score / std::sqrt(counted) : 0;
+      if (sentence.decision) sentence.score += 2;
+    }
+    std::vector<Sentence> ranked = sentences;
+    std::sort(ranked.begin(), ranked.end(),
+              [](const Sentence& a, const Sentence& b) {
+                return a.score > b.score;
+              });
+    if (ranked.size() > 5) ranked.resize(5);
+    std::sort(ranked.begin(), ranked.end(),
+              [](const Sentence& a, const Sentence& b) {
+                return a.order < b.order;
+              });
+    Json root = Json::object();
+    Json summary = Json::array();
+    for (auto& sentence : ranked)
+      summary.arr.push_back(Json::string(sentence.text));
+    Json decisions = Json::array();
+    Json questions = Json::array();
+    for (auto& sentence : sentences) {
+      if (sentence.decision && decisions.arr.size() < 5)
+        decisions.arr.push_back(Json::string(sentence.text));
+      if (sentence.question && questions.arr.size() < 5)
+        questions.arr.push_back(Json::string(sentence.text));
+    }
+    root.set("summary", summary);
+    root.set("decisions", decisions);
+    root.set("questions", questions);
+    root.set("participants", strListJson(participants));
+    root.set("messageCount", Json::number(static_cast<double>(msgs.size())));
+    root.set("room", Json::string(room));
+    out = jsonResponse(200, root);
+    return true;
+  }
+  if (route == "/api/analytics" && method == "GET") {
+    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!rateAllow("analytics:" + user.id, 60, 60))
+      return featErr(out, 429, "Slow down a bit.");
+    std::lock_guard<std::mutex> lock(g_dbMutex);
+    long long now = nowMs();
+    long long users = 0, messages = 0, reactions = 0, pins = 0;
+    for (auto& u : g_db.users) if (!u.bot) users++;
+    std::map<std::string, long long> byChannel, byUser, byDay;
+    std::set<std::string> active;
+    for (auto& u : g_db.users)
+      if (!u.bot && u.lastSeen >= now - 7LL * 24 * 3600 * 1000)
+        active.insert(u.id);
+    for (auto& m : g_db.messages) {
+      if (m.deleted) continue;
+      messages++;
+      if (m.pinned) pins++;
+      for (auto& kv : m.reactions)
+        reactions += static_cast<long long>(kv.second.size());
+      byChannel[m.room]++;
+      byUser[m.authorId]++;
+      if (m.ts >= now - 7LL * 24 * 3600 * 1000) active.insert(m.authorId);
+      if (m.ts >= now - 14LL * 24 * 3600 * 1000) {
+        std::time_t secs = static_cast<std::time_t>(m.ts / 1000);
+        std::tm tmv;
+        gmtime_r(&secs, &tmv);
+        char buf[16];
+        std::strftime(buf, sizeof(buf), "%Y-%m-%d", &tmv);
+        byDay[buf]++;
+      }
+    }
+    Json totals = Json::object();
+    totals.set("users", Json::number(static_cast<double>(users)));
+    totals.set("channels",
+               Json::number(static_cast<double>(g_db.channels.size())));
+    totals.set("messages", Json::number(static_cast<double>(messages)));
+    totals.set("files", Json::number(static_cast<double>(g_db.files.size())));
+    totals.set("reactions", Json::number(static_cast<double>(reactions)));
+    totals.set("pins", Json::number(static_cast<double>(pins)));
+    Json byDayJson = Json::array();
+    for (int i = 13; i >= 0; i--) {
+      std::time_t secs =
+          static_cast<std::time_t>((now - i * 24LL * 3600 * 1000) / 1000);
+      std::tm tmv;
+      gmtime_r(&secs, &tmv);
+      char buf[16];
+      std::strftime(buf, sizeof(buf), "%Y-%m-%d", &tmv);
+      Json entry = Json::object();
+      entry.set("day", Json::string(buf));
+      entry.set("count", Json::number(static_cast<double>(byDay[buf])));
+      byDayJson.arr.push_back(entry);
+    }
+    auto topList = [](const std::map<std::string, long long>& counts,
+                      size_t limit) {
+      std::vector<std::pair<std::string, long long>> sorted(counts.begin(),
+                                                            counts.end());
+      std::sort(sorted.begin(), sorted.end(),
+                [](const std::pair<std::string, long long>& a,
+                   const std::pair<std::string, long long>& b) {
+                  return a.second > b.second;
+                });
+      if (sorted.size() > limit) sorted.resize(limit);
+      return sorted;
+    };
+    Json topChannels = Json::array();
+    for (auto& entry : topList(byChannel, 5)) {
+      const Channel* channel = findChannelLocked(entry.first);
+      Json j = Json::object();
+      j.set("room", Json::string(entry.first));
+      j.set("name", Json::string(channel ? channel->name : entry.first));
+      j.set("count", Json::number(static_cast<double>(entry.second)));
+      topChannels.arr.push_back(j);
+    }
+    Json topUsers = Json::array();
+    for (auto& entry : topList(byUser, 5)) {
+      const User* author = findUserLocked(entry.first);
+      Json j = Json::object();
+      j.set("userId", Json::string(entry.first));
+      j.set("name", Json::string(author ? (author->displayName.empty()
+                                               ? author->username
+                                               : author->displayName)
+                                        : "unknown"));
+      j.set("count", Json::number(static_cast<double>(entry.second)));
+      topUsers.arr.push_back(j);
+    }
+    std::map<std::string, long long> searchCounts;
+    for (auto& extra : g_db.extras) {
+      if (extra.kind != "search_history") continue;
+      Json data;
+      if (!extraData(extra, data)) continue;
+      std::string q = trim(data.getStr("q", data.getStr(
+          "query", data.getStr("text", data.getStr("search")))));
+      if (!q.empty()) searchCounts[toLower(q)]++;
+    }
+    Json searches = Json::array();
+    for (auto& entry : topList(searchCounts, 20)) {
+      Json j = Json::object();
+      j.set("q", Json::string(entry.first));
+      j.set("count", Json::number(static_cast<double>(entry.second)));
+      searches.arr.push_back(j);
+    }
+    Json root = Json::object();
+    root.set("totals", totals);
+    root.set("byDay", byDayJson);
+    root.set("topChannels", topChannels);
+    root.set("topUsers", topUsers);
+    root.set("searches", searches);
+    long long activeCount = 0;
+    for (auto& id : active) {
+      const User* u = findUserLocked(id);
+      if (u && !u->bot) activeCount++;
+    }
+    root.set("activeUsers7d", Json::number(static_cast<double>(activeCount)));
+    out = jsonResponse(200, root);
+    return true;
+  }
+  if (route == "/api/workflows/run" && method == "POST") {
+    if (!rateAllow("workflow-run:" + user.id, 60, 60))
+      return featErr(out, 429, "Slow down a bit.");
+    std::string id = body.getStr("id", body.getStr("workflowId"));
+    std::vector<GeneratedMsg> generated;
+    int ran = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      Extra* found = nullptr;
+      for (auto& extra : g_db.extras)
+        if (extra.id == id && extra.kind == "workflow") found = &extra;
+      if (!found) return featErr(out, 404, "Workflow not found.");
+      if (found->ownerId != user.id && !isModOrAbove(user))
+        return featErr(out, 403, "Only the workflow creator or a mod can run it.");
+      const User* fresh = findUserLocked(user.id);
+      if (!fresh) return featErr(out, 401, "Not logged in.");
+      Extra workflow = *found;
+      std::string error;
+      if (!runWorkflowStepsLocked(workflow, *fresh, generated, ran, error))
+        return featErr(out, 400, error);
+      g_workflowLastRunAt[workflow.id] = nowMs();
+      saveDbLocked();
+    }
+    for (auto& msg : generated) {
+      Json data = Json::object();
+      data.set("message", msg.decorated);
+      broadcastToRoom("message", data, msg.room);
+    }
+    Json root = Json::object();
+    root.set("ok", Json::boolean(true));
+    root.set("ran", Json::number(ran));
+    out = jsonResponse(200, root);
+    return true;
+  }
+  if (route == "/api/huddles" && method == "GET") {
+    std::string room = query.count("room") ? query.at("room") : "";
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      if (!canAccessRoomLocked(user, room))
+        return featErr(out, 403, "No access to that room.");
+    }
+    Json root = Json::object();
+    root.set("room", Json::string(room));
+    root.set("participants", huddleParticipantsJson(huddleSnapshot(room)));
+    out = jsonResponse(200, root);
+    return true;
+  }
+  if ((route == "/api/huddles/join" || route == "/api/huddles/leave" ||
+       route == "/api/huddles/state") && method == "POST") {
+    if (!rateAllow("huddle:" + user.id, 300, 60))
+      return featErr(out, 429, "Slow down a bit.");
+    std::string room = body.getStr("room");
+    if (!validRoomId(room))
+      return featErr(out, 400, "Room is not valid.");
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      if (route == "/api/huddles/join") {
+        const Channel* channel = findChannelLocked(room);
+        if (channel && channel->archived)
+          return featErr(out, 403, "Channel is archived.");
+        if (!isJoinedRoomLocked(user, room))
+          return featErr(out, 403, "Join the channel to join its huddle.");
+      } else if (!canAccessRoomLocked(user, room)) {
+        return featErr(out, 403, "No access to that room.");
+      }
+    }
+    std::vector<HuddleParticipant> participants;
+    {
+      std::lock_guard<std::mutex> lock(g_huddleMutex);
+      auto& list = g_huddles[room];
+      auto mine = std::find_if(list.begin(), list.end(),
+          [&](const HuddleParticipant& p) { return p.userId == user.id; });
+      if (route == "/api/huddles/join") {
+        if (mine == list.end()) {
+          if (list.size() >= 50)
+            return featErr(out, 400, "That huddle is full.");
+          HuddleParticipant participant;
+          participant.userId = user.id;
+          participant.muted = body.getBool("muted");
+          participant.sharing = body.getBool("sharing");
+          participant.joinedAt = nowMs();
+          list.push_back(participant);
+        }
+      } else if (route == "/api/huddles/leave") {
+        list.erase(std::remove_if(list.begin(), list.end(),
+            [&](const HuddleParticipant& p) { return p.userId == user.id; }),
+            list.end());
+      } else {
+        if (mine == list.end())
+          return featErr(out, 404, "You are not in that huddle.");
+        if (body.find("muted")) mine->muted = body.getBool("muted");
+        if (body.find("sharing")) mine->sharing = body.getBool("sharing");
+      }
+      participants = list;
+      if (list.empty()) g_huddles.erase(room);
+    }
+    Json root = Json::object();
+    root.set("ok", Json::boolean(true));
+    root.set("room", Json::string(room));
+    root.set("participants", huddleParticipantsJson(participants));
+    broadcastToRoom("huddle_update", root, room);
+    out = jsonResponse(200, root);
+    return true;
+  }
   return false;
 }
 
@@ -3210,7 +4432,47 @@ static Response handleApi(const Request& req) {
     return handleWebhookPost(req, parts[2]);
   }
 
-  AuthContext auth = authenticate(req);
+  AuthContext auth;
+  bool bearerAuthed = false;
+  if (method == "GET" && (route == "/api/me" || route == "/api/extras")) {
+    std::string authz = req.header("authorization");
+    if (authz.rfind("Bearer ", 0) == 0) {
+      if (!rateAllow("bearer-ip:" + req.ip, 120, 60))
+        return errorResponse(429, "Slow down a bit.");
+      std::string token = trim(authz.substr(7));
+      if (!token.empty() && token.size() <= 200) {
+        std::string hash = toHex(sha256(token));
+        std::lock_guard<std::mutex> lock(g_dbMutex);
+        for (auto& extra : g_db.extras) {
+          if (extra.kind != "api_token") continue;
+          Json data;
+          if (!extraData(extra, data)) continue;
+          std::string stored = data.getStr("tokenHash");
+          if (stored.empty() || !constantTimeEqual(stored, hash)) continue;
+          bool scopeOk = true;
+          const Json* scopes = data.find("scopes");
+          if (scopes && scopes->type == Json::Arr && !scopes->arr.empty()) {
+            scopeOk = false;
+            for (auto& scope : scopes->arr)
+              if (scope.type == Json::Str && scope.str == "read")
+                scopeOk = true;
+          } else if (scopes && scopes->type == Json::Str &&
+                     !scopes->str.empty()) {
+            scopeOk = scopes->str.find("read") != std::string::npos;
+          }
+          if (!scopeOk) break;
+          const User* owner = findUserLocked(extra.ownerId);
+          if (owner && !owner->bot) {
+            auth.user = *owner;
+            auth.ok = true;
+            bearerAuthed = true;
+          }
+          break;
+        }
+      }
+    }
+  }
+  if (!bearerAuthed) auth = authenticate(req);
   if (!auth.ok) return errorResponse(401, "Not logged in.");
   if (stateChanging && (!checkOrigin(req) || !checkCsrf(req, &auth))) {
     audit("csrf_rejected", req.ip, auth.user.username);
@@ -3361,6 +4623,8 @@ static Response handleApi(const Request& req) {
     return res;
   }
   if (route == "/api/channels" && method == "POST") {
+    if (user.role == "guest")
+      return errorResponse(403, "Guests cannot create channels.");
     if (!rateAllow("channel-create:" + user.id, 30, 3600))
       return errorResponse(429, "Slow down a bit.");
     Json body;
@@ -3513,6 +4777,9 @@ static Response handleApi(const Request& req) {
         std::lock_guard<std::mutex> lock(g_dbMutex);
         Channel* channel = findChannelMutLocked(channelId);
         if (!channel) return errorResponse(404, "Channel not found.");
+        if (user.role == "guest" &&
+            !isChannelMemberLocked(*channel, user.id))
+          return errorResponse(403, "Guests can only use channels they are in.");
         if (channel->isPrivate && !isChannelMemberLocked(*channel, user.id))
           return errorResponse(403, "That channel is private.");
         if (channel->archived && !isChannelMemberLocked(*channel, user.id))
@@ -3863,6 +5130,8 @@ static Response handleApi(const Request& req) {
     bool isScheduled = sendAt > 0;
     std::vector<Json> botReplies;
     std::vector<std::pair<std::string, Json>> keywordHits;
+    std::vector<GeneratedMsg> workflowMsgs;
+    std::vector<std::pair<std::vector<std::string>, Json>> groupMentions;
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
       if (!canAccessRoomLocked(user, room))
@@ -3949,6 +5218,78 @@ static Response handleApi(const Request& req) {
             keywordHits.push_back({alert.userId, data});
           }
         }
+        // User group mentions.
+        {
+          std::string lower = toLower(text);
+          for (auto& extra : g_db.extras) {
+            if (extra.kind != "user_group") continue;
+            Json data;
+            if (!extraData(extra, data)) continue;
+            std::string handle = toLower(trim(data.getStr("handle")));
+            if (!handle.empty() && handle[0] == '@') handle = handle.substr(1);
+            if (handle.empty() ||
+                lower.find("@" + handle) == std::string::npos)
+              continue;
+            const Json* members = data.find("members");
+            if (!members || members->type != Json::Arr) continue;
+            std::vector<std::string> audience;
+            for (auto& member : members->arr) {
+              if (member.type != Json::Str || member.str == user.id) continue;
+              const User* target = findUserLocked(member.str);
+              if (target && canAccessRoomLocked(*target, room) &&
+                  !containsId(audience, member.str))
+                audience.push_back(member.str);
+            }
+            if (audience.empty()) continue;
+            Json mention = Json::object();
+            mention.set("room", Json::string(room));
+            mention.set("messageId", Json::string(msg.id));
+            mention.set("group", Json::string(handle));
+            mention.set("groupId", Json::string(extra.id));
+            mention.set("authorId", Json::string(user.id));
+            groupMentions.push_back({audience, mention});
+          }
+        }
+        // Keyword workflows in this room, at most 3, paced 10 seconds
+        // each. Generated messages carry the workflow marker and are
+        // created directly, so they never retrigger a workflow.
+        if (!user.bot &&
+            text.rfind(WORKFLOW_MARKER, 0) != 0) {
+          std::string lower = toLower(text);
+          std::vector<Extra> matching;
+          for (auto& extra : g_db.extras) {
+            if (extra.kind != "workflow" || extra.room != room) continue;
+            Json data;
+            if (!extraData(extra, data)) continue;
+            if (data.getStr("triggerType", data.getStr("trigger")) != "keyword")
+              continue;
+            std::string trigger = toLower(trim(
+                data.getStr("keyword", data.getStr("triggerWord"))));
+            if (trigger.empty() && !data.getStr("triggerType").empty())
+              trigger = toLower(trim(data.getStr("trigger")));
+            if (trigger.empty() ||
+                lower.find(trigger) == std::string::npos)
+              continue;
+            matching.push_back(extra);
+            if (matching.size() >= 3) break;
+          }
+          for (auto& workflow : matching) {
+            long long last = g_workflowLastRunAt[workflow.id];
+            if (nowMs() - last < 10000) continue;
+            const User* owner = findUserLocked(workflow.ownerId);
+            if (!owner || owner->bot || !canPostRoomLocked(*owner, room))
+              continue;
+            int ran = 0;
+            std::string error;
+            std::vector<GeneratedMsg> generated;
+            if (runWorkflowStepsLocked(workflow, *owner, generated, ran,
+                                       error)) {
+              g_workflowLastRunAt[workflow.id] = nowMs();
+              for (auto& generatedMsg : generated)
+                workflowMsgs.push_back(generatedMsg);
+            }
+          }
+        }
         saveDbLocked();
         for (auto& m : g_db.messages)
           if (m.id == msg.id) decorated = decorateMessageLocked(m, user.id);
@@ -3974,6 +5315,13 @@ static Response handleApi(const Request& req) {
       std::vector<std::string> only{hit.first};
       broadcast("keyword_alert", hit.second, &only);
     }
+    for (auto& generatedMsg : workflowMsgs) {
+      Json data = Json::object();
+      data.set("message", generatedMsg.decorated);
+      broadcastToRoom("message", data, generatedMsg.room);
+    }
+    for (auto& mention : groupMentions)
+      broadcast("mention", mention.second, &mention.first);
     if (hasParent) {
       Json parentData = Json::object(); parentData.set("message", parentDecorated);
       broadcastToRoom("message_update", parentData, room);
@@ -4527,11 +5875,13 @@ static Response handleStatic(const Request& req) {
       {"/js/panels.js", {"js/panels.js", "text/javascript; charset=utf-8"}},
       {"/js/settings.js", {"js/settings.js", "text/javascript; charset=utf-8"}},
       {"/js/call.js", {"js/call.js", "text/javascript; charset=utf-8"}},
+      {"/js/slack.js", {"js/slack.js", "text/javascript; charset=utf-8"}},
       {"/css/base.css", {"css/base.css", "text/css; charset=utf-8"}},
       {"/css/layout.css", {"css/layout.css", "text/css; charset=utf-8"}},
       {"/css/messages.css", {"css/messages.css", "text/css; charset=utf-8"}},
       {"/css/modals.css", {"css/modals.css", "text/css; charset=utf-8"}},
-      {"/css/panels.css", {"css/panels.css", "text/css; charset=utf-8"}}};
+      {"/css/panels.css", {"css/panels.css", "text/css; charset=utf-8"}},
+      {"/css/slack.css", {"css/slack.css", "text/css; charset=utf-8"}}};
   auto it = files.find(req.path);
   if (it == files.end()) {
     if (req.path.find("..") != std::string::npos ||
