@@ -292,7 +292,13 @@ class MysqlClient {
     plain += '\0';
     for (size_t i = 0; i < plain.size(); i++)
       plain[i] ^= salt[i % salt.size()];
-    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+    // The key packet starts with a 0x01 AuthMoreData byte, it is not
+    // bare PEM. OpenSSL will not parse it with that prefix, so start
+    // at the PEM header.
+    size_t pemStart = pem.find("-----BEGIN");
+    if (pemStart == std::string::npos) return false;
+    BIO* bio = BIO_new_mem_buf(pem.data() + pemStart,
+                               static_cast<int>(pem.size() - pemStart));
     if (!bio) return false;
     EVP_PKEY* key = PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr);
     BIO_free(bio);

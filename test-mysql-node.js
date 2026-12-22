@@ -248,7 +248,16 @@ function makeMock(mode) {
       if (stage === 'caching-full-wait') {
         if (payload.length === 1 && payload[0] === 2) {
           stage = 'caching-rsa-wait';
-          socket.write(packet(Buffer.from(rsaPublicPem), seq + 1));
+          // Real MySQL (seen on Windows MySQL Server 26.10) does not
+          // send bare PEM: the key packet starts with a 0x01
+          // AuthMoreData byte and the PEM may use CRLF and end in a
+          // NUL. Sending bare PEM here hid a client bug where the
+          // whole packet was fed to Node as a key and PEM parsing
+          // failed with "could not encrypt the MySQL password".
+          socket.write(packet(Buffer.concat([
+            Buffer.from([0x01]),
+            Buffer.from(rsaPublicPem.replace(/\n/g, '\r\n')),
+            Buffer.from([0])]), seq + 1));
         } else {
           socket.write(packet(errPacket(1045, 'Access denied'), seq + 1));
           stage = 'commands';
@@ -259,7 +268,8 @@ function makeMock(mode) {
         try {
           const plain = crypto.privateDecrypt({
             key: rsa.privateKey,
-            padding: crypto.constants.RSA_PKCS1_OAEP_PADDING
+            padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+            oaepHash: 'sha1'
           }, payload);
           const unxored = Buffer.from(plain.map(
             (b, i) => b ^ SALT[i % SALT.length]));
@@ -466,7 +476,9 @@ function makeClient() {
   return { jar, call };
 }
 async function waitForServer(child) {
-  for (let i = 0; i < 100; i++) {
+  // 30s: schema creation is dozens of round trips and CI boxes can
+  // be slow; a server that exits still returns false at once.
+  for (let i = 0; i < 300; i++) {
     if (child.exitCode !== null) return false;
     try { await fetch(BASE + '/'); return true; }
     catch (e) { await new Promise(r => setTimeout(r, 100)); }
@@ -499,7 +511,9 @@ async function runFlow(label, mysqlEnv, mockState) {
   }, mysqlEnv);
   let server = startServer(env);
   try {
-    check(label + ': node server starts on mysql', await waitForServer(server));
+    const started = await waitForServer(server);
+    if (!started) console.log(server.log);
+    check(label + ': node server starts on mysql', started);
     check(label + ': log names mysql storage',
       server.log.includes('storage: MySQL'));
     if (mockState) {
@@ -616,7 +630,8 @@ async function main() {
           HACKO_MYSQL_DATABASE: 'hacko'
         }, mock.state);
         if (mode === 'caching-full') {
-          check('caching-full: RSA full auth used', mock.state.fullAuthUsed);
+          check('caching-full: RSA full auth used (0x01-prefixed key packet)',
+            mock.state.fullAuthUsed);
         }
       } finally {
         mock.server.close();

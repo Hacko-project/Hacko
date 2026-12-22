@@ -144,13 +144,26 @@ class WireClient {
       .update(Buffer.concat([stage2, salt])).digest();
     return Buffer.from(stage1.map((b, i) => b ^ scramble[i]));
   }
-  rsaEncryptPassword(pem, salt) {
+  rsaEncryptPassword(packet, salt) {
+    // The public-key packet is not bare PEM: MySQL prefixes it with a
+    // 0x01 AuthMoreData byte (and may NUL-terminate the key). Feeding
+    // that whole packet to Node as a key fails PEM parsing on a real
+    // server, so pull the PEM block out of whatever arrived.
+    const text = Buffer.isBuffer(packet)
+      ? packet.toString('utf8') : String(packet || '');
+    const match = text.match(
+      /-----BEGIN (?:RSA )?PUBLIC KEY-----[\s\S]*?-----END (?:RSA )?PUBLIC KEY-----/);
+    if (!match)
+      throw new Error('MySQL sent an unreadable RSA public key');
     const plain = Buffer.concat([
       Buffer.from(this.opts.password || '', 'utf8'), Buffer.from([0])]);
     for (let i = 0; i < plain.length; i++) plain[i] ^= salt[i % salt.length];
+    // MySQL expects RSA OAEP with SHA-1 (OpenSSL's
+    // RSA_PKCS1_OAEP_PADDING default), not PKCS#1 v1.5.
     return crypto.publicEncrypt({
-      key: pem,
-      padding: crypto.constants.RSA_PKCS1_OAEP_PADDING
+      key: match[0],
+      padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+      oaepHash: 'sha1'
     }, plain);
   }
   async connect() {
@@ -299,10 +312,10 @@ class WireClient {
           if (pemErr) throw pemErr;
           let encrypted;
           try {
-            encrypted = this.rsaEncryptPassword(pem.toString('utf8'), salt);
+            encrypted = this.rsaEncryptPassword(pem, salt);
           } catch (e) {
             throw new Error('could not encrypt the MySQL password for ' +
-              'full auth');
+              'full auth (' + ((e && e.message) || e) + ')');
           }
           this.send(encrypted, seq + 3);
           seq += 4;
@@ -312,7 +325,7 @@ class WireClient {
       // sha256_password can send the public key directly.
       if (plugin === 'sha256_password' &&
           p.toString('utf8').includes('BEGIN PUBLIC KEY')) {
-        this.send(this.rsaEncryptPassword(p.toString('utf8'), salt), seq + 1);
+        this.send(this.rsaEncryptPassword(p, salt), seq + 1);
         seq += 2;
         continue;
       }
