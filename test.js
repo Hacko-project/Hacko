@@ -860,6 +860,43 @@ async function main() {
       tplNoData.data.item.data.name === 'Greeting v2' &&
       tplTopLevel.data.item.data.name === 'Greeting v2');
 
+    const catField = await call('POST', '/api/extras', aliceCookie, {
+      kind: 'custom_profile_field',
+      data: { label: 'Cat or dog', hint: 'Your favorite pet' }
+    });
+    const bobProfileFields = await call('POST', '/api/extras', bobCookie, {
+      kind: 'profile_public', targetId: bobId,
+      data: { title: 'Engineer', ['field_' + catField.data.item.id]: 'Cat' }
+    });
+    const visibleBobFields = await call('GET',
+      '/api/extras?kind=profile_public&targetId=' + encodeURIComponent(bobId),
+      aliceCookie);
+    const editOtherProfileFields = await call('PATCH',
+      '/api/extras/' + bobProfileFields.data.item.id, aliceCookie,
+      { data: { title: 'Changed by admin' } });
+    const transferProfileFields = await call('PATCH',
+      '/api/extras/' + bobProfileFields.data.item.id, bobCookie,
+      { targetId: aliceId });
+    const createForOther = await call('POST', '/api/extras', bobCookie, {
+      kind: 'profile_public', targetId: aliceId, data: { title: 'Nope' }
+    });
+    const privateProfileExtra = await call('POST', '/api/extras', bobCookie, {
+      kind: 'profile_extra', data: { title: 'Private legacy title' }
+    });
+    const alicePrivateFields = await call('GET', '/api/extras?kind=profile_extra',
+      aliceCookie);
+    check('public profile fields use admin definitions and self-owned values',
+      catField.status === 201 && bobProfileFields.status === 201 &&
+      visibleBobFields.data.items.some(item =>
+        item.data.title === 'Engineer' &&
+        item.data['field_' + catField.data.item.id] === 'Cat'));
+    check('public profile fields cannot be edited or assigned by others',
+      editOtherProfileFields.status === 403 &&
+      transferProfileFields.status === 403 && createForOther.status === 403);
+    check('legacy private profile extras remain private',
+      privateProfileExtra.status === 201 &&
+      !alicePrivateFields.data.items.some(item => item.ownerId === bobId));
+
     // Activity reactions, checklist ticking, collapsed sections.
     const actMsg = await call('POST', '/api/messages', aliceCookie,
       { room, text: 'react to this zxq' });

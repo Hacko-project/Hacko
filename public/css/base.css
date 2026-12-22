@@ -1,45 +1,48 @@
 :root {
   --bg: #ffffff;
-  --bg-soft: #f4f4f5;
-  --bg-hover: #ececee;
-  --panel: #f4f4f5;
+  --bg-soft: #f8f3f8;
+  --bg-hover: #f0e8f2;
+  --panel: #f5eff6;
   --panel-text: #27272a;
   --panel-muted: #71717a;
-  --rail: #111113;
+  --rail: #27152f;
   --text: #18181b;
   --muted: #5f5f66;
   --faint: #9c9ca3;
-  --border: #e4e4e7;
-  --border-strong: #c9c9cf;
-  --accent: #111111;
-  --accent-hover: #333333;
-  --accent-soft: #e4e4e7;
-  --accent-text: #333333;
+  --border: #e8dfea;
+  --border-strong: #d3c4d6;
+  --accent: #ec3750;
+  --accent-hover: #d92d46;
+  --accent-soft: #ffedf0;
+  --accent-text: #c8263e;
   --on-accent: #ffffff;
-  --red: #dc2626;
-  --badge: #dc2626;
+  --red: #ec3750;
+  --badge: #ff8c37;
+  --accent-orange: #ff8c37;
+  --accent-yellow: #f1c40f;
+  --accent-mint: #33d6a6;
   --code-bg: #f4f4f5;
   --mention-bg: #e4e4e7;
   --shadow: 0 16px 44px rgba(0,0,0,0.18);
 }
 [data-theme="dark"] {
   --bg: #161618;
-  --bg-soft: #1f1f22;
-  --bg-hover: #2a2a2e;
-  --panel: #1c1c1f;
+  --bg-soft: #211d24;
+  --bg-hover: #302a34;
+  --panel: #241b29;
   --panel-text: #e4e4e7;
   --panel-muted: #a1a1aa;
-  --rail: #0b0b0c;
+  --rail: #1d1024;
   --text: #f4f4f5;
   --muted: #a8a8b0;
   --faint: #71717a;
-  --border: #2e2e33;
-  --border-strong: #45454d;
-  --accent: #ffffff;
-  --accent-hover: #e4e4e7;
-  --accent-soft: #333333;
-  --accent-text: #e4e4e7;
-  --on-accent: #111111;
+  --border: #3b3040;
+  --border-strong: #57465e;
+  --accent: #ff5369;
+  --accent-hover: #ff7082;
+  --accent-soft: #48232e;
+  --accent-text: #ff8796;
+  --on-accent: #ffffff;
   --code-bg: #232327;
   --mention-bg: #333333;
   --shadow: 0 16px 44px rgba(0,0,0,0.6);
@@ -114,7 +117,7 @@ button.avatar { border: none; padding: 0; }
   width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0;
   border: 1.5px solid var(--faint); background: transparent; display: inline-block;
 }
-.presence-dot.online { background: #22c55e; border-color: #22c55e; }
+.presence-dot.online { background: var(--accent-mint); border-color: var(--accent-mint); }
 .presence-dot.dnd { background: var(--red); border-color: var(--red); }
 .badge {
   background: var(--border-strong); color: var(--text); font-size: 11px;

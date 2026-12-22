@@ -436,7 +436,7 @@ static int extraScope(const std::string& kind) {
   static const char* workspaceKinds[] = {
       "user_group", "bot_app", "outgoing_webhook", "canvas_template",
       "list_template", "workflow_template", "channel_template",
-      "custom_profile_field", "org_chart", "guest_access",
+      "custom_profile_field", "profile_public", "org_chart", "guest_access",
       "external_directory", "slash_directory", "import_record"};
   static const char* adminKinds[] = {
       "role_permission", "sso_config", "scim_config", "ekm_config",
@@ -656,6 +656,7 @@ static bool canModifyExtraLocked(const User& user, const Extra& extra) {
   if (scope == 1) return extra.ownerId == user.id;
   if (scope == 4) return isAdminOrAbove(user);
   if (scope == 3) {
+    if (extra.kind == "profile_public") return extra.ownerId == user.id;
     int level = extraWorkspaceWriteLevel(extra.kind);
     if (level == 3) return isAdminOrAbove(user);
     if (level == 2) return isModOrAbove(user);
@@ -13076,6 +13077,8 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       return featErr(out, 400, "Room is not valid.");
     if (!validExtraTargetId(targetId))
       return featErr(out, 400, "Target is not valid.");
+    if (kind == "profile_public" && targetId != user.id)
+      return featErr(out, 403, "You can only edit your own profile fields.");
     Json data = Json::object();
     const Json* dataField = body.find("data");
     if (dataField) {
@@ -13098,6 +13101,13 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       std::string error;
       if (!canCreateExtraLocked(user, kind, room, status, error))
         return featErr(out, status, error);
+      if (kind == "profile_public") {
+        for (const auto& item : g_db.extras) {
+          if (item.kind == kind && item.ownerId == user.id &&
+              item.targetId == user.id)
+            return featErr(out, 409, "Profile fields already exist.");
+        }
+      }
       long long owned = 0, ownedKind = 0;
       for (auto& extra : g_db.extras) {
         if (extra.ownerId != user.id) continue;
@@ -13167,6 +13177,8 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
         return featErr(out, 400, "Room is not valid.");
       if (!validExtraTargetId(newTarget))
         return featErr(out, 400, "Target is not valid.");
+      if (extra->kind == "profile_public" && newTarget != user.id)
+        return featErr(out, 403, "You can only edit your own profile fields.");
       if (newRoom != extra->room && extraScope(extra->kind) == 2 &&
           !isModOrAbove(user)) {
         int status = 403;
