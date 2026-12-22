@@ -1,0 +1,13 @@
+name: Boot Hacko
+
+on:
+  workflow_dispatch:
+
+jobs:
+  boot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot Hacko
+        run: bash scripts/boot-actions.sh
