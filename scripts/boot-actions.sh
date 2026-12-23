@@ -42,7 +42,8 @@ fi
 
 PORT=3000 DATA_FILE="$PWD/data/hacko.db" UPLOAD_DIR="$PWD/data/uploads" ./hacko-server &
 SERVER_PID=$!
-trap "kill $SERVER_PID 2>/dev/null" EXIT
+SWARM_PID=""
+trap 'kill $SERVER_PID $SWARM_PID 2>/dev/null' EXIT
 
 READY=""
 for i in $(seq 1 30); do
@@ -56,6 +57,36 @@ if [ -z "$READY" ]; then
   exit 1
 fi
 echo "Hacko running on http://127.0.0.1:3000"
+
+# Swarm Shield beside Hacko, on 127.0.0.1:8080. Hacko works
+# without it, so a build or start failure here never stops the
+# run. The tunnel below only carries Hacko on 3000, Swarm Shield
+# stays local to this runner. Set HACKO_SWARM_SHIELD=0 to skip.
+if [ "${HACKO_SWARM_SHIELD:-1}" = "0" ]; then
+  echo "Swarm Shield skipped (HACKO_SWARM_SHIELD=0)."
+elif command -v go > /dev/null 2>&1; then
+  echo "Building Swarm Shield with Go."
+  if (cd swarm-shield/swarm-shield && go build -o swarm-shield-bin .); then
+    ./scripts/start-swarm-shield.sh > swarm-shield.log 2>&1 &
+    SWARM_PID=$!
+    SWARM_OK=""
+    for i in $(seq 1 15); do
+      if curl -sf http://127.0.0.1:8080/healthz > /dev/null; then SWARM_OK=1; break; fi
+      if ! kill -0 "$SWARM_PID" 2> /dev/null; then break; fi
+      sleep 1
+    done
+    if [ -n "$SWARM_OK" ]; then
+      echo "Swarm Shield running on http://127.0.0.1:8080 (local to this runner)."
+    else
+      echo "Swarm Shield did not answer /healthz. Hacko carries on without it."
+      cat swarm-shield.log || true
+    fi
+  else
+    echo "Swarm Shield build failed. Hacko carries on without it."
+  fi
+else
+  echo "No Go on this runner, Swarm Shield not started. Hacko carries on without it."
+fi
 
 if [ "${HACKO_DB:-}" = "mysql" ]; then
   if command -v mysql > /dev/null 2>&1; then

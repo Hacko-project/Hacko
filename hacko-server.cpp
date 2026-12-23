@@ -23,6 +23,8 @@
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <set>
 #include <sstream>
 #include <string>
@@ -856,6 +858,9 @@ struct RateState {
   int lockLevel = 0;
   long long lockedUntil = 0;
   long long lastSeen = 0;
+  double tokens = -1;
+  int tokenLimit = 0;
+  long long tokenLastMs = 0;
 };
 static std::mutex g_rateMutex;
 static std::map<std::string, RateState> g_rate;
@@ -886,25 +891,82 @@ static void rateEvictLocked() {
     g_rate.erase(oldest);
   }
 }
+// Swarm Shield protection, built into Hacko, always on, no
+// setup: token bucket rate limits, and adaptive tightening when
+// protected routes get hammered. Busy halves every limit,
+// overload quarters it. Normal use never reaches these counts.
+// Thresholds are protected hits in 10 seconds, override with
+// HACKO_SHIELD_BUSY and HACKO_SHIELD_OVERLOAD.
+static long long g_shieldSecs[10] = {0};
+static long long g_shieldCounts[10] = {0};
+static std::string g_shieldLevel = "normal";
+static long long shieldEnv(const char* name, long long fallback) {
+  const char* v = std::getenv(name);
+  if (!v || !*v) return fallback;
+  long long n = std::atoll(v);
+  return n > 0 ? n : fallback;
+}
+// Caller holds g_rateMutex.
+static int shieldLimitLocked(int limit) {
+  long long sec = nowSec();
+  int slot = static_cast<int>(sec % 10);
+  if (g_shieldSecs[slot] != sec) {
+    g_shieldSecs[slot] = sec;
+    g_shieldCounts[slot] = 0;
+  }
+  g_shieldCounts[slot]++;
+  long long hits = 0;
+  for (int i = 0; i < 10; i++)
+    if (sec - g_shieldSecs[i] < 10) hits += g_shieldCounts[i];
+  std::string level =
+      hits >= shieldEnv("HACKO_SHIELD_OVERLOAD", 6000) ? "overload"
+      : hits >= shieldEnv("HACKO_SHIELD_BUSY", 2000) ? "busy"
+      : "normal";
+  if (level != g_shieldLevel) {
+    g_shieldLevel = level;
+    std::cerr << "Swarm Shield: load " << level << " (" << hits
+              << " protected hits in 10s), rate limits "
+              << (level == "overload" ? "quartered"
+                  : level == "busy" ? "halved" : "back to normal")
+              << ".\n";
+  }
+  if (level == "overload") return std::max(2, (limit + 3) / 4);
+  if (level == "busy") return std::max(2, (limit + 1) / 2);
+  return limit;
+}
+static std::string shieldLevel() {
+  std::lock_guard<std::mutex> lock(g_rateMutex);
+  return g_shieldLevel;
+}
+// Token bucket: burst up to the limit, refill steady over the window.
 static bool rateAllow(const std::string& key, int limit, long long windowSec) {
   std::lock_guard<std::mutex> lock(g_rateMutex);
   rateEvictLocked();
+  int effective = shieldLimitLocked(limit);
   RateState& st = g_rate[key];
   st.lastSeen = nowSec();
-  long long cutoff = nowSec() - windowSec;
-  while (!st.hits.empty() && st.hits.front() <= cutoff) st.hits.pop_front();
-  if (static_cast<int>(st.hits.size()) >= limit) return false;
-  st.hits.push_back(nowSec());
+  long long now = nowMs();
+  if (st.tokens < 0 || st.tokenLimit != limit) {
+    st.tokens = effective;
+    st.tokenLimit = limit;
+    st.tokenLastMs = now;
+  }
+  double refill = (now - st.tokenLastMs) / 1000.0 *
+      (static_cast<double>(limit) / windowSec);
+  st.tokens = std::min(static_cast<double>(effective), st.tokens + refill);
+  st.tokenLastMs = now;
+  if (st.tokens < 1) return false;
+  st.tokens -= 1;
   return true;
 }
 static int rateRemaining(const std::string& key, int limit, long long windowSec) {
   std::lock_guard<std::mutex> lock(g_rateMutex);
   auto it = g_rate.find(key);
-  if (it == g_rate.end()) return limit;
-  long long cutoff = nowSec() - windowSec;
-  int used = 0;
-  for (auto t : it->second.hits) if (t > cutoff) used++;
-  return std::max(0, limit - used);
+  if (it == g_rate.end() || it->second.tokens < 0) return limit;
+  double refill = (nowMs() - it->second.tokenLastMs) / 1000.0 *
+      (static_cast<double>(limit) / windowSec);
+  return std::max(0, static_cast<int>(std::min(
+      static_cast<double>(limit), it->second.tokens + refill)));
 }
 static bool accountLocked(const std::string& username) {
   std::lock_guard<std::mutex> lock(g_rateMutex);
@@ -935,6 +997,10 @@ struct SseClient {
   std::string userId;
   std::mutex writeMutex;
   std::atomic<bool> dead{false};
+  // Backpressure queue, guarded by writeMutex. A slow client queues
+  // up to a cap, then drops to reconnect and catch up, instead of
+  // stalling fan-out for everyone else.
+  std::string queue;
 };
 static std::mutex g_sseMutex;
 static std::vector<std::shared_ptr<SseClient>> g_sseClients;
@@ -967,7 +1033,16 @@ static bool sendAllFd(int fd, const std::string& data, bool nonBlocking) {
   }
   return true;
 }
-static void broadcast(const std::string& event, const Json& data,
+// SSE frames go out as HTTP chunks. Without chunked encoding the
+// body is close-delimited and proxies (Cloudflare quick tunnel)
+// buffer events instead of flushing them, so rings and messages
+// never arrive live through a tunnel even though direct works.
+static std::string sseChunk(const std::string& data) {
+  std::ostringstream out;
+  out << std::hex << data.size() << "\r\n" << data << "\r\n";
+  return out.str();
+}
+static int broadcast(const std::string& event, const Json& data,
                       const std::vector<std::string>* onlyUsers) {
   std::string payload;
   std::vector<std::shared_ptr<SseClient>> clients;
@@ -989,26 +1064,104 @@ static void broadcast(const std::string& event, const Json& data,
           g_sseRing.begin() + (g_sseRing.size() - 500));
     clients = g_sseClients;
   }
+  int delivered = 0;
+  std::string chunk = sseChunk(payload);
   for (auto& c : clients) {
     if (c->dead) continue;
     if (onlyUsers &&
         std::find(onlyUsers->begin(), onlyUsers->end(), c->userId) == onlyUsers->end())
       continue;
     std::lock_guard<std::mutex> wlock(c->writeMutex);
-    if (!sendAllFd(c->fd, payload, true)) c->dead = true;
+    if (c->queue.size() + chunk.size() > 262144) {
+      c->dead = true;
+      continue;
+    }
+    c->queue += chunk;
+    size_t sent = 0;
+    while (sent < c->queue.size()) {
+      ssize_t n = send(c->fd, c->queue.data() + sent,
+          c->queue.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (n > 0) { sent += static_cast<size_t>(n); continue; }
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+      c->dead = true;
+      break;
+    }
+    c->queue.erase(0, sent);
+    if (!c->dead) delivered++;
   }
   std::lock_guard<std::mutex> lock(g_sseMutex);
   g_sseClients.erase(
       std::remove_if(g_sseClients.begin(), g_sseClients.end(),
                      [](const std::shared_ptr<SseClient>& c) { return c->dead.load(); }),
       g_sseClients.end());
+  return delivered;
 }
+// Rings waiting for the other person's screen to confirm the popup.
+// Held briefly and redelivered when their event stream reconnects,
+// so a tunnel hiccup or a just-opened tab cannot swallow a call.
+struct PendingRing {
+  std::string fromId, toId, callId, payload;
+  long long expires = 0;
+  bool acked = false;
+};
+static std::vector<PendingRing> g_pendingRings;
+static void pendingRingStore(const std::string& fromId,
+    const std::string& toId, const std::string& callId,
+    const std::string& payload) {
+  std::lock_guard<std::mutex> lock(g_sseMutex);
+  long long now = nowMs();
+  g_pendingRings.erase(std::remove_if(g_pendingRings.begin(),
+      g_pendingRings.end(), [&](const PendingRing& r) {
+        return r.expires < now ||
+            (r.fromId == fromId && r.toId == toId && r.callId == callId);
+      }), g_pendingRings.end());
+  PendingRing ring;
+  ring.fromId = fromId; ring.toId = toId; ring.callId = callId;
+  ring.payload = payload; ring.expires = now + 60000;
+  g_pendingRings.push_back(ring);
+}
+static void pendingRingAck(const std::string& fromId,
+    const std::string& toId, const std::string& callId) {
+  std::lock_guard<std::mutex> lock(g_sseMutex);
+  for (auto& r : g_pendingRings)
+    if (r.toId == fromId && r.fromId == toId &&
+        (callId.empty() || r.callId == callId)) r.acked = true;
+}
+static void pendingRingClear(const std::string& a, const std::string& b,
+    const std::string& callId) {
+  std::lock_guard<std::mutex> lock(g_sseMutex);
+  g_pendingRings.erase(std::remove_if(g_pendingRings.begin(),
+      g_pendingRings.end(), [&](const PendingRing& r) {
+        bool pair = (r.fromId == a && r.toId == b) ||
+                    (r.fromId == b && r.toId == a);
+        return pair && (callId.empty() || r.callId == callId);
+      }), g_pendingRings.end());
+}
+static std::vector<std::string> pendingRingsFor(
+    const std::string& userId) {
+  std::lock_guard<std::mutex> lock(g_sseMutex);
+  long long now = nowMs();
+  std::vector<std::string> out;
+  for (auto& r : g_pendingRings)
+    if (r.toId == userId && !r.acked && r.expires >= now)
+      out.push_back(r.payload);
+  return out;
+}
+static std::atomic<bool> g_presencePending{false};
 static void broadcastPresence() {
-  Json data = Json::object();
-  Json online = Json::array();
-  for (auto& id : onlineUsers()) online.arr.push_back(Json::string(id));
-  data.set("online", online);
-  broadcast("presence", data, nullptr);
+  // Coalesce join/leave storms: one presence fan-out a second at
+  // most, not one per connection change.
+  if (g_presencePending.exchange(true)) return;
+  std::thread([]() {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    g_presencePending = false;
+    Json data = Json::object();
+    Json online = Json::array();
+    for (auto& id : onlineUsers()) online.arr.push_back(Json::string(id));
+    data.set("online", online);
+    broadcast("presence", data, nullptr);
+  }).detach();
 }
 static std::vector<std::string> dmAudience(const std::string& room) {
   std::vector<std::string> out;
@@ -13605,6 +13758,10 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     root.set("messages", Json::number(static_cast<double>(g_db.messages.size())));
     root.set("uptimeSec", Json::number(
         static_cast<double>(std::max(0LL, nowSec() - g_startedAtSec))));
+    Json shield = Json::object();
+    shield.set("on", Json::boolean(true));
+    shield.set("level", Json::string(shieldLevel()));
+    root.set("swarmShield", shield);
     out = jsonResponse(200, root);
     return true;
   }
@@ -15519,7 +15676,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     std::string kind = body.getStr("kind");
     std::string room = body.getStr("room");
     static const char* kinds[] = {"offer", "answer", "ice", "hangup", "ring",
-        "accept", "decline", "join", "leave", "end", "screen-start",
+        "ring-ack", "accept", "decline", "join", "leave", "end", "screen-start",
         "screen-stop", "huddle-join", "huddle-leave", "raise-hand",
         "call-reaction", "call-chat"};
     bool kindOk = false;
@@ -15601,8 +15758,23 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     payload.set("kind", Json::string(kind));
     payload.set("room", Json::string(room));
     payload.set("data", data ? *data : Json());
-    broadcast("call_signal", payload, &only);
-    out = jsonResponse(200, okJson);
+    std::string callId = data ? data->getStr("callId") : "";
+    if (kind == "ring" && !toUserId.empty()) {
+      std::string frame = "event: call_signal\ndata: " +
+          jsonStringify(payload) + "\n\n";
+      pendingRingStore(user.id, toUserId, callId, frame);
+    } else if (kind == "ring-ack" && !toUserId.empty()) {
+      pendingRingAck(user.id, toUserId, callId);
+    } else if (!toUserId.empty() &&
+        (kind == "accept" || kind == "decline" || kind == "hangup" ||
+         kind == "end" || kind == "leave")) {
+      pendingRingClear(user.id, toUserId, callId);
+    }
+    int delivered = broadcast("call_signal", payload, &only);
+    Json root = Json::object();
+    root.set("ok", Json::boolean(true));
+    root.set("delivered", Json::number(delivered));
+    out = jsonResponse(200, root);
     return true;
   }
   // ---- Generic extras ----
@@ -18423,13 +18595,18 @@ static void serveSse(int fd, const Request& req, const std::string& userId) {
   head << "Content-Type: text/event-stream\r\n";
   head << "Cache-Control: no-store\r\n";
   head << "Connection: keep-alive\r\n";
+  head << "Transfer-Encoding: chunked\r\n";
   head << "X-Accel-Buffering: no\r\n";
   for (auto& h : securityHeaders(true)) {
     if (h.first == "Cache-Control") continue;
     head << h.first << ": " << h.second << "\r\n";
   }
   head << "\r\n";
-  head << "event: hello\ndata: {}\n\n";
+  // Retry hint, hello, and a padding comment so proxy buffers
+  // flush straight away instead of holding the first events.
+  std::string hello = "retry: 3000\n\nevent: hello\ndata: {}\n\n:" +
+      std::string(2048, ' ') + "\n\n";
+  head << sseChunk(hello);
   {
     // Register before the hello goes out, holding the write lock,
     // so a message broadcast during connect is queued behind the
@@ -18453,10 +18630,17 @@ static void serveSse(int fd, const Request& req, const std::string& userId) {
         }
       }
     }
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     bool sent = sendAllFd(fd, head.str(), false);
     for (auto& entry : replay) {
       if (!sent) break;
-      sent = sendAllFd(fd, entry.payload, false);
+      sent = sendAllFd(fd, sseChunk(entry.payload), false);
+    }
+    // A ring that arrived while this stream was down pops up now.
+    for (auto& payload : pendingRingsFor(userId)) {
+      if (!sent) break;
+      sent = sendAllFd(fd, sseChunk(payload), false);
     }
     if (!sent) {
       client->dead = true;
@@ -18474,22 +18658,38 @@ static void serveSse(int fd, const Request& req, const std::string& userId) {
   broadcastPresence();
   long long lastPing = nowMs();
   while (!client->dead) {
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(fd, &rfds);
-    timeval tv{1, 0};
-    int ready = select(fd + 1, &rfds, nullptr, nullptr, &tv);
-    if (ready > 0 && FD_ISSET(fd, &rfds)) {
+    // poll, not select: select breaks past 1024 open streams.
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    int ready = poll(&pfd, 1, 50);
+    if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
       char tmp[512];
       ssize_t n = recv(fd, tmp, sizeof(tmp), MSG_DONTWAIT);
       if (n <= 0) break;
+    }
+    {
+      // Drain the backpressure queue as the socket allows.
+      std::lock_guard<std::mutex> lock(client->writeMutex);
+      size_t sent = 0;
+      while (sent < client->queue.size()) {
+        ssize_t n = send(fd, client->queue.data() + sent,
+            client->queue.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) { sent += static_cast<size_t>(n); continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        client->dead = true;
+        break;
+      }
+      client->queue.erase(0, sent);
+      if (client->dead) break;
     }
     if (nowMs() - lastPing >= 15000) {
       lastPing = nowMs();
       std::lock_guard<std::mutex> lock(client->writeMutex);
       std::string ping = "event: ping\ndata: {\"ts\":" +
           std::to_string(nowMs()) + "}\n\n";
-      if (!sendAllFd(fd, ping, true)) break;
+      client->queue += sseChunk(ping);
     }
   }
   client->dead = true;
@@ -18616,8 +18816,9 @@ int main(int argc, char** argv) {
     std::perror("bind");
     return 1;
   }
-  if (listen(serverFd, 128) != 0) { std::perror("listen"); return 1; }
-  std::cout << "Hacko running at http://localhost:" << port << "\n" << std::flush;
+  if (listen(serverFd, 4096) != 0) { std::perror("listen"); return 1; }
+  std::cout << "Hacko running at http://localhost:" << port << "\n";
+  std::cout << "Swarm Shield protection on.\n" << std::flush;
   while (true) {
     sockaddr_in clientAddr{};
     socklen_t len = sizeof(clientAddr);
@@ -18627,7 +18828,7 @@ int main(int argc, char** argv) {
       std::perror("accept");
       continue;
     }
-    if (g_connections >= 128) {
+    if (g_connections >= 65536) {
       close(fd);
       continue;
     }

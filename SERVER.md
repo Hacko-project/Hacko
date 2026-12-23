@@ -840,3 +840,39 @@ Checklist for moving an existing Hacko to a new server:
   members, even public ones. The default org is the workspace
   itself, everyone is in it, and it stays open.
 - Keep MySQL on localhost or a private network. Never open 3306.
+
+## Live events at scale (Swarm Shield ideas)
+
+Hacko's live event path uses the ideas from Sami's Swarm Shield
+project, written into Hacko's own Node and C++ code:
+
+- Event streams are chunked with no-buffer headers and a padding
+  flush, so messages and call rings arrive straight away through
+  tunnels and proxies instead of being buffered.
+- Targeted events go straight to that person's streams. Presence
+  updates are coalesced to one a second, so join and leave storms
+  do not fan out per connection.
+- Every stream has a backpressure queue with a cap. A slow client
+  drops and reconnects with replay catch-up instead of holding
+  memory for everyone else.
+- Rate limits are token buckets with burst and steady refill, and
+  idle buckets expire.
+- A call ring is held by the server briefly and redelivered when
+  the other person's stream reconnects. Their screen acks the
+  popup, so the caller gets a plain not-online or could-not-reach
+  message instead of ringing forever.
+- The browser watches for a silent event stream and reconnects,
+  and polls the open room every 5 seconds as a safety net.
+
+Swarm Shield protection is built into Hacko and always on,
+nothing to set up: token bucket rate limits, plus adaptive
+tightening that halves then quarters every limit when
+protected routes get hammered. /api/health reports the load
+level.
+
+The stripped Swarm Shield Go service is in the swarm-shield
+folder and runs beside Hacko on port 8080 where Go is
+available. Actions builds and starts it automatically, local
+to the runner. On a server use scripts/start-swarm-shield.sh
+or swarm-shield.service. No Grafana, Prometheus, Postgres,
+Redis or Docker anywhere. Plain detail in swarm-shield/HACKO.md.

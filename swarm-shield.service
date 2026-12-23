@@ -1,0 +1,25 @@
+[Unit]
+Description=Swarm Shield beside Hacko
+After=network.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hacko
+WorkingDirectory=/opt/hacko
+# Swarm Shield runs beside Hacko, never in front of it.
+# Hacko works without this unit. Port 8080, localhost only.
+# Put HACKO_SWARM_SHIELD_JWT_SECRET in hacko.env so its
+# tokens survive restarts.
+Environment=HACKO_SWARM_SHIELD_PORT=8080
+Environment=HACKO_SWARM_SHIELD_HOST=127.0.0.1
+EnvironmentFile=-/opt/hacko/hacko.env
+ExecStart=/opt/hacko/scripts/start-swarm-shield.sh
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

@@ -837,6 +837,7 @@
   var eventsOpen = false;
   var eventsConnecting = false;
   var eventsOpenedOnce = false;
+  var lastEventAt = 0;
   var reconnectTimer = null;
   var pollTimer = null;
   var pollInFlight = false;
@@ -899,11 +900,22 @@
     pollTimer = setTimeout(function () {
       if (!state.me) return;
       if (document.visibilityState === 'visible') {
+        // Safety net every 5 seconds, not 30: if a tunnel or proxy
+        // buffers the event stream, messages still land fast.
         pollCurrentRoom();
-        if (!eventsOpen && H.refreshState) H.refreshState();
+        var silent = eventsOpen && lastEventAt &&
+          Date.now() - lastEventAt > 40000;
+        if (silent) {
+          // Stream looks open but nothing arrives, not even the
+          // 15 second ping. Reconnect it; replay plus polling
+          // catch up anything missed, rings included.
+          lastEventAt = Date.now();
+          H.connectEvents();
+          if (H.refreshState) H.refreshState();
+        } else if (!eventsOpen && H.refreshState) H.refreshState();
       }
       schedulePoll();
-    }, eventsOpen ? 30000 : 5000);
+    }, 5000);
   }
   var eventsListenersWired = false;
   function wireEventsWakeups() {
@@ -950,10 +962,17 @@
       eventsOpen = true;
       eventsConnecting = false;
       eventsRetryMs = 1000;
+      lastEventAt = Date.now();
       schedulePoll();
-      if (eventsOpenedOnce) pollCurrentRoom();
+      pollCurrentRoom();
       eventsOpenedOnce = true;
     };
+    ['ping', 'hello', 'presence', 'message', 'call_signal']
+      .forEach(function (name) {
+        events.addEventListener(name, function () {
+          if (gen === eventsGen) lastEventAt = Date.now();
+        });
+      });
 
     function onMessage(message) {
       if (!message || !message.id) return;

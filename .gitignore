@@ -15,3 +15,10 @@ hacko.env
 data/
 tunnel.log
 cloudflared
+
+# Swarm Shield build output and secrets
+swarm-shield/swarm-shield/swarm-shield-bin
+swarm-shield/swarm-shield/swarm-shield-bin.exe
+swarm-shield/secrets/
+swarm-shield/swarm-shield/secrets/
+swarm-shield.log

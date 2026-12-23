@@ -23,7 +23,12 @@
     "test:password-reset": "node test-password-reset.js",
     "test:security": "node test-security.js",
     "test:orgs": "node test-orgs.js",
-    "test:invites": "node test-invites.js"
+    "test:invites": "node test-invites.js",
+    "test:live": "node test-live.js",
+    "start:swarm": "bash scripts/start-swarm-shield.sh",
+    "build:swarm": "cd swarm-shield/swarm-shield && go build -o swarm-shield-bin .",
+    "test:swarm": "node test-swarm-shield.js",
+    "test:swarm-go": "cd swarm-shield/swarm-shield && go test ./..."
   },
   "version": "0.3.0"
 }

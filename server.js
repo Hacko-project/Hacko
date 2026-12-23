@@ -300,6 +300,111 @@ function turnInfo() {
   return { on, host: on ? turnHost : '', port: turnPort,
     scope: on ? turnScope : '' };
 }
+// The Swarm Shield Go service, vendored in swarm-shield, is
+// optional and runs beside Hacko. The protection itself is
+// built into Hacko above and always on, no setup, so Windows
+// needs no Go. The Go service only starts with
+// HACKO_SWARM_SHIELD=1 and a prebuilt binary, see
+// swarm-shield/HACKO.md.
+let swarmChild = null;
+let swarmReady = false;
+let swarmStopping = false;
+const swarmPort = Number(process.env.HACKO_SWARM_SHIELD_PORT || 8080);
+const swarmHost = process.env.HACKO_SWARM_SHIELD_HOST || '127.0.0.1';
+function swarmBinPath() {
+  if (process.env.HACKO_SWARM_SHIELD_BIN)
+    return process.env.HACKO_SWARM_SHIELD_BIN;
+  const name = process.platform === 'win32'
+    ? 'swarm-shield-bin.exe' : 'swarm-shield-bin';
+  return path.join(__dirname, 'swarm-shield', 'swarm-shield', name);
+}
+function startSwarmShield() {
+  if (process.env.HACKO_SWARM_SHIELD !== '1') return;
+  if (swarmPort === Number(PORT) || swarmPort === turnPort) {
+    console.error('Swarm Shield: port ' + swarmPort +
+      ' is Hacko or TURN. Pick another HACKO_SWARM_SHIELD_PORT.');
+    return;
+  }
+  const bin = swarmBinPath();
+  if (!fs.existsSync(bin)) {
+    console.error('Swarm Shield: on, but no binary at ' + bin + '.');
+    console.error('Build it once with Go: cd swarm-shield/swarm-shield ' +
+      'then go build -o swarm-shield-bin . Hacko runs without it.');
+    return;
+  }
+  const env = Object.assign({}, process.env, {
+    HOST: swarmHost,
+    PORT: String(swarmPort),
+    POSTGRES_ENABLED: process.env.POSTGRES_ENABLED || 'false',
+    REDIS_ENABLED: process.env.REDIS_ENABLED || 'false',
+    CONSENSUS_ENABLED: process.env.CONSENSUS_ENABLED || 'false'
+  });
+  if (process.env.HACKO_SWARM_SHIELD_JWT_SECRET && !env.JWT_SECRET)
+    env.JWT_SECRET = process.env.HACKO_SWARM_SHIELD_JWT_SECRET;
+  try {
+    swarmChild = spawn(bin, [], {
+      cwd: path.join(__dirname, 'swarm-shield', 'swarm-shield'),
+      env,
+      stdio: ['ignore', 'inherit', 'inherit']
+    });
+  } catch (e) {
+    swarmChild = null;
+    console.error('Swarm Shield: could not start (' +
+      (e && e.message ? e.message : e) + '). Hacko runs without it.');
+    return;
+  }
+  swarmChild.on('error', (e) => {
+    swarmChild = null;
+    swarmReady = false;
+    console.error('Swarm Shield: could not start (' +
+      (e && e.message ? e.message : e) + '). Hacko runs without it.');
+  });
+  swarmChild.on('exit', (code) => {
+    swarmChild = null;
+    swarmReady = false;
+    if (!swarmStopping)
+      console.error('Swarm Shield stopped (exit ' + code +
+        '). Hacko keeps running without it.');
+  });
+  // Health check: poll /healthz for a few seconds, log the result.
+  let tries = 0;
+  const check = () => {
+    if (swarmStopping || !swarmChild) return;
+    const req = http.get({
+      host: swarmHost, port: swarmPort, path: '/healthz', timeout: 1000
+    }, (res) => {
+      res.resume();
+      if (res.statusCode === 200) {
+        swarmReady = true;
+        console.log('Swarm Shield running at http://' + swarmHost +
+          ':' + swarmPort);
+      } else if (++tries < 10) setTimeout(check, 500).unref();
+      else console.error('Swarm Shield: started but /healthz ' +
+        'did not answer ok. Hacko keeps running.');
+    });
+    req.on('error', () => {
+      if (++tries < 10) setTimeout(check, 500).unref();
+      else if (swarmChild) console.error('Swarm Shield: started ' +
+        'but /healthz did not answer. Hacko keeps running.');
+    });
+    req.on('timeout', () => req.destroy());
+  };
+  setTimeout(check, 300).unref();
+}
+function stopSwarmShield() {
+  swarmStopping = true;
+  if (swarmChild) {
+    try { swarmChild.kill('SIGTERM'); } catch (e) {}
+    swarmChild = null;
+  }
+  swarmReady = false;
+}
+function swarmInfo() {
+  // Protection is built in and always on. goService is the
+  // optional Go service beside Hacko, 0 when it is not running.
+  return { on: true, level: shieldLevelNow,
+    goService: swarmReady ? swarmPort : 0 };
+}
 function turnIceServers(user) {
   if (!turnHost || !turnSecret || !turnReady) return [];
   let ttl = 3600;
@@ -901,22 +1006,71 @@ function audit(event, detail) {
   for (const fn of auditListeners) { try { fn(entry); } catch (e) {} }
 }
 function rateExceeded(key, limit, windowSec) {
-  const now = Date.now();
-  const hits = (rateMap.get(key) || [])
-    .filter(t => t > now - windowSec * 1000);
-  rateMap.set(key, hits);
-  return hits.length >= limit;
+  const bucket = rateMap.get(key);
+  if (!bucket || typeof bucket.tokens !== 'number') return false;
+  const refill = (Date.now() - bucket.last) / 1000 *
+    (limit / windowSec);
+  return Math.min(limit, bucket.tokens + refill) < 1;
 }
 // Recent call rings, keyed by sorted user pair. Roomless targeted
 // signals other than ring need a recent ring (or a shared room), so a
 // stranger cannot spray offer/ice/hangup signals at any user.
 const recentCallRings = new Map();
+// Swarm Shield protection, built into Hacko, always on, no
+// setup: token bucket rate limits, and adaptive tightening when
+// protected routes get hammered. Busy halves every limit,
+// overload quarters it, so a flood slows itself down instead of
+// taking Hacko down. Normal use never reaches these counts.
+// Thresholds are protected hits in 10 seconds, override with
+// HACKO_SHIELD_BUSY and HACKO_SHIELD_OVERLOAD.
+const shieldSecs = new Map();
+let shieldLevelNow = 'normal';
+function shieldHit() {
+  const sec = Math.floor(Date.now() / 1000);
+  shieldSecs.set(sec, (shieldSecs.get(sec) || 0) + 1);
+  let hits = 0;
+  for (const [s, c] of shieldSecs) {
+    if (sec - s >= 10) shieldSecs.delete(s);
+    else hits += c;
+  }
+  const busy = Number(process.env.HACKO_SHIELD_BUSY || 2000);
+  const overload = Number(process.env.HACKO_SHIELD_OVERLOAD || 6000);
+  const level = hits >= overload ? 'overload'
+    : hits >= busy ? 'busy' : 'normal';
+  if (level !== shieldLevelNow) {
+    shieldLevelNow = level;
+    console.error('Swarm Shield: load ' + level + ' (' + hits +
+      ' protected hits in 10s), rate limits ' +
+      (level === 'overload' ? 'quartered'
+        : level === 'busy' ? 'halved' : 'back to normal') + '.');
+  }
+  return level;
+}
+function shieldLimit(limit) {
+  const level = shieldHit();
+  if (level === 'overload') return Math.max(2, Math.ceil(limit / 4));
+  if (level === 'busy') return Math.max(2, Math.ceil(limit / 2));
+  return limit;
+}
+// Token bucket: burst up to the limit, refill steady over the
+// window, idle buckets expire so the map cannot grow forever.
 function rateAllow(key, limit, windowSec) {
   const now = Date.now();
-  const hits = (rateMap.get(key) || []).filter(t => t > now - windowSec * 1000);
-  if (hits.length >= limit) { rateMap.set(key, hits); return false; }
-  hits.push(now);
-  rateMap.set(key, hits);
+  const effective = shieldLimit(limit);
+  let bucket = rateMap.get(key);
+  if (!bucket || bucket.limit !== limit) {
+    bucket = { tokens: effective, limit, last: now };
+    rateMap.set(key, bucket);
+  }
+  const refill = (now - bucket.last) / 1000 * (limit / windowSec);
+  bucket.tokens = Math.min(effective, bucket.tokens + refill);
+  bucket.last = now;
+  if (rateMap.size > 10000) {
+    for (const [k, b] of rateMap)
+      if (now - b.last > 3600000) rateMap.delete(k);
+  }
+  if (bucket.tokens < 1) return false;
+  bucket.tokens -= 1;
   return true;
 }
 
@@ -2113,11 +2267,53 @@ function broadcast(event, data, onlyUsers) {
     sseRing.push({ id, payload, onlyUsers: onlyUsers.slice() });
     while (sseRing.length > 500) sseRing.shift();
   }
-  for (const [userId, clients] of sseClients) {
-    if (onlyUsers && !onlyUsers.includes(userId)) continue;
+  let delivered = 0;
+  // Targeted events go straight to those users' streams. Scanning
+  // every connected client per message does not scale.
+  const targets = onlyUsers
+    ? onlyUsers.map(id => sseClients.get(id)).filter(Boolean)
+    : [...sseClients.values()];
+  for (const clients of targets) {
     for (const res of clients) {
-      try { res.write(payload); } catch (e) {}
+      // Backpressure: a slow client queues up to a cap, then gets
+      // dropped to reconnect and catch up, instead of holding
+      // memory for everyone else.
+      if (res.writableLength > 262144) {
+        try { res.destroy(); } catch (e) {}
+        continue;
+      }
+      try { res.write(payload); delivered++; } catch (e) {}
     }
+  }
+  return delivered;
+}
+// Rings waiting for the other person's screen to confirm the popup.
+// Held briefly and redelivered when their event stream reconnects,
+// so a tunnel hiccup or a just-opened tab cannot swallow a call.
+const pendingRings = [];
+function pendingRingStore(fromId, toId, callId, payload) {
+  const now = Date.now();
+  for (let i = pendingRings.length - 1; i >= 0; i--) {
+    const r = pendingRings[i];
+    if (r.expires < now ||
+        (r.fromId === fromId && r.toId === toId && r.callId === callId))
+      pendingRings.splice(i, 1);
+  }
+  pendingRings.push({ fromId, toId, callId, payload,
+    expires: now + 60000, acked: false });
+}
+function pendingRingAck(fromId, toId, callId) {
+  for (const r of pendingRings)
+    if (r.toId === fromId && r.fromId === toId &&
+        (!callId || r.callId === callId)) r.acked = true;
+}
+function pendingRingClear(a, b, callId) {
+  for (let i = pendingRings.length - 1; i >= 0; i--) {
+    const r = pendingRings[i];
+    const pair = (r.fromId === a && r.toId === b) ||
+      (r.fromId === b && r.toId === a);
+    if (pair && (!callId || r.callId === callId))
+      pendingRings.splice(i, 1);
   }
 }
 function channelRemovedIds(channelId) {
@@ -2160,8 +2356,16 @@ function broadcastChannel(channel, viewer) {
   broadcastToRoom('channel_updated',
     { channel: channelJson(channel, viewer) }, channel.id);
 }
+let presenceTimer = null;
 function broadcastPresence() {
-  broadcast('presence', { online: [...sseClients.keys()] });
+  // Coalesce join/leave storms: one presence update a second at
+  // most, not one full fan-out per connection change.
+  if (presenceTimer) return;
+  presenceTimer = setTimeout(() => {
+    presenceTimer = null;
+    broadcast('presence', { online: [...sseClients.keys()] });
+  }, 1000);
+  if (presenceTimer.unref) presenceTimer.unref();
 }
 function parseCookies(req) {
   const out = {};
@@ -10521,7 +10725,8 @@ async function handleApi(req, res, url) {
   if (route === '/api/health' && method === 'GET') {
     return sendJson(res, 200, {
       ok: true, name: workspaceSettings().name,
-      uptimeSec: Math.floor((Date.now() - STARTED_AT) / 1000)
+      uptimeSec: Math.floor((Date.now() - STARTED_AT) / 1000),
+      swarmShield: swarmInfo()
     });
   }
   if (await handlePublicAuth(req, res, url, method, route, parts))
@@ -11236,7 +11441,8 @@ async function handleApi(req, res, url) {
     }, SECURITY_HEADERS));
     if (res.flushHeaders) res.flushHeaders();
     res.write('retry: 3000\n\n');
-    res.write('event: hello\ndata: {}\n\n');
+    // Padding comment so proxy buffers flush straight away.
+    res.write('event: hello\ndata: {}\n\n:' + ' '.repeat(2048) + '\n\n');
     // Replay missed room events on reconnect (Last-Event-ID), only
     // ones whose audience included this user.
     const lastId = Number(req.headers['last-event-id'] ||
@@ -11250,6 +11456,12 @@ async function handleApi(req, res, url) {
     }
     if (!sseClients.has(user.id)) sseClients.set(user.id, new Set());
     sseClients.get(user.id).add(res);
+    // A ring that arrived while this stream was down pops up now.
+    for (const r of pendingRings) {
+      if (r.toId === user.id && !r.acked && r.expires >= Date.now()) {
+        try { res.write(r.payload); } catch (e) {}
+      }
+    }
     user.lastSeen = Date.now();
     broadcastPresence();
     const ping = setInterval(() => {
@@ -13877,7 +14089,7 @@ async function handleApi(req, res, url) {
   if ((route === '/api/call/signal' || route === '/api/calls/signal' ||
        route === '/api/call-signal') && method === 'POST') {
     const body = await readBody(req);
-    const kinds = ['offer','answer','ice','hangup','ring','accept',
+    const kinds = ['offer','answer','ice','hangup','ring','ring-ack','accept',
       'decline','join','leave','end','screen-start','screen-stop',
       'huddle-join','huddle-leave','raise-hand','call-reaction',
       'call-chat'];
@@ -13944,13 +14156,27 @@ async function handleApi(req, res, url) {
       recentCallRings.set(pairKey, now + 10 * 60 * 1000);
     if (JSON.stringify(body.data || null).length > 64000)
       return sendError(res, 400, 'Call signal is too large.');
-    broadcast('call_signal', {
+    const signalPayload = {
       fromUserId: user.id, toUserId: target.id, room: callRoom, kind,
       type: kind,
       signal: body.signal !== undefined ? body.signal : null,
       data: body.data !== undefined ? body.data : null
-    }, [target.id]);
-    return sendJson(res, 200, { ok: true });
+    };
+    const callId = body.data && body.data.callId
+      ? String(body.data.callId) : '';
+    if (kind === 'ring') {
+      pendingRingStore(user.id, target.id, callId,
+        'event: call_signal\ndata: ' +
+        JSON.stringify(signalPayload) + '\n\n');
+    } else if (kind === 'ring-ack') {
+      pendingRingAck(user.id, target.id, callId);
+    } else if (['accept', 'decline', 'hangup', 'end', 'leave']
+        .includes(kind)) {
+      pendingRingClear(user.id, target.id, callId);
+    }
+    const delivered = broadcast('call_signal', signalPayload,
+      [target.id]);
+    return sendJson(res, 200, { ok: true, delivered });
   }
   if (parts.length === 3 && parts[1] === 'users' && method === 'GET') {
     const target = findUser(parts[2]);
@@ -14097,13 +14323,16 @@ const server = http.createServer(async (req, res) => {
 if (require.main === module) {
   oauthEnsureProvider();
   saveDb();
+  startSwarmShield();
   startHackoTurn(() => {
     server.listen(PORT, HOST, () => {
       console.log('Hacko running at http://localhost:' + PORT);
+      console.log('Swarm Shield protection on.');
     });
   });
   for (const signal of ['SIGTERM', 'SIGINT']) {
     process.on(signal, () => {
+      stopSwarmShield();
       stopHackoTurn();
       try {
         saveDb();

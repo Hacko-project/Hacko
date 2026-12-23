@@ -817,12 +817,12 @@
       throw lastErr;
     })();
     return Promise.resolve(result)
-      .then(function () {
+      .then(function (reply) {
         signalingInfo.lastKind = kind;
         signalingInfo.lastOk = true;
         signalingInfo.lastAt = new Date().toISOString();
         signalingInfo.lastError = null;
-        return true;
+        return reply || true;
       })
       .catch(function (err) {
         signalingInfo.lastKind = kind;
@@ -1796,6 +1796,7 @@
     clearInterval(old.speakingTimer);
     dropAnalyser(old.localAnalyser);
     clearTimeout(old.ringTimer);
+    clearTimeout(old.ackTimer);
     clearTimeout(old.endTimer);
     if (old.peers) old.peers.forEach(function (rec) {
       clearTimeout(rec.dropTimer);
@@ -1938,9 +1939,29 @@
   }
   H.deriveCallTarget = deriveCallTarget;
 
+  // Two accounts in one browser share one session cookie, so a tab
+  // left open on account A is really signed in as account B after B
+  // logs in elsewhere in that browser. Calling then rings yourself
+  // and nothing pops up anywhere. Check before ringing.
+  async function identityOk() {
+    try {
+      var data = await api('/api/me');
+      var me = data && (data.me || data.user);
+      if (me && state.me && String(me.id) !== String(state.me.id)) {
+        toast('This tab is signed in as ' +
+          (me.displayName || me.username || 'another account') +
+          ' now. Reload Hacko, or use a private window for the ' +
+          'second account.');
+        return false;
+      }
+    } catch (e) { /* offline check must not block the call */ }
+    return true;
+  }
+
   H.startCall = async function (userInput, opts) {
     refreshStateRef();
     try {
+      if (!(await identityOk())) return false;
       var user = resolveUser(userInput) || deriveDmUser();
       if (!user || String(user.id) === String(myId())) {
         var err = new Error('Open a direct message first, then tap Call.');
@@ -1964,12 +1985,42 @@
       await acquireMedia(wantVideo);
       if (!call) return false;
       peopleStatus();
-      var sent = await signal(user.id, 'ring',
-        Object.assign({
-          video: wantVideo, participants: [myId(), user.id],
-          fromName: state.me ? state.me.displayName : ''
-        }, mediaPayload()), { quiet: true });
+      var ringPayload = Object.assign({
+        video: wantVideo, participants: [myId(), user.id],
+        fromName: state.me ? state.me.displayName : ''
+      }, mediaPayload());
+      var sent = await signal(user.id, 'ring', ringPayload,
+        { quiet: true });
       if (!call) return false;
+      if (sent && sent.delivered === 0) {
+        // Nobody's screen got the ring. Say so plainly instead of
+        // ringing forever. The server holds the ring briefly, so
+        // give a just-opening tab a few seconds to pop up and ack.
+        setStatus('Waiting for ' + userName(user) + ' to open Hacko...');
+        call.ackTimer = setTimeout(function () {
+          if (call && call.phase === 'outgoing' && !call.ringAcked) {
+            toast(userName(user) + ' is not online. ' +
+              'They need Hacko open to get the call.');
+            leaveCall();
+          }
+        }, 10000);
+      } else if (sent) {
+        // Ring reached a live stream. Their screen acks the popup.
+        // No ack means the event was swallowed on the way (tunnel
+        // buffering, dead tab): ring once more, then fail plainly.
+        setStatus('Ringing ' + userName(user) + '...');
+        call.ackTimer = setTimeout(function () {
+          if (!call || call.phase !== 'outgoing' || call.ringAcked) return;
+          signal(user.id, 'ring', ringPayload, { quiet: true });
+          call.ackTimer = setTimeout(function () {
+            if (call && call.phase === 'outgoing' && !call.ringAcked) {
+              toast('Could not reach ' + userName(user) +
+                '. Ask them to reload Hacko, then try again.');
+              leaveCall();
+            }
+          }, 8000);
+        }, 6000);
+      }
       if (!sent) {
         // Ring kind not relayed: offer straight away, like the old flow.
         var rec = createPeer(user.id, true);
@@ -2018,6 +2069,7 @@
   H.startGroupCall = async function (channelInput, opts) {
     refreshStateRef();
     try {
+      if (!(await identityOk())) return false;
       var channel = resolveChannel(channelInput) || deriveChannel();
       if (!channel) {
         var err = new Error('Open a channel first, then tap Call.');
@@ -2097,6 +2149,11 @@
         setStatus('Could not ring the channel. Tap Call check, then Cancel.');
         toast('Could not ring the channel. Tap Call check for details.');
         showCallDiagnostics().catch(function () {});
+      } else if (results.every(function (ok) {
+          return ok && ok.delivered === 0;
+        })) {
+        toast('Nobody in this channel is online right now.');
+        setStatus('Nobody online. Waiting for people to join...');
       }
       call.ringTimer = setTimeout(function () {
         if (!call || call.mode !== 'group') return;
@@ -2138,9 +2195,12 @@
       ? 'Incoming group call from ' + nameOf(fromId, payload.fromName)
       : 'Incoming ' + (payload.video ? 'video ' : '') + 'call') +
       (payload.noMedia ? ' (they have no mic)' : ''));
+    // Tell the caller the popup is really on screen.
+    signal(fromId, 'ring-ack', {}, { quiet: true });
     call.ringTimer = setTimeout(function () {
       if (call && call.phase === 'incoming') {
         signal(fromId, 'decline', { timeout: true }, { quiet: true });
+        toast('Missed call from ' + nameOf(fromId, payload.fromName));
         cleanup();
       }
     }, RING_TIMEOUT_MS + 15000);
@@ -2287,6 +2347,15 @@
       var handPeer = call.peers.get(fromId);
       if (handPeer && handPeer.tile && kind === 'raise-hand') {
         handPeer.tile.note.textContent = 'hand raised';
+      }
+      return;
+    }
+    if (kind === 'ring-ack') {
+      if (call && (!callId || call.callId === callId)) {
+        call.ringAcked = true;
+        clearTimeout(call.ackTimer);
+        if (call.phase === 'outgoing')
+          setStatus('Ringing ' + nameOf(fromId) + '...');
       }
       return;
     }

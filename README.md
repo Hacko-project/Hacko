@@ -100,6 +100,10 @@ so Windows works with no C++ binary. For people outside this network,
 on a VPS set `TURN_PUBLIC_IP=YOUR_PUBLIC_IP` and open 3478 udp/tcp
 and 49152-49451 udp. See SERVER.md, Calls and TURN.
 
+Swarm Shield protection is built in and always on, nothing
+to set up. The stripped Go service is in the swarm-shield
+folder. See swarm-shield/HACKO.md.
+
 ## Test
 
 ```

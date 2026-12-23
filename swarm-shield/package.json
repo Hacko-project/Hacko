@@ -1,0 +1,15 @@
+{
+  "name": "swarm-shield",
+  "version": "1.0.0",
+  "description": "Production-grade WebRTC P2P swarm mesh with adaptive PoW DDoS protection",
+  "scripts": {
+    "dev": "cd swarm-shield && go run main.go",
+    "build": "cd swarm-shield && go build -o swarm-shield-bin .",
+    "test": "cd swarm-shield && go test ./..."
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0",
+    "go": "1.22"
+  }
+}

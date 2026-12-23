@@ -79,7 +79,7 @@
 
   // Heavy app files load after login, in the old script order.
   // Bump the version with the links in index.html and sw.js.
-  var ASSET_V = '6';
+  var ASSET_V = '7';
   var HEAVY = ['render', 'messages', 'composer', 'modals', 'search',
     'panels', 'settings', 'call', 'slack', 'memory'];
   var heavyPromise = null;
