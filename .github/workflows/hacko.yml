@@ -1,0 +1,110 @@
+name: Run Hacko
+
+"on":
+  workflow_dispatch:
+    inputs:
+      storage:
+        description: "Storage: mysql needs sql_user and sql_password secrets, sqlite needs nothing"
+        type: choice
+        default: mysql
+        options:
+          - mysql
+          - sqlite
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hacko-run
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    services:
+      mysql:
+        image: mariadb:11.4
+        env:
+          # Fallbacks keep the service starting in sqlite mode or
+          # before secrets are set. The check step below stops a
+          # mysql run that has no real secrets.
+          MARIADB_ROOT_PASSWORD: ${{ secrets.sql_password || 'hacko-temp-root-password' }}
+          MARIADB_DATABASE: hacko
+          MARIADB_USER: ${{ (secrets.sql_user != 'root' && secrets.sql_user) || 'hacko' }}
+          MARIADB_PASSWORD: ${{ secrets.sql_password || 'hacko-temp-password' }}
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+    env:
+      HACKO_INVITE_ONLY: "1"
+      HACKO_ENCRYPTION_KEY: ${{ secrets.hacko_encryption_key }}
+    steps:
+      - name: Check settings
+        env:
+          STORAGE: ${{ inputs.storage }}
+          SQL_USER: ${{ secrets.sql_user }}
+          SQL_PASSWORD: ${{ secrets.sql_password }}
+        run: |
+          echo "Storage: $STORAGE"
+          if [ "$STORAGE" = "mysql" ]; then
+            if [ -z "$SQL_USER" ] || [ -z "$SQL_PASSWORD" ]; then
+              echo "Missing secret. Add sql_user and sql_password in"
+              echo "Settings, Secrets and variables, Actions, then run again."
+              echo "Or run again and pick sqlite, which needs no secrets."
+              exit 1
+            fi
+            if [ "$SQL_USER" = "root" ]; then
+              echo "sql_user cannot be root. Set sql_user to hacko and run again."
+              exit 1
+            fi
+            echo "MySQL secrets are set. Values are not printed."
+          fi
+          if [ -n "${HACKO_ENCRYPTION_KEY:-}" ]; then
+            case "$HACKO_ENCRYPTION_KEY" in
+              *[!0-9a-fA-F]*)
+                echo "hacko_encryption_key must be 64 hex characters."
+                exit 1
+                ;;
+            esac
+            if [ "${#HACKO_ENCRYPTION_KEY}" -ne 64 ]; then
+              echo "hacko_encryption_key must be 64 hex characters."
+              exit 1
+            fi
+            echo "Encryption key secret is set. Value is not printed."
+          else
+            echo "No encryption key secret. Hacko makes one for this run."
+          fi
+
+      - name: Clone Hacko
+        run: git clone --depth 1 https://github.com/Hacko-project/Hacko.git hacko
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libsqlite3-dev libssl-dev zlib1g-dev mariadb-client
+
+      - name: Run Hacko
+        env:
+          STORAGE: ${{ inputs.storage }}
+          SQL_USER: ${{ secrets.sql_user }}
+          SQL_PASSWORD: ${{ secrets.sql_password }}
+        run: |
+          if [ "$STORAGE" = "mysql" ]; then
+            export HACKO_DB=mysql
+            export HACKO_MYSQL_HOST=127.0.0.1
+            export HACKO_MYSQL_PORT=3306
+            export HACKO_MYSQL_USER="$SQL_USER"
+            export HACKO_MYSQL_PASSWORD="$SQL_PASSWORD"
+            export HACKO_MYSQL_DATABASE=hacko
+          else
+            unset HACKO_DB
+          fi
+          echo "Building Hacko, then starting it."
+          echo "Watch this log for: Hacko public URL: https://....trycloudflare.com"
+          echo "Sign up first, the first account is the owner."
+          cd hacko && bash scripts/boot-actions.sh
