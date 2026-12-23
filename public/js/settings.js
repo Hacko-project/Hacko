@@ -638,6 +638,10 @@
       '<label>Name <input id="ws-name" maxlength="60"></label>' +
       '<label>Icon <input id="ws-icon" maxlength="200" placeholder="Image link or letter"></label>' +
       '<label>Welcome message <textarea id="ws-welcome" rows="2" maxlength="300"></textarea></label>' +
+      '<label class="check-row"><input type="checkbox" id="ws-invite-only"> Invite only sign up</label>' +
+      '<p class="panel-note">On: new people need an invite link from ' +
+      'Invite links below. Off: anyone with the address can sign up. ' +
+      'Saved in SQL, stays as set after a restart.</p>' +
       '<button type="button" class="btn-primary" id="ws-save">Save workspace</button></div>' +
       '<div class="panel-section"><div class="field-label">' +
       (H.isOwner() ? 'Backup and invites' : 'Invites and audit') + '</div>' +
@@ -782,14 +786,17 @@
       state.workspace = ws;
       body.querySelector('#ws-name').value = ws.name || '';
       body.querySelector('#ws-icon').value = ws.icon || '';
-      body.querySelector('#ws-welcome').value = ws.welcomeMessage || '';
+      body.querySelector('#ws-welcome').value =
+        ws.welcomeMessage || ws.welcome || '';
+      body.querySelector('#ws-invite-only').checked = !!ws.inviteOnly;
     }).catch(function () {});
     body.querySelector('#ws-save').onclick = async function () {
       try {
         var data = await H.api('/api/workspace', { method: 'PATCH', body: {
           name: body.querySelector('#ws-name').value.trim(),
           icon: body.querySelector('#ws-icon').value.trim(),
-          welcomeMessage: body.querySelector('#ws-welcome').value.trim()
+          welcomeMessage: body.querySelector('#ws-welcome').value.trim(),
+          inviteOnly: body.querySelector('#ws-invite-only').checked
         } });
         state.workspace = data.workspace || data;
         H.renderSidebar();

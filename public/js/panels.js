@@ -617,9 +617,10 @@
       } catch (err) { panelError(body, err); return; }
       body.innerHTML =
         (invites.length ? invites.map(function (inv) {
-          var link = inv.url || (location.origin + '/?invite=' + inv.code);
+          var path = inv.url || ('/invite/' + inv.code);
+          var link = path.charAt(0) === '/' ? location.origin + path : path;
           return '<div class="list-row"><div class="list-row-main">' +
-            '<div class="list-row-title">' + esc(inv.code) + '</div>' +
+            '<div class="list-row-title">' + esc(link) + '</div>' +
             '<div class="list-row-sub">' +
             esc(inv.uses !== undefined ? inv.uses + ' used' : '') +
             (inv.maxUses ? ' of ' + esc(inv.maxUses) : '') +
@@ -631,15 +632,33 @@
             esc(inv.code) + '">Delete</button></div>';
         }).join('') : '<p class="panel-note">No invite links yet.</p>') +
         '<div class="panel-section">' +
-        '<label>Max uses <span class="optional">0 is no limit</span>' +
+        '<p class="panel-note">Send the full link. The person opens it, ' +
+        'creates an account, and joins. ' +
+        (channelId ? 'This link also joins this channel.' :
+          'This link joins the workspace.') + '</p>' +
+        '<label>Max uses <span class="optional">0 is 25 uses</span>' +
         '<input type="number" id="invite-max" min="0" value="0"></label>' +
-        '<label>Expires in hours <span class="optional">0 is never</span>' +
+        '<label>Expires in hours <span class="optional">0 is 7 days</span>' +
         '<input type="number" id="invite-hours" min="0" value="0"></label>' +
-        '<button type="button" class="btn-primary" id="invite-create">Create invite link</button></div>';
+        '<button type="button" class="btn-primary" id="invite-create">Create invite link</button>' +
+        (channelId ?
+          '<button type="button" class="btn-secondary" id="invite-create-ws">Create workspace invite link</button>' :
+          '') +
+        '</div>';
       body.querySelector('#invite-create').onclick = async function () {
         try {
           await H.api('/api/invites', { method: 'POST', body: {
             channelId: channelId,
+            maxUses: Number(body.querySelector('#invite-max').value) || 0,
+            expiresHours: Number(body.querySelector('#invite-hours').value) || 0
+          } });
+          draw();
+        } catch (err) { H.toast(err.message); }
+      };
+      var wsBtn = body.querySelector('#invite-create-ws');
+      if (wsBtn) wsBtn.onclick = async function () {
+        try {
+          await H.api('/api/invites', { method: 'POST', body: {
             maxUses: Number(body.querySelector('#invite-max').value) || 0,
             expiresHours: Number(body.querySelector('#invite-hours').value) || 0
           } });
@@ -848,11 +867,13 @@
     H.api('/api/commands').then(function (data) {
       state.customCommands = H.listFrom(data, ['commands', 'items']);
     }).catch(function () { state.customCommands = []; });
-    // Join from an invite link like /?invite=CODE
+    // Join from an invite link like /invite/CODE or /?invite=CODE.
+    // Logged out, app.js puts the code in the signup form instead.
     try {
-      var invite = new URLSearchParams(location.search).get('invite');
+      var invite = H.inviteCodeFromUrl ? H.inviteCodeFromUrl() :
+        new URLSearchParams(location.search).get('invite');
       if (invite) {
-        history.replaceState(null, '', location.pathname);
+        history.replaceState(null, '', '/');
         H.api('/api/invites/' + encodeURIComponent(invite) + '/join',
           { method: 'POST', body: {} }).then(function (data) {
           H.toast('Joined');

@@ -1809,11 +1809,20 @@ static Json scheduledJson(const Scheduled& s) {
   j.set("repeatSec", Json::number(static_cast<double>(s.repeatSec)));
   return j;
 }
+// Admin toggle wins over the HACKO_INVITE_ONLY env default.
+static bool inviteOnlyEffectiveLocked() {
+  if (g_db.workspaceInviteOnlySet) return g_db.workspaceInviteOnly;
+  const char* v = std::getenv("HACKO_INVITE_ONLY");
+  if (!v) return false;
+  std::string s = toLower(trim(v));
+  return s == "1" || s == "true" || s == "yes" || s == "on";
+}
 static Json workspaceJsonLocked() {
   Json j = Json::object();
   j.set("name", Json::string(g_db.workspaceName));
   j.set("icon", Json::string(g_db.workspaceIcon));
   j.set("welcomeMessage", Json::string(g_db.workspaceWelcome));
+  j.set("inviteOnly", Json::boolean(inviteOnlyEffectiveLocked()));
   return j;
 }
 static Json stateForLocked(const User& user) {
@@ -3851,9 +3860,14 @@ static bool handleAuthPublic(const Request& req, Response& out) {
   return true;
 }
 
-static bool inviteOnlySignup() {
-  const char* v = std::getenv("HACKO_INVITE_ONLY");
-  return v && std::string(v) == "1";
+// Caller holds g_dbMutex.
+static bool inviteOnlySignup() { return inviteOnlyEffectiveLocked(); }
+static const char* inviteSignupError(const std::string& code) {
+  return trim(code).empty()
+      ? "Sign up is invite only. Open your invite link, or paste the "
+        "invite code."
+      : "That invite code is not valid, has expired, or has been used "
+        "up. Ask for a new invite link.";
 }
 // Caller holds g_dbMutex. With HACKO_INVITE_ONLY=1, signup after the
 // first account needs a live channel invite code (inviteCode /
@@ -3892,11 +3906,25 @@ static bool signupInviteOkLocked(const std::string& code,
     std::string stored = data.getStr("tokenHash");
     if (stored.empty() || !constantTimeEqual(stored, hash)) continue;
     long long expiresAt = data.getInt("expiresAt");
-    if (!data.getStr("usedBy").empty() ||
+    long long maxUses = data.getInt("maxUses");
+    if (maxUses <= 0) maxUses = 1;
+    if (maxUses > 25) maxUses = 25;
+    long long uses = data.getInt("uses");
+    if (uses <= 0 && !data.getStr("usedBy").empty()) uses = 1;
+    if (data.getStr("status") == "revoked" || uses >= maxUses ||
         (expiresAt > 0 && expiresAt <= nowMs()))
       return false;
     if (consume) {
+      data.set("uses", Json::number(static_cast<double>(uses + 1)));
+      Json usedIds = Json::array();
+      const Json* oldIds = data.find("usedByIds");
+      if (oldIds && oldIds->type == Json::Arr) usedIds = *oldIds;
+      if (!userId.empty()) usedIds.arr.push_back(Json::string(userId));
+      data.set("usedByIds", usedIds);
       data.set("usedBy", Json::string(userId));
+      data.set("acceptedBy", Json::string(userId));
+      data.set("status", Json::string(
+          uses + 1 >= maxUses ? "accepted" : "pending"));
       data.set("usedAt", Json::number(static_cast<double>(nowMs())));
       extra.dataJson = jsonStringify(data);
       extra.updated = nowMs();
@@ -3942,7 +3970,7 @@ static Response handleSignup(const Request& req) {
       return errorResponse(409, "That username is taken.");
     if (inviteOnlySignup() &&
         !signupInviteOkLocked(inviteCode, "", false))
-      return errorResponse(403, "Signup is invite only.");
+      return errorResponse(403, inviteSignupError(inviteCode));
     AuthPolicy policy = loadAuthPolicyLocked();
     if (!email.empty() && !policy.approvedDomains.empty()) {
       std::string domain = toLower(email.substr(email.find('@') + 1));
@@ -3970,7 +3998,7 @@ static Response handleSignup(const Request& req) {
     user.lastSeen = nowMs();
     if (inviteOnlySignup() &&
         !signupInviteOkLocked(inviteCode, user.id, true))
-      return errorResponse(403, "Signup is invite only.");
+      return errorResponse(403, inviteSignupError(inviteCode));
     g_db.users.push_back(user);
     if (!g_db.workspaceWelcome.empty()) {
       std::string dm = dmRoomId("u_hacko", user.id);
@@ -5309,7 +5337,8 @@ static bool oauthFormAuthenticate(
       if (inviteOnlySignup() &&
           !signupInviteOkLocked(
               trim(oauthFormValue(form, "inviteCode")), fresh.id, true)) {
-        error = "Signup is invite only.";
+        error = inviteSignupError(
+            trim(oauthFormValue(form, "inviteCode")));
         status = 403;
         return false;
       }
@@ -6785,7 +6814,7 @@ static Response handleOidcPublic(const Request& req) {
           for (auto& candidate : g_db.users)
             if (!candidate.bot) anyReal = true;
           if (anyReal)
-            return oidcFail(req, 403, "Signup is invite only.");
+            return oidcFail(req, 403, inviteSignupError(""));
         }
         std::string base = sanitizeSsoUsername(
             claims.getStr("preferred_username"));
@@ -14151,6 +14180,34 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
         return featErr(out, 400, "Welcome message is not valid.");
       g_db.workspaceWelcome = welcome;
     }
+    if (body.find("inviteOnly")) {
+      const Json* flag = body.find("inviteOnly");
+      if (!flag || flag->type != Json::Bool)
+        return featErr(out, 400, "Invite only must be on or off.");
+      g_db.workspaceInviteOnlySet = true;
+      g_db.workspaceInviteOnly = flag->b;
+      Json data = Json::object();
+      data.set("inviteOnly", Json::boolean(flag->b));
+      bool found = false;
+      for (auto& extra : g_db.extras) {
+        if (extra.kind == "__kv" &&
+            extra.id == "workspace_invite_only") {
+          extra.dataJson = jsonStringify(data);
+          extra.updated = nowMs();
+          found = true;
+        }
+      }
+      if (!found) {
+        Extra extra;
+        extra.id = "workspace_invite_only";
+        extra.kind = "__kv";
+        extra.dataJson = jsonStringify(data);
+        extra.created = extra.updated = nowMs();
+        g_db.extras.push_back(extra);
+      }
+      audit(flag->b ? "invite_only_on" : "invite_only_off", req.ip,
+            user.username);
+    }
     Json root = Json::object();
     root.set("workspace", workspaceJsonLocked());
     saveDbLocked();
@@ -17080,6 +17137,7 @@ static Response handleStatic(const Request& req) {
       {"/css/modals.css", {"css/modals.css", "text/css; charset=utf-8"}},
       {"/css/panels.css", {"css/panels.css", "text/css; charset=utf-8"}},
       {"/css/slack.css", {"css/slack.css", "text/css; charset=utf-8"}},
+      {"/css/themes.css", {"css/themes.css", "text/css; charset=utf-8"}},
       {"/manifest.webmanifest",
        {"manifest.webmanifest", "application/manifest+json; charset=utf-8"}},
       {"/sw.js", {"sw.js", "text/javascript; charset=utf-8"}},
@@ -17096,6 +17154,19 @@ static Response handleStatic(const Request& req) {
       {"/js/sql.js", {"js/sql.js", "text/javascript; charset=utf-8"}},
       {"/css/sql.css", {"css/sql.css", "text/css; charset=utf-8"}}};
   auto it = files.find(req.path);
+  // Invite links are /invite/<code>: serve the app so the signup form
+  // can read the code from the URL. Logged in, the app joins instead.
+  if (it == files.end() && req.path.rfind("/invite/", 0) == 0) {
+    std::string code = req.path.substr(8);
+    if (!code.empty() && code.back() == '/') code.pop_back();
+    bool codeOk = code.size() >= 8 && code.size() <= 200;
+    for (char c : code) {
+      bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '-';
+      if (!ok) codeOk = false;
+    }
+    if (codeOk) it = files.find("/");
+  }
   if (it == files.end()) {
     if (req.path.find("..") != std::string::npos ||
         req.path.find('\\') != std::string::npos) {

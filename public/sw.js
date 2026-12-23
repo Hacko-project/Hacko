@@ -1,5 +1,5 @@
 'use strict';
-var CACHE = 'hacko-shell-v4';
+var CACHE = 'hacko-shell-v5';
 // Only the login shell is precached. Heavy app files are cached when
 // they load after login, so the login screen stays light.
 // Bump the version with the links in index.html and app.js.
@@ -8,12 +8,13 @@ var SHELL = [
   '/css/base.css?v=3', '/css/themes.css?v=2', '/css/layout.css?v=3', '/css/messages.css?v=3',
   '/css/modals.css?v=3', '/css/panels.css?v=3', '/css/slack.css?v=3',
   '/css/memory.css?v=3',
-  '/js/api.js?v=4', '/js/state.js?v=4', '/js/auth.js?v=4', '/js/app.js?v=4'
+  '/js/api.js?v=5', '/js/state.js?v=5', '/js/auth.js?v=5', '/js/app.js?v=5'
 ];
 
 function isStatic(url) {
   return url.origin === self.location.origin &&
     (url.pathname === '/' || url.pathname === '/index.html' ||
+     /^\/invite\/[A-Za-z0-9_-]{8,200}\/?$/.test(url.pathname) ||
      url.pathname === '/manifest.webmanifest' || url.pathname === '/icon.svg' ||
      url.pathname.indexOf('/css/') === 0 || url.pathname.indexOf('/js/') === 0);
 }

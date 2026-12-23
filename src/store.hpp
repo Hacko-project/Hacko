@@ -214,6 +214,11 @@ struct Db {
   std::string workspaceName = "Hacko";
   std::string workspaceIcon;
   std::string workspaceWelcome;
+  // Admin invite-only toggle. Set=false means use HACKO_INVITE_ONLY.
+  // Persisted as a workspace_invite_only __kv extra, same shape the
+  // Node server reads and writes, so a shared MySQL keeps the toggle.
+  bool workspaceInviteOnlySet = false;
+  bool workspaceInviteOnly = false;
 };
 static Db g_db;
 static std::mutex g_dbMutex;
@@ -1650,6 +1655,17 @@ static bool loadFromSql() {
       e.room = ex.text(3); e.targetId = ex.text(4);
       dec(ex.text(5), e.dataJson);
       e.created = ex.integer(6); e.updated = ex.integer(7);
+      if (e.kind == "__kv" && e.id == "workspace_invite_only") {
+        Json data;
+        JsonParser parser(e.dataJson);
+        if (parser.parse(data) && data.type == Json::Obj) {
+          const Json* flag = data.find("inviteOnly");
+          if (flag && flag->type == Json::Bool) {
+            g_db.workspaceInviteOnlySet = true;
+            g_db.workspaceInviteOnly = flag->b;
+          }
+        }
+      }
       if (e.kind == "workspace_invite") {
         Json data;
         JsonParser parser(e.dataJson);

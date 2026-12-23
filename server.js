@@ -2123,6 +2123,7 @@ const STATIC_FILES = {
   '/css/modals.css': ['css/modals.css', 'text/css; charset=utf-8'],
   '/css/panels.css': ['css/panels.css', 'text/css; charset=utf-8'],
   '/css/slack.css': ['css/slack.css', 'text/css; charset=utf-8'],
+  '/css/themes.css': ['css/themes.css', 'text/css; charset=utf-8'],
   '/manifest.webmanifest': ['manifest.webmanifest',
     'application/manifest+json; charset=utf-8'],
   '/manifest.json': ['manifest.json',
@@ -2153,6 +2154,10 @@ function serveStatic(req, res, urlPath, urlSearch) {
     return sendError(res, 405, 'Method not allowed.');
   }
   let entry = STATIC_FILES[urlPath];
+  // Invite links are /invite/<code>: serve the app so the signup form
+  // can read the code from the URL. Logged in, the app joins instead.
+  if (!entry && /^\/invite\/[A-Za-z0-9_-]{8,200}\/?$/.test(urlPath))
+    entry = STATIC_FILES['/'];
   if (!entry) {
     if (urlPath.includes('..') || urlPath.includes('\\')) {
       audit('traversal_blocked', 'ip=' + req.socket.remoteAddress);
@@ -2317,10 +2322,29 @@ function listExtras(prefix) {
     .filter(([k]) => k.startsWith(prefix))
     .map(([k, v]) => ({ key: k, value: v }));
 }
+function inviteOnlyEnv() {
+  return ['1', 'true', 'yes', 'on'].includes(
+    String(process.env.HACKO_INVITE_ONLY || '').trim().toLowerCase());
+}
+// Admin toggle in Settings wins over the env default and is saved in
+// SQL (workspace_invite_only kv row, same shape the C++ server reads),
+// so turning it off on an Actions run stays off after a restart.
+function inviteOnlyEnabled() {
+  const saved = getExtra('workspace_invite_only', null);
+  if (saved && typeof saved.inviteOnly === 'boolean')
+    return saved.inviteOnly;
+  const ws = getExtra('workspace', {});
+  if (ws && typeof ws.inviteOnly === 'boolean') return ws.inviteOnly;
+  return inviteOnlyEnv();
+}
 function workspaceSettings() {
-  return Object.assign(
-    { name: 'Hacko', welcome: 'Welcome to the workspace.', description: '' },
+  const settings = Object.assign(
+    { name: 'Hacko', welcome: 'Welcome to the workspace.',
+      description: '', icon: '' },
     getExtra('workspace', {}));
+  settings.inviteOnly = inviteOnlyEnabled();
+  settings.welcomeMessage = settings.welcome;
+  return settings;
 }
 function wordFilter() {
   const words = getExtra('wordfilter', []);
@@ -2397,25 +2421,75 @@ function passwordOk(user, password) {
   return attempt.length === expected.length && expected.length > 0 &&
     crypto.timingSafeEqual(attempt, expected);
 }
-function inviteOnlyEnabled() {
-  return ['1', 'true', 'yes', 'on'].includes(
-    String(process.env.HACKO_INVITE_ONLY || '').trim().toLowerCase());
+const INVITE_ONLY_ERROR =
+  'Sign up is invite only. Open your invite link, or paste the invite code.';
+const INVITE_BAD_ERROR =
+  'That invite code is not valid, has expired, or has been used up. ' +
+  'Ask for a new invite link.';
+function inviteSignupError(code) {
+  return String(code || '').trim() ? INVITE_BAD_ERROR : INVITE_ONLY_ERROR;
 }
+// Workspace/channel invite codes and external invite tokens both work
+// at signup, same as the C++ server.
 function findUsableInvite(code) {
   const clean = String(code || '').trim();
-  if (!clean || clean.length > 128) return null;
+  if (!clean || clean.length > 200) return null;
   const invite = getExtra('invite:' + clean, null);
-  if (!invite) return null;
-  if (invite.expiresAt && invite.expiresAt < Date.now()) return null;
-  if (invite.maxUses && (invite.uses || 0) >= invite.maxUses) return null;
-  return invite;
+  if (invite) {
+    if (invite.expiresAt && invite.expiresAt < Date.now()) return null;
+    if (invite.maxUses && (invite.uses || 0) >= invite.maxUses) return null;
+    return { invite };
+  }
+  const hash = sha256Hex(clean);
+  const item = (db.slackExtras || []).find(e =>
+    e.kind === 'external_invite' && e.data && e.data.tokenHash === hash);
+  if (!item) return null;
+  const data = item.data;
+  const maxUses = Math.min(Math.max(
+    Math.floor(Number(data.maxUses || 1)) || 1, 1), 25);
+  const uses = Number(data.uses ||
+    (data.usedAt || data.usedBy ? 1 : 0));
+  if (data.status === 'revoked' || uses >= maxUses) return null;
+  if (data.expiresAt && data.expiresAt < Date.now()) return null;
+  return { external: item };
 }
-function consumeInvite(invite, userId) {
-  if (!invite) return;
-  invite.uses = (invite.uses || 0) + 1;
-  invite.usedBy = Array.isArray(invite.usedBy) ? invite.usedBy : [];
-  if (userId && !invite.usedBy.includes(userId)) invite.usedBy.push(userId);
-  setExtra('invite:' + invite.code, invite);
+function consumeInvite(found, userId) {
+  if (!found) return;
+  let channelId = null;
+  if (found.invite) {
+    const invite = found.invite;
+    invite.uses = (invite.uses || 0) + 1;
+    invite.usedBy = Array.isArray(invite.usedBy) ? invite.usedBy : [];
+    if (userId && !invite.usedBy.includes(userId))
+      invite.usedBy.push(userId);
+    setExtra('invite:' + invite.code, invite);
+    channelId = invite.channelId;
+  } else if (found.external) {
+    const item = found.external;
+    const data = item.data;
+    const maxUses = Math.min(Math.max(
+      Math.floor(Number(data.maxUses || 1)) || 1, 1), 25);
+    data.uses = Number(data.uses ||
+      (data.usedAt || data.usedBy ? 1 : 0)) + 1;
+    data.usedByIds = Array.isArray(data.usedByIds) ? data.usedByIds : [];
+    if (userId && !data.usedByIds.includes(userId))
+      data.usedByIds.push(userId);
+    data.usedAt = Date.now();
+    data.usedBy = userId;
+    data.acceptedBy = userId;
+    data.status = data.uses >= maxUses ? 'accepted' : 'pending';
+    item.updated = Date.now();
+    channelId = item.room;
+  }
+  // A channel invite joins its channel at signup, not just the workspace.
+  if (channelId && userId) {
+    const channel = findChannel(channelId);
+    if (channel) {
+      materialize(channel);
+      if (!channel.members.includes(userId))
+        channel.members.push(userId);
+    }
+  }
 }
 // Owner is untouchable; a non-owner admin or mod cannot act on another
 // admin (or the owner). Unban / clear timeout stay allowed so a mistake
@@ -5086,7 +5160,8 @@ function oauthFormAuthenticate(req, form) {
     if (inviteOnlyEnabled() && !isFirst) {
       invite = findUsableInvite(form.inviteCode || form.invite || form.code);
       if (!invite)
-        return { error: 'Sign up is invite only. A valid invite code is required.', status: 403 };
+        return { error: inviteSignupError(
+          form.inviteCode || form.invite || form.code), status: 403 };
     }
     const salt = crypto.randomBytes(16).toString('hex');
     const user = {
@@ -5999,7 +6074,7 @@ async function handleOidcPublic(req, res, url) {
   let createdUser = false;
   if (!user) {
     if (inviteOnlyEnabled() && db.users.some(u => !u.bot))
-      return oidcFail(res, 'Sign up is invite only.');
+      return oidcFail(res, INVITE_ONLY_ERROR);
     let base = sanitizeSsoUsername(claims.preferred_username);
     if (!validUsernameValue(base) && email && emailVerified)
       base = sanitizeSsoUsername(email.slice(0, email.indexOf('@')));
@@ -10023,8 +10098,8 @@ async function handleApi(req, res, url) {
     if (inviteOnlyEnabled() && !isFirst) {
       invite = findUsableInvite(body.inviteCode || body.invite || body.code);
       if (!invite)
-        return sendError(res, 403,
-          'Sign up is invite only. A valid invite code is required.');
+        return sendError(res, 403, inviteSignupError(
+          body.inviteCode || body.invite || body.code));
     }
     const salt = crypto.randomBytes(16).toString('hex');
     const user = {
@@ -12874,11 +12949,25 @@ async function handleApi(req, res, url) {
     const settings = workspaceSettings();
     if ('name' in body) settings.name = String(body.name || '').trim();
     if ('welcome' in body) settings.welcome = String(body.welcome || '').trim();
+    if ('welcomeMessage' in body)
+      settings.welcome = String(body.welcomeMessage || '').trim();
     if ('description' in body)
       settings.description = String(body.description || '').trim();
+    if ('icon' in body) settings.icon = String(body.icon || '').trim();
+    if ('inviteOnly' in body &&
+        typeof body.inviteOnly !== 'boolean')
+      return sendError(res, 400, 'Invite only must be on or off.');
     if (!settings.name || settings.name.length > 60 ||
-        settings.welcome.length > 500 || settings.description.length > 500)
+        settings.welcome.length > 500 || settings.description.length > 500 ||
+        settings.icon.length > 200)
       return sendError(res, 400, 'Workspace settings are not valid.');
+    if ('inviteOnly' in body) {
+      settings.inviteOnly = body.inviteOnly;
+      setExtra('workspace_invite_only', { inviteOnly: body.inviteOnly });
+      audit('invite_only_' + (body.inviteOnly ? 'on' : 'off'),
+        'user=' + user.username);
+    }
+    settings.welcomeMessage = settings.welcome;
     setExtra('workspace', settings);
     saveDb();
     broadcast('workspace_updated', { workspace: settings });

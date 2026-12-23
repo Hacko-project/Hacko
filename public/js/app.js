@@ -60,7 +60,7 @@
 
   // Heavy app files load after login, in the old script order.
   // Bump the version with the links in index.html and sw.js.
-  var ASSET_V = '4';
+  var ASSET_V = '5';
   var HEAVY = ['render', 'messages', 'composer', 'modals', 'search',
     'panels', 'settings', 'call', 'slack', 'memory'];
   var heavyPromise = null;
@@ -146,6 +146,16 @@
   }
   H.loadOidc = loadOidc;
 
+  // Invite links are /invite/<code> (or /?invite=<code>). The code is
+  // read here so a logged-out person lands on signup with it filled in.
+  H.inviteCodeFromUrl = function () {
+    try {
+      var match = location.pathname.match(
+        /^\/invite\/([A-Za-z0-9_-]{8,200})\/?$/);
+      if (match) return match[1];
+      return new URLSearchParams(location.search).get('invite') || '';
+    } catch (e) { return ''; }
+  };
   function setAuthMode(mode) {
     state.authMode = mode;
     var signup = mode === 'signup';
@@ -161,6 +171,8 @@
     $('auth-submit').textContent = signup ? 'Create account' : 'Log in';
     $('auth-password').autocomplete = signup ? 'new-password' : 'current-password';
     $('display-name-row').classList.toggle('hidden', !signup);
+    var inviteRow = $('invite-code-row');
+    if (inviteRow) inviteRow.classList.toggle('hidden', !signup);
     $('auth-switch-text').textContent = signup ? 'Already have an account?' : 'No account?';
     $('auth-switch-link').textContent = signup ? 'Log in' : 'Sign up';
     $('auth-error').classList.add('hidden');
@@ -405,10 +417,19 @@
         if (!$('totp-row').classList.contains('hidden') && $('auth-totp').value.trim()) {
           authBody.totp = $('auth-totp').value.trim();
         }
+        if (state.authMode === 'signup' && $('auth-invite') &&
+            $('auth-invite').value.trim()) {
+          authBody.inviteCode = $('auth-invite').value.trim();
+        }
         var data = await H.api(state.authMode === 'signup' ? '/api/signup' : '/api/login', {
           method: 'POST', body: authBody
         });
         H.applyState(data);
+        // Signup already used the invite. Clear it from the URL so the
+        // app does not try to join with the same code again.
+        if (state.authMode === 'signup' && H.inviteCodeFromUrl()) {
+          try { history.replaceState(null, '', '/'); } catch (e) {}
+        }
         await H.showApp();
         H.toast('Welcome, ' + state.me.displayName);
       } catch (err) {
@@ -419,12 +440,29 @@
           $('totp-row').classList.remove('hidden');
           $('auth-totp').focus();
         }
+        if (/invite/i.test(err.message) && $('auth-invite')) {
+          setAuthMode('signup');
+          $('auth-error').textContent = err.message;
+          $('auth-error').classList.remove('hidden');
+          $('auth-invite').focus();
+        }
       } finally {
         submit.disabled = false;
         submit.textContent = state.authMode === 'signup' ? 'Create account' : 'Log in';
       }
     });
 
+    var urlInvite = H.inviteCodeFromUrl();
+    if (urlInvite && $('auth-invite')) {
+      $('auth-invite').value = urlInvite;
+      var note = $('invite-note');
+      if (note) {
+        note.textContent = 'Invite code filled in from your link. ' +
+          'Create your account to join.';
+        note.classList.remove('hidden');
+      }
+      setAuthMode('signup');
+    }
     H.api('/api/me')
       .then(function (data) { H.applyState(data); H.showApp(); })
       .catch(function () { H.showAuth(); });

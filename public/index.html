@@ -43,6 +43,10 @@
       <label id="display-name-row" class="hidden">Display name
         <input id="auth-display" autocomplete="name" maxlength="40">
       </label>
+      <label id="invite-code-row" class="hidden">Invite code <span class="optional">if you have one</span>
+        <input id="auth-invite" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="200" placeholder="Paste invite code">
+        <span class="field-error hidden" id="invite-note"></span>
+      </label>
       <label>Password
         <span class="password-wrap">
           <input id="auth-password" type="password" autocomplete="current-password webauthn" enterkeyhint="go" minlength="8" required>
@@ -400,9 +404,9 @@
 <div id="emoji-picker" class="emoji-picker hidden" role="dialog" aria-label="Emoji picker"></div>
 <div id="toasts" class="toasts" aria-live="polite"></div>
 
-<script defer src="/js/api.js?v=4"></script>
-<script defer src="/js/state.js?v=4"></script>
-<script defer src="/js/auth.js?v=4"></script>
-<script defer src="/js/app.js?v=4"></script>
+<script defer src="/js/api.js?v=5"></script>
+<script defer src="/js/state.js?v=5"></script>
+<script defer src="/js/auth.js?v=5"></script>
+<script defer src="/js/app.js?v=5"></script>
 </body>
 </html>

@@ -522,4 +522,11 @@ browser import tool. Workspace export is JSON or a zip.
 - Banning revokes sessions, API tokens and live streams at once.
 - Set `HACKO_INVITE_ONLY=1` to require an invite code for new
   signups after the first account. New passwords need 8+ characters.
+  The owner signs up first, then Settings, Admin, Invite links makes
+  a link like `https://your-address/invite/<code>`. Send the full
+  link: the person opens it logged out, the signup form fills the
+  code in, and creating the account joins the workspace (and the
+  channel, for a channel invite). An admin can turn invite only on
+  or off in Settings, Admin, Workspace. That toggle is saved in SQL
+  and wins over the env value after a restart.
 - Keep MySQL on localhost or a private network. Never open 3306.
