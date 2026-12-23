@@ -870,7 +870,7 @@ tightening that halves then quarters every limit when
 protected routes get hammered. /api/health reports the load
 level.
 
-The stripped Swarm Shield Go service is in the swarm-shield
+The Swarm Shield Go service is in the swarm-shield
 folder and runs beside Hacko on port 8080 where Go is
 available. Actions builds and starts it automatically, local
 to the runner. On a server use scripts/start-swarm-shield.sh

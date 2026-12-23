@@ -12,7 +12,9 @@ import (
 	"swarm-shield/internal/auth"
 	"swarm-shield/internal/config"
 	"swarm-shield/internal/load"
+	"swarm-shield/internal/metrics"
 	"swarm-shield/internal/ratelimit"
+	"swarm-shield/internal/swarm"
 )
 
 func TestExtractClientIP(t *testing.T) {
@@ -59,6 +61,7 @@ func TestHealthEndpoints(t *testing.T) {
 	zapLogger, _ := zap.NewDevelopment()
 	cfg := config.Load()
 	auditLogger := audit.NewLogger(zapLogger)
+	metricTracker := metrics.NewMetrics()
 	loadMonitor := load.NewMonitor(load.DefaultConfig())
 	rateLimiter := ratelimit.NewRateLimiterWithLoad(
 		cfg.RateLimit.RequestsPerMinute,
@@ -74,7 +77,7 @@ func TestHealthEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create auth manager: %v", err)
 	}
-	server := NewAPIServer(cfg, auditLogger, rateLimiter, loadMonitor, testAuthManager)
+	server := NewAPIServer(cfg, auditLogger, metricTracker, rateLimiter, loadMonitor, nil, testAuthManager)
 
 	tests := []struct {
 		name       string
@@ -98,7 +101,6 @@ func TestHealthEndpoints(t *testing.T) {
 	}
 }
 
-
 func TestLoadAwareHandler(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -111,7 +113,7 @@ func TestLoadAwareHandler(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := loadAwareHandler(tt.monitor, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := loadAwareHandler(metrics.NewMetrics(), tt.monitor, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusOK)
 			}))
 
@@ -232,5 +234,31 @@ func TestRespondError(t *testing.T) {
 	}
 	if resp["error"] != "test error" {
 		t.Errorf("respondError body = %v, want error=test error", resp)
+	}
+}
+
+func TestConsensusAwareHandler(t *testing.T) {
+	tests := []struct {
+		name       string
+		engine     *swarm.ConsensusEngine
+		clientIP   string
+		wantStatus int
+	}{
+		{"nil_engine", nil, "198.51.100.1", http.StatusOK},
+		{"allowed_ip", &swarm.ConsensusEngine{}, "198.51.100.1", http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := consensusAwareHandler(tt.engine, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.RemoteAddr = tt.clientIP + ":1234"
+			handler.ServeHTTP(w, r)
+			if w.Code != tt.wantStatus {
+				t.Errorf("%s status = %d, want %d", tt.name, w.Code, tt.wantStatus)
+			}
+		})
 	}
 }

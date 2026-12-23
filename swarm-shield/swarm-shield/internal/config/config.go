@@ -13,9 +13,11 @@ type Config struct {
 	CORS      CORSConfig
 	WebSocket WebSocketConfig
 	RateLimit RateLimitConfig
+	Metrics   MetricsConfig
 	TLS       TLSConfig
 	Features  FeatureFlags
 	Load      LoadConfig
+	Consensus ConsensusConfig
 }
 
 type ServerConfig struct {
@@ -54,8 +56,6 @@ type WebSocketConfig struct {
 	AllowedOrigins []string
 }
 
-
-
 type RateLimitConfig struct {
 	Enabled           bool
 	RequestsPerMinute int
@@ -65,6 +65,10 @@ type RateLimitConfig struct {
 	KeyPrefix         string
 }
 
+type MetricsConfig struct {
+	Enabled bool
+	Path    string
+}
 
 type TLSConfig struct {
 	Enabled  bool
@@ -77,6 +81,7 @@ type FeatureFlags struct {
 	EnablePoW       bool
 	EnableWebSocket bool
 	EnableAuditLog  bool
+	EnableMetrics   bool
 }
 
 type LoadConfig struct {
@@ -91,7 +96,55 @@ type LoadConfig struct {
 	GoroutineWarn        int
 }
 
+// ConsensusConfig is the swarm reputation and gossip settings.
+// On by default, no setup: with no secret set, main makes one
+// for the run. Peers is an optional comma list for more than
+// one server: id@http://host:port,id2@http://host2:port
+type ConsensusConfig struct {
+	Enabled             bool
+	Secret              string
+	Peers               string
+	Threshold           float64
+	DecayInterval       time.Duration
+	DecayRate           float64
+	GossipInterval      time.Duration
+	MaxScore            float64
+	MinScore            float64
+	PeerTimeout         time.Duration
+	AntiEntropyInterval time.Duration
+	MaxReputations      int
+	MaxPeers            int
+}
 
+func (c *ConsensusConfig) Normalize() {
+	if c.Threshold == 0 {
+		c.Threshold = 0.75
+	}
+	if c.DecayInterval <= 0 {
+		c.DecayInterval = 5 * time.Minute
+	}
+	if c.DecayRate == 0 {
+		c.DecayRate = 0.95
+	}
+	if c.GossipInterval <= 0 {
+		c.GossipInterval = 2 * time.Second
+	}
+	if c.MaxScore == 0 {
+		c.MaxScore = 1.0
+	}
+	if c.PeerTimeout <= 0 {
+		c.PeerTimeout = 30 * time.Second
+	}
+	if c.AntiEntropyInterval <= 0 {
+		c.AntiEntropyInterval = 30 * time.Second
+	}
+	if c.MaxReputations <= 0 {
+		c.MaxReputations = 1_000_000
+	}
+	if c.MaxPeers <= 0 {
+		c.MaxPeers = 1000
+	}
+}
 
 func Load() *Config {
 	return &Config{
@@ -125,6 +178,10 @@ func Load() *Config {
 		WebSocket: WebSocketConfig{
 			AllowedOrigins: getStringSliceEnv("WS_ALLOWED_ORIGINS", []string{"*"}),
 		},
+		Metrics: MetricsConfig{
+			Enabled: getBoolEnv("METRICS_ENABLED", true),
+			Path:    getEnv("METRICS_PATH", "/metrics"),
+		},
 		RateLimit: RateLimitConfig{
 			Enabled:           getBoolEnv("RATE_LIMIT_ENABLED", true),
 			RequestsPerMinute: getIntEnv("RATE_LIMIT_RPM", 120),
@@ -143,6 +200,7 @@ func Load() *Config {
 			EnablePoW:       getBoolEnv("FEATURE_POW", true),
 			EnableWebSocket: getBoolEnv("FEATURE_WEBSOCKET", true),
 			EnableAuditLog:  getBoolEnv("FEATURE_AUDIT_LOG", true),
+			EnableMetrics:   getBoolEnv("FEATURE_METRICS", true),
 		},
 		Load: LoadConfig{
 			Enabled:              getBoolEnv("LOAD_PROTECTION_ENABLED", true),
@@ -154,6 +212,21 @@ func Load() *Config {
 			MaxActiveConnections: getIntEnv("LOAD_MAX_ACTIVE_CONNECTIONS", 10000),
 			GoroutineLimit:       getIntEnv("LOAD_GOROUTINE_LIMIT", 50000),
 			GoroutineWarn:        getIntEnv("LOAD_GOROUTINE_WARN", 20000),
+		},
+		Consensus: ConsensusConfig{
+			Enabled:             getBoolEnv("CONSENSUS_ENABLED", true),
+			Secret:              os.Getenv("CONSENSUS_SECRET"),
+			Peers:               os.Getenv("CONSENSUS_PEERS"),
+			Threshold:           getFloat64Env("CONSENSUS_THRESHOLD", 0.75),
+			DecayInterval:       getDurationEnv("CONSENSUS_DECAY_INTERVAL", 5*time.Minute),
+			DecayRate:           getFloat64Env("CONSENSUS_DECAY_RATE", 0.95),
+			GossipInterval:      getDurationEnv("CONSENSUS_GOSSIP_INTERVAL", 2*time.Second),
+			MaxScore:            getFloat64Env("CONSENSUS_MAX_SCORE", 1.0),
+			MinScore:            getFloat64Env("CONSENSUS_MIN_SCORE", 0.0),
+			PeerTimeout:         getDurationEnv("CONSENSUS_PEER_TIMEOUT", 30*time.Second),
+			AntiEntropyInterval: getDurationEnv("CONSENSUS_ANTI_ENTROPY_INTERVAL", 30*time.Second),
+			MaxReputations:      getIntEnv("CONSENSUS_MAX_REPUTATIONS", 1000000),
+			MaxPeers:            getIntEnv("CONSENSUS_MAX_PEERS", 1000),
 		},
 	}
 }

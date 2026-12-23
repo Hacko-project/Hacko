@@ -56,7 +56,7 @@ async function startHacko(port, extraEnv) {
 
 (async () => {
   const files = walk(path.join(root, 'swarm-shield'), []);
-  check('stripped core vendored', files.length >= 35);
+  check('core vendored', files.length >= 43);
   check('licence kept',
     fs.existsSync(path.join(root, 'swarm-shield', 'LICENSE')));
   check('go app present', fs.existsSync(path.join(app, 'main.go')) &&
@@ -64,8 +64,13 @@ async function startHacko(port, extraEnv) {
   check('no deploy, docker or dashboard stuff',
     !fs.existsSync(path.join(app, 'deploy')) &&
     !fs.existsSync(path.join(app, 'Dockerfile')) &&
-    !fs.existsSync(path.join(app, 'internal', 'metrics')) &&
-    !fs.existsSync(path.join(app, 'internal', 'storage')));
+    !fs.existsSync(path.join(app, 'scripts')));
+  check('consensus, metrics and storage restored',
+    fs.existsSync(path.join(app, 'internal', 'swarm', 'engine.go')) &&
+    fs.existsSync(path.join(app, 'internal', 'swarm', 'gossip.go')) &&
+    fs.existsSync(path.join(app, 'internal', 'swarm', 'reputation.go')) &&
+    fs.existsSync(path.join(app, 'internal', 'metrics', 'metrics.go')) &&
+    fs.existsSync(path.join(app, 'internal', 'storage', 'storage.go')));
   check('policies present',
     fs.existsSync(path.join(app, 'policies', 'ratelimits.swarm')));
   const bad = files.filter(f => {

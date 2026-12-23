@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,10 +26,13 @@ import (
 	"swarm-shield/internal/config"
 	"swarm-shield/internal/lang"
 	"swarm-shield/internal/load"
+	"swarm-shield/internal/metrics"
 	"swarm-shield/internal/pow"
 	"swarm-shield/internal/ratelimit"
 	"swarm-shield/internal/security"
 	"swarm-shield/internal/signaling"
+	"swarm-shield/internal/storage"
+	"swarm-shield/internal/swarm"
 )
 
 var (
@@ -42,8 +46,11 @@ var (
 	cfg             *config.Config
 	logger          *zap.Logger
 	auditLogger     *audit.Logger
+	metricTracker   *metrics.Metrics
 	rateLimiter     *ratelimit.RateLimiter
+	store           *storage.Store
 	loadMonitor     *load.Monitor
+	consensusEngine *swarm.ConsensusEngine
 
 	validator      = pow.NewValidator()
 	difficultyCalc = pow.NewDifficultyCalculator()
@@ -91,7 +98,7 @@ type APIServer struct {
 	load   *load.Monitor
 }
 
-func NewAPIServer(cfg *config.Config, auditLogger *audit.Logger, rateLimiter *ratelimit.RateLimiter, loadMonitor *load.Monitor, authManager *auth.Manager) *APIServer {
+func NewAPIServer(cfg *config.Config, auditLogger *audit.Logger, metricTracker *metrics.Metrics, rateLimiter *ratelimit.RateLimiter, loadMonitor *load.Monitor, consensusEngine *swarm.ConsensusEngine, authManager *auth.Manager) *APIServer {
 	mux := http.NewServeMux()
 
 	s := &APIServer{
@@ -116,9 +123,9 @@ func NewAPIServer(cfg *config.Config, auditLogger *audit.Logger, rateLimiter *ra
 	loginHandler := http.HandlerFunc(s.handleLogin)
 	keysHandler := rateLimiter.RateLimitMiddleware(authManager.AuthMiddleware(http.HandlerFunc(s.handleKeys)))
 	adminHandler := authManager.AdminMiddleware(http.HandlerFunc(s.handleAdmin))
-	dataInner := http.Handler(http.HandlerFunc(s.handleData))
+	dataInner := consensusAwareHandler(consensusEngine, http.HandlerFunc(s.handleData))
 	if cfg.Load.Enabled {
-		dataInner = loadAwareHandler(loadMonitor, dataInner)
+		dataInner = loadAwareHandler(metricTracker, loadMonitor, dataInner)
 	}
 	dataHandler := authManager.AuthMiddleware(rateLimiter.RateLimitMiddleware(dataInner))
 	statsHandler := http.HandlerFunc(s.handleStats)
@@ -134,27 +141,35 @@ func NewAPIServer(cfg *config.Config, auditLogger *audit.Logger, rateLimiter *ra
 	botDetection := security.BotDetectionMiddleware
 	apiVersion := security.APIVersionMiddleware
 
-	mux.Handle("/api/challenge", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(challengeHandler))))))))
-	mux.Handle("/api/verify", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(verifyHandler))))))))
-	mux.Handle("/api/register", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(registerHandler))))))))
-	mux.Handle("/api/signal", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(signalHandler))))))))
-	mux.Handle("/api/peers", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(peersHandler))))))))
-	mux.Handle("/api/auth/login", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(loginHandler))))))))
-	mux.Handle("/api/auth/keys", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(keysHandler))))))))
-	mux.Handle("/api/admin/", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(adminHandler))))))))
-	mux.Handle("/api/data", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(dataHandler))))))))
-	mux.Handle("/api/stats", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(statsHandler))))))))
+	mux.Handle("/api/challenge", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(metricTracker.Middleware(challengeHandler)))))))))
+	mux.Handle("/api/verify", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(metricTracker.Middleware(verifyHandler)))))))))
+	mux.Handle("/api/register", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(metricTracker.Middleware(registerHandler)))))))))
+	mux.Handle("/api/signal", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(metricTracker.Middleware(signalHandler)))))))))
+	mux.Handle("/api/peers", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(metricTracker.Middleware(peersHandler)))))))))
+	mux.Handle("/api/auth/login", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(metricTracker.Middleware(loginHandler)))))))))
+	mux.Handle("/api/auth/keys", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(metricTracker.Middleware(keysHandler)))))))))
+	mux.Handle("/api/admin/", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(metricTracker.Middleware(adminHandler)))))))))
+	mux.Handle("/api/data", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(metricTracker.Middleware(dataHandler)))))))))
+	mux.Handle("/api/stats", requestID(apiVersion(botDetection(secureHeaders(cors(requestSizeLimit(timeout(metricTracker.Middleware(statsHandler)))))))))
 	mux.Handle("/ws", requestID(secureHeaders(cors(requestSizeLimit(timeout(recovery(wsHandler)))))))
 	mux.Handle("/healthz", requestID(secureHeaders(cors(healthHandler))))
 	mux.Handle("/readyz", requestID(secureHeaders(cors(http.HandlerFunc(s.handleReady)))))
+	mux.Handle("/api/consensus/gossip", requestID(secureHeaders(cors(requestSizeLimit(timeout(http.HandlerFunc(s.handleGossip)))))))
+	if cfg.Metrics.Enabled && cfg.Features.EnableMetrics {
+		mux.Handle(cfg.Metrics.Path, metricTracker.Handler())
+	}
 	mux.Handle("/", requestID(secureHeaders(cors(http.FileServer(http.Dir("./public"))))))
 
 	return s
 }
 
-func loadAwareHandler(monitor *load.Monitor, next http.Handler) http.Handler {
+func loadAwareHandler(metricTracker *metrics.Metrics, monitor *load.Monitor, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if monitor == nil || !monitor.AllowRequest() {
+			if metricTracker != nil {
+				metricTracker.LoadSheddingRejects.Inc()
+			}
+			recordAbuse(extractClientIP(r))
 			w.Header().Set("Retry-After", "60")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			json.NewEncoder(w).Encode(map[string]string{
@@ -174,6 +189,75 @@ func loadAwareHandler(monitor *load.Monitor, next http.Handler) http.Handler {
 	})
 }
 
+// recordAbuse feeds a bad signal into the reputation scorer.
+// Normal requests are never scored, so real people are not
+// blocked. Repeated rate limit hits, load shedding and bad
+// proof of work drop the score under the threshold and the
+// IP gets blocked and gossiped to peer servers.
+func recordAbuse(ip string) {
+	if consensusEngine == nil || ip == "" {
+		return
+	}
+	consensusEngine.RecordObservation(ip, swarm.RequestMetrics{
+		RequestRate:        1000,
+		PoWVerified:        false,
+		ConnectionDuration: 50 * time.Millisecond,
+	})
+}
+
+func consensusAwareHandler(engine *swarm.ConsensusEngine, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if engine == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		clientIP := extractClientIP(r)
+		if clientIP == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		blocked, reason := engine.CheckConsensus(clientIP)
+		if blocked {
+			if reason == "rate_limited" {
+				w.Header().Set("Retry-After", "60")
+				respondError(w, http.StatusTooManyRequests, "consensus rate limited")
+			} else {
+				respondError(w, http.StatusForbidden, "consensus blocked")
+			}
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// handleGossip takes a signed reputation update from a peer
+// Swarm Shield server. Bad signatures are refused by the scorer.
+func (s *APIServer) handleGossip(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if consensusEngine == nil {
+		respondError(w, http.StatusServiceUnavailable, "consensus off")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8192)
+	var body []byte
+	buf := make([]byte, 8192)
+	for {
+		n, err := r.Body.Read(buf)
+		body = append(body, buf[:n]...)
+		if err != nil {
+			break
+		}
+	}
+	if err := consensusEngine.HandleGossipMessage(body); err != nil {
+		respondError(w, http.StatusForbidden, "bad gossip update")
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
 type statusResponseWriter struct {
 	http.ResponseWriter
 	status int
@@ -184,7 +268,6 @@ func (w *statusResponseWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
-
 func (s *APIServer) Start() error {
 	logger.Info("swarm-shield listening", zap.String("addr", s.server.Addr))
 	return s.server.ListenAndServe()
@@ -193,6 +276,9 @@ func (s *APIServer) Start() error {
 func (s *APIServer) Shutdown(ctx context.Context) error {
 	signalingStore.Stop()
 	rateLimiter.Stop()
+	if consensusEngine != nil {
+		consensusEngine.Stop()
+	}
 	if loadMonitor != nil {
 		loadMonitor.Stop()
 	}
@@ -473,6 +559,10 @@ func (s *APIServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 	clientIP := extractClientIP(r)
 
 	if !rateLimiter.Allow("login:" + clientIP) {
+		if metricTracker != nil {
+			metricTracker.RateLimitHits.Inc()
+		}
+		recordAbuse(clientIP)
 		auditLogger.LogRateLimitHit("", clientIP, "/api/auth/login")
 		respondError(w, http.StatusTooManyRequests, "too many login attempts")
 		return
@@ -546,6 +636,9 @@ func (s *APIServer) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		}
 		newCfg := config.Load()
 		cfg = newCfg
+		if metricTracker != nil {
+			metricTracker.ConfigReloads.Inc()
+		}
 		respondJSON(w, http.StatusOK, map[string]string{"status": "config reloaded"})
 	case "/api/admin/drain":
 		if r.Method != http.MethodPost {
@@ -596,6 +689,7 @@ func (s *APIServer) handleData(w http.ResponseWriter, r *http.Request) {
 
 	difficulty, _ := strconv.Atoi(difficultyHeader)
 	if !validator.Verify(authHeader, nonceHeader, clientIP, difficulty) {
+		recordAbuse(clientIP)
 		respondError(w, http.StatusForbidden, "invalid PoW solution")
 		return
 	}
@@ -630,6 +724,19 @@ func (s *APIServer) handleStats(w http.ResponseWriter, r *http.Request) {
 			stats[k] = v
 		}
 	}
+	if consensusEngine != nil {
+		for k, v := range consensusEngine.Stats() {
+			stats[k] = v
+		}
+	}
+	if store != nil {
+		for k, v := range store.Counts() {
+			stats[k] = v
+		}
+	}
+	if metricTracker != nil {
+		stats["metrics"] = metricTracker.Snapshot()
+	}
 
 	respondJSON(w, http.StatusOK, stats)
 }
@@ -654,7 +761,7 @@ func (s *APIServer) handleReady(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if s.cfg == nil {
+	if s.cfg == nil || (!s.cfg.Features.EnableMetrics && !s.cfg.Features.EnableAuditLog) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		json.NewEncoder(w).Encode(map[string]string{
 			"status": "not ready",
@@ -797,6 +904,12 @@ func main() {
 
 	auditLogger = audit.NewLogger(logger)
 
+	metricTracker = metrics.NewMetrics()
+
+	store, _ = storage.NewStore()
+	if store != nil {
+		defer store.Close()
+	}
 
 	loadMonitor = load.NewMonitor(load.Config{
 		FailureThreshold:     cfg.Load.FailureThreshold,
@@ -826,14 +939,45 @@ func main() {
 	)
 	defer rateLimiter.Stop()
 
+	if cfg.Consensus.Enabled {
+		secret := cfg.Consensus.Secret
+		if secret == "" {
+			// No setup: make a secret for this run. Set
+			// CONSENSUS_SECRET to the same value on every
+			// server when running more than one.
+			buf := make([]byte, 32)
+			if _, err := rand.Read(buf); err == nil {
+				secret = hex.EncodeToString(buf)
+			}
+		}
+		consensusEngine = swarm.NewConsensusEngine(
+			cfg.Consensus,
+			[]byte(secret),
+			metricTracker,
+			auditLogger,
+			rateLimiter,
+		)
+		if consensusEngine != nil {
+			for _, peer := range strings.Split(cfg.Consensus.Peers, ",") {
+				peer = strings.TrimSpace(peer)
+				if peer == "" {
+					continue
+				}
+				id, addr, ok := strings.Cut(peer, "@")
+				if ok && id != "" && addr != "" {
+					consensusEngine.AddPeer(id, addr, swarm.TrustValidator, []byte(secret))
+				}
+			}
+			consensusEngine.Start()
+		}
+	}
 
 	policyRegistry := lang.NewRegistry()
 	if err := policyRegistry.LoadDir("./policies"); err != nil {
 		logger.Warn("failed to load SwarmScript policies", zap.Error(err))
 	}
 
-
-	server := NewAPIServer(cfg, auditLogger, rateLimiter, loadMonitor, authManager)
+	server := NewAPIServer(cfg, auditLogger, metricTracker, rateLimiter, loadMonitor, consensusEngine, authManager)
 
 	auditLogger.Log(nil, &audit.Event{
 		ID:     generateID(),
@@ -844,6 +988,8 @@ func main() {
 	logger.Info("swarm-shield starting",
 		zap.String("addr", cfg.Addr()),
 		zap.Bool("rateLimit", cfg.RateLimit.Enabled),
+		zap.Bool("metrics", cfg.Metrics.Enabled),
+		zap.Bool("consensus", cfg.Consensus.Enabled),
 	)
 
 	go func() {
@@ -852,6 +998,29 @@ func main() {
 		}
 	}()
 
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		snap := 0
+		for range ticker.C {
+			if metricTracker != nil {
+				metricTracker.ServerGoroutines.Set(float64(runtime.NumGoroutine()))
+				if loadMonitor != nil {
+					metricTracker.CircuitBreakerState.Set(float64(loadMonitor.State()))
+				}
+				metricTracker.ActivePeers.Set(float64(signalingStore.PeerCount()))
+			}
+			snap++
+			if snap%12 == 0 && store != nil {
+				store.SaveMetricsSnapshot(context.Background(), &storage.MetricsSnapshot{
+					TotalRequests: atomic.LoadUint64(&totalRequests),
+					P2PHits:       atomic.LoadUint64(&p2pHits),
+					OriginHits:    atomic.LoadUint64(&originHits),
+					PeerCount:     signalingStore.PeerCount(),
+				})
+			}
+		}
+	}()
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
@@ -861,7 +1030,10 @@ func main() {
 			logger.Info("reloading configuration...")
 			newCfg := config.Load()
 			cfg = newCfg
-				logger.Info("configuration reloaded")
+			if metricTracker != nil {
+				metricTracker.ConfigReloads.Inc()
+			}
+			logger.Info("configuration reloaded")
 			continue
 		}
 		break
