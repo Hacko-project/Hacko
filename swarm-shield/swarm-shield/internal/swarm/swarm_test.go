@@ -161,9 +161,15 @@ func TestGossipProtocol_AddPeer(t *testing.T) {
 		t.Errorf("PeerCount() = %d, want 1", gossip.PeerCount())
 	}
 
+	// A short shared secret still counts: rejecting it
+	// silently dropped every peer and gossip never ran.
 	gossip.AddPeer("peer2", "addr2", TrustObserver, []byte("short"))
-	if gossip.PeerCount() != 1 {
-		t.Errorf("PeerCount() = %d, want 1 (short key rejected)", gossip.PeerCount())
+	if gossip.PeerCount() != 2 {
+		t.Errorf("PeerCount() = %d, want 2 (short secret accepted)", gossip.PeerCount())
+	}
+	gossip.AddPeer("peer3", "addr3", TrustObserver, nil)
+	if gossip.PeerCount() != 2 {
+		t.Errorf("PeerCount() = %d, want 2 (empty secret rejected)", gossip.PeerCount())
 	}
 }
 
@@ -210,5 +216,96 @@ func TestRecordAbuseGradualBlock(t *testing.T) {
 	}
 	if engine.IsBlocked("198.51.100.10") {
 		t.Error("other IP must stay unblocked")
+	}
+}
+
+// Two engines, one secret: abuse on A must block on B with
+// no local abuse on B, recovery on A must unblock B, and a
+// wrong secret or tampered update must be refused.
+func TestGossipMergeBlockAndRecover(t *testing.T) {
+	config := ConsensusConfig{Enabled: true, MaxScore: 1.0,
+		Threshold: 0.75, DecayInterval: 5 * time.Minute,
+		PeerID: "a"}
+	secret := []byte("shared-test-secret")
+	a := NewConsensusEngine(config, secret, nil, nil, nil)
+	config.PeerID = "b"
+	b := NewConsensusEngine(config, secret, nil, nil, nil)
+	ip := "198.51.100.20"
+
+	blocked := false
+	for i := 0; i < 6 && !blocked; i++ {
+		_, blocked = a.RecordAbuse(ip, 1)
+	}
+	if !blocked {
+		t.Fatal("repeat abuse should block on A")
+	}
+	// Feed A's sync updates to B the way anti-entropy does.
+	for _, update := range a.syncUpdates() {
+		if err := b.scorer.UpdateFromGossip(update); err != nil {
+			t.Fatalf("B refused A's update: %v", err)
+		}
+	}
+	if !b.IsBlocked(ip) {
+		t.Errorf("B should block %s from gossip alone, score %v",
+			ip, b.GetScore(ip))
+	}
+	if b.IsBlocked("198.51.100.21") {
+		t.Error("other address must stay unblocked on B")
+	}
+
+	// Tampered and wrong-secret updates are refused.
+	good := a.gossip.CreateUpdate("198.51.100.22", 0.1, true,
+		"a", time.Now(), "a")
+	bad := good
+	bad.Score = 0.0
+	if err := b.scorer.UpdateFromGossip(bad); err == nil {
+		t.Error("tampered update should be refused")
+	}
+	wrong := NewGossipProtocol(config, []byte("wrong-secret"), nil)
+	forged := wrong.CreateUpdate("198.51.100.23", 0.1, true,
+		"a", time.Now(), "a")
+	if err := b.scorer.UpdateFromGossip(forged); err == nil {
+		t.Error("wrong secret update should be refused")
+	}
+	if b.IsBlocked("198.51.100.22") || b.IsBlocked("198.51.100.23") {
+		t.Error("refused updates must not block anyone")
+	}
+
+	// Recovery on the origin unblocks the peer.
+	a.Recover(ip)
+	for _, update := range a.syncUpdates() {
+		if err := b.scorer.UpdateFromGossip(update); err != nil {
+			t.Fatalf("B refused A's recovery: %v", err)
+		}
+	}
+	if b.IsBlocked(ip) {
+		t.Error("B should unblock after A recovers")
+	}
+
+	// A stale copy of the old block must not re-block.
+	stale := a.gossip.CreateUpdate(ip, 0.5, true, "a",
+		time.Now().Add(-time.Minute), "a")
+	if err := b.scorer.UpdateFromGossip(stale); err != nil {
+		t.Fatalf("stale update errored: %v", err)
+	}
+	if b.IsBlocked(ip) {
+		t.Error("stale update must not re-block")
+	}
+
+	// A peer recovery cannot lift a block B set itself.
+	local := "198.51.100.24"
+	for i := 0; i < 6 && !b.IsBlocked(local); i++ {
+		b.RecordAbuse(local, 1)
+	}
+	if !b.IsBlocked(local) {
+		t.Fatal("local abuse should block on B")
+	}
+	peerRecovery := a.gossip.CreateUpdate(local, 1.0, false,
+		"a", time.Now(), "a")
+	if err := b.scorer.UpdateFromGossip(peerRecovery); err != nil {
+		t.Fatalf("peer recovery errored: %v", err)
+	}
+	if !b.IsBlocked(local) {
+		t.Error("peer recovery must not lift a local block")
 	}
 }

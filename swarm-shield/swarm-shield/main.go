@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -245,15 +246,13 @@ func (s *APIServer) handleGossip(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusServiceUnavailable, "consensus off")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 8192)
-	var body []byte
-	buf := make([]byte, 8192)
-	for {
-		n, err := r.Body.Read(buf)
-		body = append(body, buf[:n]...)
-		if err != nil {
-			break
-		}
+	// One update is small, an anti-entropy batch of up to
+	// 1000 entries is not. Cap at 1MB either way.
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, "bad gossip update")
+		return
 	}
 	if err := consensusEngine.HandleGossipMessage(body); err != nil {
 		respondError(w, http.StatusForbidden, "bad gossip update")

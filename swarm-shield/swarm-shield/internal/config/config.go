@@ -105,9 +105,14 @@ type LoadConfig struct {
 // for the run. Peers is an optional comma list for more than
 // one server: id@http://host:port,id2@http://host2:port
 type ConsensusConfig struct {
-	Enabled             bool
-	Secret              string
-	Peers               string
+	Enabled bool
+	Secret  string
+	Peers   string
+	// PeerID names this server in gossip updates. Optional:
+	// a random one is made per run. Set it (and use it as
+	// the id in other servers' CONSENSUS_PEERS) so peers
+	// can match updates to the peer they configured.
+	PeerID              string
 	Threshold           float64
 	DecayInterval       time.Duration
 	DecayRate           float64
@@ -222,6 +227,7 @@ func Load() *Config {
 			Enabled:             getBoolEnv("CONSENSUS_ENABLED", true),
 			Secret:              os.Getenv("CONSENSUS_SECRET"),
 			Peers:               os.Getenv("CONSENSUS_PEERS"),
+			PeerID:              os.Getenv("CONSENSUS_PEER_ID"),
 			Threshold:           getFloat64Env("CONSENSUS_THRESHOLD", 0.75),
 			DecayInterval:       getDurationEnv("CONSENSUS_DECAY_INTERVAL", 5*time.Minute),
 			DecayRate:           getFloat64Env("CONSENSUS_DECAY_RATE", 0.95),

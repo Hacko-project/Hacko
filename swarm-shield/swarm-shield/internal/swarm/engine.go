@@ -38,11 +38,15 @@ func NewConsensusEngine(config ConsensusConfig, secretKey []byte, m *metrics.Met
 
 	config.Normalize()
 
-	peerID := generatePeerID()
+	peerID := config.PeerID
+	if peerID == "" {
+		peerID = generatePeerID()
+	}
 	scorer := NewReputationScorer(config, secretKey)
+	scorer.SetPeerID(peerID)
 	gossip := NewGossipProtocol(config, secretKey, m)
 
-	return &ConsensusEngine{
+	engine := &ConsensusEngine{
 		config:      config,
 		scorer:      scorer,
 		gossip:      gossip,
@@ -52,6 +56,39 @@ func NewConsensusEngine(config ConsensusConfig, secretKey []byte, m *metrics.Met
 		secretKey:   secretKey,
 		peerID:      peerID,
 		stopChan:    make(chan struct{}),
+	}
+	gossip.SyncProvider = engine.syncUpdates
+	return engine
+}
+
+// syncUpdates builds signed anti-entropy updates from the
+// current entries, preserving origin so a peer that was down
+// merges blocks and unblocks in the right order.
+func (c *ConsensusEngine) syncUpdates() []ScoreUpdate {
+	entries := c.scorer.EntriesForSync(1000)
+	updates := make([]ScoreUpdate, 0, len(entries))
+	for _, entry := range entries {
+		origin := entry.Origin
+		if origin == "" {
+			origin = c.peerID
+		}
+		updates = append(updates, c.gossip.CreateUpdate(
+			entry.IP, entry.Score, entry.Blocked,
+			origin, entry.OriginTS, c.peerID))
+	}
+	return updates
+}
+
+func (c *ConsensusEngine) gossipEntry(entry ReputationEntry) {
+	origin := entry.Origin
+	if origin == "" {
+		origin = c.peerID
+	}
+	update := c.gossip.CreateUpdate(entry.IP, entry.Score,
+		entry.Blocked, origin, entry.OriginTS, c.peerID)
+	c.gossip.PropagateUpdate(update)
+	if c.metrics != nil && c.metrics.ConsensusGossipMessages != nil {
+		c.metrics.ConsensusGossipMessages.Inc()
 	}
 }
 
@@ -83,7 +120,12 @@ func (c *ConsensusEngine) decayLoop() {
 	for {
 		select {
 		case <-c.decayTicker.C:
-			c.scorer.Decay()
+			// Gossip recoveries scored here, so peers lift
+			// the block when this server does instead of
+			// waiting for their own decay.
+			for _, entry := range c.scorer.Decay() {
+				c.gossipEntry(entry)
+			}
 		case <-c.stopChan:
 			return
 		}
@@ -111,7 +153,8 @@ func (c *ConsensusEngine) RecordObservation(ip string, rm RequestMetrics) {
 		}
 	}
 
-	update := c.gossip.CreateScoreUpdate(ip, score, c.peerID)
+	update := c.gossip.CreateUpdate(ip, score,
+		c.scorer.IsBlocked(ip), c.peerID, time.Now(), c.peerID)
 	c.gossip.PropagateUpdate(update)
 	if c.metrics != nil && c.metrics.ConsensusGossipMessages != nil {
 		c.metrics.ConsensusGossipMessages.Inc()
@@ -129,7 +172,8 @@ func (c *ConsensusEngine) RecordAbuse(ip string, weight float64) (float64, bool)
 	if blocked && c.metrics != nil && c.metrics.ConsensusBlocks != nil {
 		c.metrics.ConsensusBlocks.Inc()
 	}
-	update := c.gossip.CreateScoreUpdate(ip, score, c.peerID)
+	update := c.gossip.CreateUpdate(ip, score, blocked,
+		c.peerID, time.Now(), c.peerID)
 	c.gossip.PropagateUpdate(update)
 	if c.metrics != nil && c.metrics.ConsensusGossipMessages != nil {
 		c.metrics.ConsensusGossipMessages.Inc()
@@ -184,7 +228,9 @@ func (c *ConsensusEngine) Recover(ip string) {
 	if c == nil {
 		return
 	}
-	c.scorer.Recover(ip)
+	if entry, ok := c.scorer.Recover(ip); ok {
+		c.gossipEntry(entry)
+	}
 }
 
 func (c *ConsensusEngine) AddPeer(id, address string, trustLevel TrustLevel, key []byte) {
@@ -194,9 +240,28 @@ func (c *ConsensusEngine) AddPeer(id, address string, trustLevel TrustLevel, key
 	c.gossip.AddPeer(id, address, trustLevel, key)
 }
 
+// HandleGossipMessage takes one signed update, or a batch
+// {"updates":[...]} from an anti-entropy push. Any bad
+// signature in the batch refuses the whole batch.
 func (c *ConsensusEngine) HandleGossipMessage(data []byte) error {
 	if c == nil {
 		return ErrSwarmDisabled
+	}
+	var batch struct {
+		Updates []ScoreUpdate `json:"updates"`
+	}
+	if err := json.Unmarshal(data, &batch); err == nil &&
+		len(batch.Updates) > 0 {
+		if len(batch.Updates) > 1000 {
+			return errors.New("gossip batch too large")
+		}
+		for _, update := range batch.Updates {
+			if err := c.scorer.UpdateFromGossip(update); err != nil {
+				return err
+			}
+			c.gossip.RecordSuccess(update.PeerID)
+		}
+		return nil
 	}
 	var update ScoreUpdate
 	if err := json.Unmarshal(data, &update); err != nil {

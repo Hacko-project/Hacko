@@ -22,6 +22,16 @@ type ReputationScorer struct {
 	config      ConsensusConfig
 	reputations map[string]*ReputationEntry
 	secretKey   []byte
+	peerID      string
+}
+
+// SetPeerID records this server's own id, so entries scored
+// here are marked as local origin and echoes of them coming
+// back from a peer are ignored.
+func (rs *ReputationScorer) SetPeerID(id string) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.peerID = id
 }
 
 type ReputationEntry struct {
@@ -34,6 +44,11 @@ type ReputationEntry struct {
 	LastDecay       time.Time
 	Blocked         bool
 	BlockCount      int
+	// Origin is the server that scored this entry and
+	// OriginTS when. Local entries have Origin == own peer
+	// id, or empty before an id is set.
+	Origin   string
+	OriginTS time.Time
 }
 
 type RequestMetrics struct {
@@ -124,6 +139,8 @@ func (rs *ReputationScorer) Score(ip string, metrics RequestMetrics) float64 {
 		entry.Score = rs.config.MinScore
 	}
 	entry.LastUpdated = time.Now()
+	entry.Origin = rs.peerID
+	entry.OriginTS = entry.LastUpdated
 
 	return entry.Score
 }
@@ -166,13 +183,23 @@ func (rs *ReputationScorer) scoreConnectionBehavior(metrics RequestMetrics) floa
 	return score
 }
 
-func (rs *ReputationScorer) Decay() {
+// Decay moves every score back toward full and lifts blocks
+// that recover past the threshold. It returns copies of the
+// entries that changed and were scored on this server, so
+// the caller can gossip the recovery: without that, a peer
+// kept the block until its own decay happened to run.
+// Entries scored on a peer decay here silently too, so a
+// dead origin server cannot leave a permanent block, but
+// they are not re-gossiped as if this server scored them.
+func (rs *ReputationScorer) Decay() []ReputationEntry {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 
 	now := time.Now()
+	var changed []ReputationEntry
 	for _, entry := range rs.reputations {
-		if now.Sub(entry.LastDecay) > rs.config.DecayInterval {
+		if now.Sub(entry.LastDecay) >= rs.config.DecayInterval {
+			oldScore, oldBlocked := entry.Score, entry.Blocked
 			entry.Score = entry.Score*rs.config.DecayRate + rs.config.MaxScore*(1-rs.config.DecayRate)
 			if entry.Score > rs.config.MaxScore {
 				entry.Score = rs.config.MaxScore
@@ -184,11 +211,19 @@ func (rs *ReputationScorer) Decay() {
 			if entry.Blocked && entry.Score > rs.config.Threshold {
 				entry.Blocked = false
 			}
+			local := entry.Origin == "" || entry.Origin == rs.peerID
+			if local && (entry.Score != oldScore || entry.Blocked != oldBlocked) {
+				entry.Origin = rs.peerID
+				entry.OriginTS = now
+				entry.LastUpdated = now
+				changed = append(changed, *entry)
+			}
 		}
 	}
+	return changed
 }
 
-func (rs *ReputationScorer) Recover(ip string) {
+func (rs *ReputationScorer) Recover(ip string) (ReputationEntry, bool) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 
@@ -197,7 +232,11 @@ func (rs *ReputationScorer) Recover(ip string) {
 		entry.Blocked = false
 		entry.BlockCount = 0
 		entry.LastUpdated = time.Now()
+		entry.Origin = rs.peerID
+		entry.OriginTS = entry.LastUpdated
+		return *entry, true
 	}
+	return ReputationEntry{}, false
 }
 
 // RecordAbuse drops a score a step at a time, so one rate
@@ -231,6 +270,8 @@ func (rs *ReputationScorer) RecordAbuse(ip string, weight float64) (float64, boo
 		entry.Score = rs.config.MinScore
 	}
 	entry.LastUpdated = time.Now()
+	entry.Origin = rs.peerID
+	entry.OriginTS = entry.LastUpdated
 	if entry.Score < rs.config.Threshold && !entry.Blocked {
 		entry.Blocked = true
 		entry.BlockCount++
@@ -282,6 +323,8 @@ func (rs *ReputationScorer) Block(ip string) {
 			entry.BlockCount = int(^uint(0) >> 1)
 		}
 		entry.LastUpdated = time.Now()
+		entry.Origin = rs.peerID
+		entry.OriginTS = entry.LastUpdated
 	}
 }
 
@@ -313,6 +356,19 @@ func (rs *ReputationScorer) evictOldest() {
 	}
 }
 
+// UpdateFromGossip merges one signed update from a peer.
+// The old merge blended scores 60/40, so an address blocked
+// on the origin server (score 0.72) only reached 0.81 on a
+// fresh peer and was never blocked there. Rules now:
+//   - Echoes of this server's own entries are ignored.
+//   - A newer update from the origin that set the entry is
+//     adopted as is, score and blocked flag, so a block and
+//     later a recovery both land exactly as scored.
+//   - An update from a different origin only ever makes the
+//     entry worse (lowest score wins). A peer recovering an
+//     address cannot lift a block this server set itself.
+//   - Stale copies (older OriginTS from the same origin)
+//     are ignored, so out of order delivery is safe.
 func (rs *ReputationScorer) UpdateFromGossip(update ScoreUpdate) error {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
@@ -325,44 +381,107 @@ func (rs *ReputationScorer) UpdateFromGossip(update ScoreUpdate) error {
 	if update.Timestamp.After(now.Add(5*time.Minute)) || update.Timestamp.Before(now.Add(-5*time.Minute)) {
 		return fmt.Errorf("timestamp outside clock skew window")
 	}
-
-	entry, exists := rs.reputations[update.IP]
-	if !exists {
-		entry = &ReputationEntry{
-			IP:          update.IP,
-			Score:       rs.config.MaxScore,
-			LastUpdated: now,
-			LastDecay:   now,
-		}
-		rs.reputations[update.IP] = entry
+	if update.IP == "" {
+		return fmt.Errorf("missing ip")
 	}
-
+	origin := update.Origin
+	if origin == "" {
+		origin = update.PeerID
+	}
+	if origin != "" && origin == rs.peerID {
+		return nil
+	}
 	if update.Score > rs.config.MaxScore {
 		update.Score = rs.config.MaxScore
 	}
 	if update.Score < rs.config.MinScore {
 		update.Score = rs.config.MinScore
 	}
+	blocked := update.Blocked || update.Score < rs.config.Threshold
 
-	oldScore := entry.Score
-	entry.Score = oldScore*0.6 + update.Score*0.4
-	if entry.Score < rs.config.Threshold {
-		if !entry.Blocked {
+	entry, exists := rs.reputations[update.IP]
+	if !exists {
+		maxReputations := rs.config.MaxReputations
+		if maxReputations <= 0 {
+			maxReputations = 1_000_000
+		}
+		if len(rs.reputations) >= maxReputations {
+			rs.evictOldest()
+		}
+		entry = &ReputationEntry{
+			IP:          update.IP,
+			Score:       update.Score,
+			Blocked:     blocked,
+			LastUpdated: now,
+			LastDecay:   now,
+			Origin:      origin,
+			OriginTS:    update.OriginTS,
+		}
+		if blocked {
+			entry.BlockCount = 1
+		}
+		rs.reputations[update.IP] = entry
+		return nil
+	}
+
+	sameOrigin := origin != "" && origin == entry.Origin
+	if sameOrigin {
+		if !update.OriginTS.After(entry.OriginTS) {
+			return nil
+		}
+		entry.Score = update.Score
+		if blocked && !entry.Blocked {
 			entry.BlockCount++
 		}
-		entry.Blocked = true
-	} else if entry.Score > rs.config.Threshold {
-		entry.Blocked = false
+		entry.Blocked = blocked
+		entry.OriginTS = update.OriginTS
+		entry.LastUpdated = now
+		entry.LastDecay = now
+		return nil
 	}
-	if entry.Score > rs.config.MaxScore {
-		entry.Score = rs.config.MaxScore
+
+	// Different origin: worst score wins, never a recovery.
+	if update.Score < entry.Score {
+		entry.Score = update.Score
+		if blocked && !entry.Blocked {
+			entry.BlockCount++
+		}
+		entry.Blocked = entry.Blocked || blocked
+		entry.Origin = origin
+		entry.OriginTS = update.OriginTS
+		entry.LastUpdated = now
+		entry.LastDecay = now
 	}
-	if entry.Score < rs.config.MinScore {
-		entry.Score = rs.config.MinScore
-	}
-	entry.LastUpdated = now
-	entry.LastDecay = now
 	return nil
+}
+
+// EntriesForSync returns copies of entries worth pushing to
+// a peer on anti-entropy: blocked ones first, then anything
+// not back at full score, newest first, capped. A recovered
+// entry still below full score is included, so an unblock
+// that happened while the peer was down still reaches it.
+func (rs *ReputationScorer) EntriesForSync(limit int) []ReputationEntry {
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	if limit <= 0 {
+		limit = 1000
+	}
+	out := make([]ReputationEntry, 0, len(rs.reputations))
+	for _, entry := range rs.reputations {
+		if entry.Blocked || entry.Score < rs.config.MaxScore-0.001 {
+			out = append(out, *entry)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Blocked != out[j].Blocked {
+			return out[i].Blocked
+		}
+		return out[i].LastUpdated.After(out[j].LastUpdated)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 func (rs *ReputationScorer) verifySignature(update ScoreUpdate) error {

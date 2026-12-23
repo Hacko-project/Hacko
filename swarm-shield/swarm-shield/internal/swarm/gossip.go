@@ -14,25 +14,42 @@ import (
 	"swarm-shield/internal/metrics"
 )
 
+// ScoreUpdate is one signed reputation update. Timestamp is
+// when this copy was sent, so a resync push of an older entry
+// is not refused as stale. Origin and OriginTS say which
+// server first scored the address and when, so receivers can
+// tell a fresh update from an echo or an out of order copy,
+// and a recovery from the origin server can lift a block it
+// set while a recovery from elsewhere cannot lift a local
+// block.
 type ScoreUpdate struct {
 	IP        string    `json:"ip"`
 	Score     float64   `json:"score"`
+	Blocked   bool      `json:"blocked"`
 	Timestamp time.Time `json:"timestamp"`
 	PeerID    string    `json:"peerId"`
+	Origin    string    `json:"origin"`
+	OriginTS  time.Time `json:"originTs"`
 	Signature []byte    `json:"signature"`
 }
 
 func signingPayload(update ScoreUpdate) ([]byte, error) {
 	return json.Marshal(struct {
-		IP    string    `json:"ip"`
-		Score float64   `json:"score"`
-		TS    time.Time `json:"ts"`
-		Peer  string    `json:"peer"`
+		IP       string    `json:"ip"`
+		Score    float64   `json:"score"`
+		Blocked  bool      `json:"blocked"`
+		TS       time.Time `json:"ts"`
+		Peer     string    `json:"peer"`
+		Origin   string    `json:"origin"`
+		OriginTS time.Time `json:"originTs"`
 	}{
-		IP:    update.IP,
-		Score: update.Score,
-		TS:    update.Timestamp,
-		Peer:  update.PeerID,
+		IP:       update.IP,
+		Score:    update.Score,
+		Blocked:  update.Blocked,
+		TS:       update.Timestamp,
+		Peer:     update.PeerID,
+		Origin:   update.Origin,
+		OriginTS: update.OriginTS,
 	})
 }
 
@@ -45,6 +62,10 @@ type GossipProtocol struct {
 	stopChan   chan struct{}
 	stopOnce   sync.Once
 	backoffMap map[string]time.Time
+	// SyncProvider returns the current reputation entries as
+	// signed updates for anti-entropy pushes, so a peer that
+	// was down catches up on blocks and unblocks it missed.
+	SyncProvider func() []ScoreUpdate
 }
 
 type PeerInfo struct {
@@ -89,12 +110,16 @@ func (g *GossipProtocol) Stop() {
 }
 
 func (g *GossipProtocol) AddPeer(id, address string, trustLevel TrustLevel, key []byte) {
-	if len(key) < 32 {
+	// Any non-empty shared secret works. The old 32 byte
+	// minimum silently dropped every peer when Sami set a
+	// shorter CONSENSUS_SECRET, so gossip never ran.
+	if len(key) == 0 || id == "" || address == "" {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.config.MaxPeers > 0 && len(g.peers) >= g.config.MaxPeers {
+	if _, exists := g.peers[id]; !exists &&
+		g.config.MaxPeers > 0 && len(g.peers) >= g.config.MaxPeers {
 		return
 	}
 	g.peers[id] = &PeerInfo{
@@ -172,9 +197,9 @@ func (g *GossipProtocol) antiEntropy() {
 }
 
 func (g *GossipProtocol) isPeerAvailable(p *PeerInfo) bool {
-	if time.Since(p.LastSeen) > g.config.PeerTimeout {
-		return false
-	}
+	// Only backoff gates retries. Gating on LastSeen meant a
+	// peer that was down past PeerTimeout was never tried
+	// again, so gossip never resumed when it came back.
 	if until, hasBackoff := g.backoffMap[p.ID]; hasBackoff && time.Now().Before(until) {
 		return false
 	}
@@ -203,8 +228,27 @@ func (g *GossipProtocol) sendKeepalive(p *PeerInfo) {
 	}
 }
 
+// requestSync is the anti-entropy push: send every current
+// entry this server knows, blocked first, so a peer that was
+// down learns blocks it missed and unblocks that happened
+// while it was away. Without a provider it is a keepalive.
 func (g *GossipProtocol) requestSync(p *PeerInfo) {
-	g.sendKeepalive(p)
+	if g.SyncProvider == nil {
+		g.sendKeepalive(p)
+		return
+	}
+	updates := g.SyncProvider()
+	if len(updates) == 0 {
+		g.sendKeepalive(p)
+		return
+	}
+	data, err := json.Marshal(struct {
+		Updates []ScoreUpdate `json:"updates"`
+	}{Updates: updates})
+	if err != nil {
+		return
+	}
+	g.postGossip(p, data)
 }
 
 func (g *GossipProtocol) RecordFailure(peerID string) {
@@ -239,12 +283,27 @@ func (g *GossipProtocol) RecordSuccess(peerID string) {
 }
 
 func (g *GossipProtocol) CreateScoreUpdate(ip string, score float64, peerID string) ScoreUpdate {
-	timestamp := time.Now()
+	return g.CreateUpdate(ip, score, false, peerID, time.Now(), peerID)
+}
+
+// CreateUpdate signs one update. Origin and OriginTS are
+// preserved on resync pushes so the receiver can order it
+// against what it already has.
+func (g *GossipProtocol) CreateUpdate(ip string, score float64, blocked bool, origin string, originTS time.Time, peerID string) ScoreUpdate {
+	if origin == "" {
+		origin = peerID
+	}
+	if originTS.IsZero() {
+		originTS = time.Now()
+	}
 	update := ScoreUpdate{
 		IP:        ip,
 		Score:     score,
-		Timestamp: timestamp,
+		Blocked:   blocked,
+		Timestamp: time.Now(),
 		PeerID:    peerID,
+		Origin:    origin,
+		OriginTS:  originTS,
 	}
 	payload, err := signingPayload(update)
 	if err == nil {
@@ -271,8 +330,11 @@ func (g *GossipProtocol) PropagateUpdate(update ScoreUpdate) {
 	}
 	g.mu.RUnlock()
 
+	// Send in parallel and do not hold up the abuse report
+	// that triggered this: a dead peer must not slow Hacko
+	// down. Out of order copies are dropped by OriginTS.
 	for _, p := range available {
-		g.sendUpdate(p, update)
+		go g.sendUpdate(p, update)
 	}
 }
 
@@ -281,7 +343,11 @@ func (g *GossipProtocol) sendUpdate(p *PeerInfo, update ScoreUpdate) {
 	if err != nil {
 		return
 	}
-	if len(data) > 8192 {
+	g.postGossip(p, data)
+}
+
+func (g *GossipProtocol) postGossip(p *PeerInfo, data []byte) {
+	if len(data) > 1<<20 {
 		g.RecordFailure(p.ID)
 		return
 	}

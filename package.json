@@ -28,7 +28,8 @@
     "start:swarm": "bash scripts/start-swarm-shield.sh",
     "build:swarm": "cd swarm-shield/swarm-shield && go build -o swarm-shield-bin .",
     "test:swarm": "node test-swarm-shield.js",
-    "test:swarm-go": "cd swarm-shield/swarm-shield && go test ./..."
+    "test:swarm-go": "cd swarm-shield/swarm-shield && go test ./...",
+    "test:gossip": "node test-gossip.js"
   },
   "version": "0.3.0"
 }

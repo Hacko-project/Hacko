@@ -42,10 +42,16 @@ What runs in it, all on by default, no setup:
   Normal requests are never scored, so real people are
   not blocked. Scores decay back over time.
 - Gossip: with more than one server, blocked IPs are
-  shared between them over signed HTTP updates. One
+  shared between them over signed HTTP updates, and so
+  are unblocks when a score decays back. A server that
+  was down resyncs what it missed when it returns. One
   server needs nothing. For more, set the same
   CONSENSUS_SECRET on each and CONSENSUS_PEERS to a comma
   list like id@http://host:8080,id2@http://host2:8080.
+  CONSENSUS_PEER_ID optionally names this server; use
+  that name as its id in the other servers' peer lists.
+  Proven end to end by npm run test:gossip, two real
+  servers plus Hacko wired to the second one.
 - Metrics: counters for requests, rate limit hits, blocks,
   gossip, load shedding and more, plain text at /metrics
   and in /api/stats. No Prometheus, no Grafana.
