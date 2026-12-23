@@ -1148,6 +1148,14 @@
     events.addEventListener('users_updated', function () {
       H.refreshStateSoon();
     });
+    events.addEventListener('org_updated', function (e) {
+      var data = parse(e);
+      if (data.orgId && !data.org && H.currentOrgId &&
+          H.currentOrgId() === data.orgId) {
+        H.setCurrentOrg('org_default');
+      }
+      H.refreshStateSoon();
+    });
     events.addEventListener('canvas_updated', function (e) {
       var canvas = parse(e).canvas || {};
       var box = document.querySelector('#canvas-text');

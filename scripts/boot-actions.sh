@@ -8,6 +8,14 @@ mkdir -p data/uploads
 # Empty key from a workflow secret that is not set must not kill the server.
 if [ -z "${HACKO_ENCRYPTION_KEY:-}" ]; then unset HACKO_ENCRYPTION_KEY; fi
 
+# Signup is open. The workflow sets HACKO_INVITE_ONLY, so unset it
+# here: anyone with the link can make an account, the first account
+# is the owner, and an admin can turn invite only on later in
+# Settings, Admin, Workspace.
+unset HACKO_INVITE_ONLY
+echo "Signup is open. The first account is the owner."
+echo "An admin can turn invite only on in Settings, Admin, Workspace." 
+
 # TURN for calls. Hacko starts its own TURN server by itself, no
 # setup needed. Honest limit: a GitHub Actions runner has no inbound
 # UDP and the tunnel below only carries HTTP, so that TURN is local
@@ -118,7 +126,8 @@ cat tunnel.log
 if [ -n "$URL" ] && [ -n "$TUNNEL_OK" ]; then
   echo ""
   echo "Hacko public URL: $URL"
-  echo "Sign up first, the first account is the owner."
+  echo "Signup is open. Sign up first, the first account is the owner."
+  echo "An admin can turn invite only on in Settings, Admin, Workspace."
   echo ""
   wait "$TUNNEL_PID"
 else

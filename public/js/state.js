@@ -12,7 +12,8 @@
     actionMessageId: null, profileUserId: null,
     attachments: [], members: [], webhooks: [],
     statusEmoji: '', avatarColor: '', events: null, refreshTimer: null,
-    workspace: null, quote: null, drafts: {}, blockedIds: new Set(),
+    workspace: null, orgs: [], currentOrg: 'org_default',
+    quote: null, drafts: {}, blockedIds: new Set(),
     mutedUserIds: new Set(), customEmoji: [], threads: [],
     unreadDividerId: null, remindRepeatSec: 0, threadFollowing: {}
   };
@@ -173,11 +174,37 @@
     out.starred = !!out.starred;
     out.muted = !!out.muted;
     out.notifyLevel = out.notifyLevel || 'all';
+    out.orgId = out.orgId || 'org_default';
     return out;
+  };
+  H.orgById = function (id) {
+    return (state.orgs || []).find(function (o) { return o.id === id; });
+  };
+  H.currentOrgId = function () {
+    if (state.currentOrg && H.orgById(state.currentOrg)) {
+      return state.currentOrg;
+    }
+    return 'org_default';
+  };
+  H.setCurrentOrg = function (id) {
+    state.currentOrg = id || 'org_default';
+    try {
+      if (state.me) {
+        localStorage.setItem('hacko-org-' + state.me.id, state.currentOrg);
+      }
+    } catch (e) {}
   };
   H.applyState = function (data) {
     if (!data) return;
     if (data.me) { state.me = data.me; H.bindQueueAccount(data.me.id); }
+    if (data.orgs) state.orgs = data.orgs;
+    if (state.me && state.orgs.length) {
+      var saved = null;
+      try { saved = localStorage.getItem('hacko-org-' + state.me.id); }
+      catch (e) {}
+      if (saved && H.orgById(saved)) state.currentOrg = saved;
+      else if (!H.orgById(state.currentOrg)) state.currentOrg = 'org_default';
+    }
     if (data.users) state.users = data.users;
     if (data.channels) state.channels = data.channels.map(H.normalizeChannel);
     if (data.dmUnread) state.dmUnread = data.dmUnread;
@@ -195,6 +222,7 @@
     if (!state.me) return Promise.resolve();
     return H.api('/api/me').then(function (data) {
       H.applyState(data);
+      if (H.renderOrgs) H.renderOrgs();
       H.renderSidebar();
       H.renderHeader();
     }).catch(function () {});

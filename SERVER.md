@@ -34,7 +34,12 @@ Set these in `/opt/hacko/hacko.env` before Hacko ever runs:
 - `HACKO_ENCRYPTION_KEY` to the `openssl rand -hex 32` output.
 - `TURN_PUBLIC_IP` to the server public IPv4 address, for calls.
 - `HACKO_PUBLIC_URL` to `https://your-domain`, no path.
-- `HACKO_INVITE_ONLY=1`, so strangers cannot sign up.
+
+Signup is open by default, no invite needed. Only add
+`HACKO_INVITE_ONLY=1` if you want new signups to need an invite
+after the first account. An admin can also turn invite only on
+in Settings, Admin, Workspace, and that toggle wins over the env
+value.
 
 If Hacko has already started once on this database, do not make a
 new key. Reuse the value in the existing `hacko.db.key` file next
@@ -60,9 +65,11 @@ over SSH and open http://localhost:3000 in your browser:
 ssh -L 3000:127.0.0.1:3000 you@your-server
 ```
 
-Create your account there. Invite only is already on from the env
-file, so after your account, new people need an invite link from
-Settings, Admin, Invite links.
+Create your account there. Signup is open, so anyone who can
+reach the server can make an account. If you want it closed, turn
+invite only on in Settings, Admin, Workspace, or set
+`HACKO_INVITE_ONLY=1` in the env file and restart. Invite links
+are made in Settings, Admin, Invite links.
 
 Then open the firewall. If the server is on a cloud host, open the
 same ports in the cloud security group too, or the rules below do
@@ -133,14 +140,15 @@ openssl rand -hex 32
 ```
 
 Put it in `/opt/hacko/hacko.env` before the first start, with
-`TURN_PUBLIC_IP`, `HACKO_PUBLIC_URL` and `HACKO_INVITE_ONLY=1`
+`TURN_PUBLIC_IP` and `HACKO_PUBLIC_URL`
 (see `hacko.env.example` in the repo):
 
 ```
 HACKO_ENCRYPTION_KEY=paste-the-key-here
 TURN_PUBLIC_IP=YOUR_PUBLIC_IP
 HACKO_PUBLIC_URL=https://your-domain
-HACKO_INVITE_ONLY=1
+# Signup is open by default. Uncomment only for invite only signup:
+# HACKO_INVITE_ONLY=1
 ```
 
 Then `sudo chmod 600 /opt/hacko/hacko.env`. If Hacko already
@@ -193,8 +201,9 @@ MySQL root password on that PC only, creates the `hacko` database
 and user, writes `.env`, clones or updates Hacko if needed,
 starts the Node server, waits until http://localhost:3000 answers,
 then opens it and the SQL viewer at http://localhost:3000/sql.
-Sign up first, the first account is the owner, then turn on
-invite only in Settings, Admin, Workspace. The SQL viewer is
+Sign up first, the first account is the owner. Signup is open
+unless an admin turns invite only on in Settings, Admin,
+Workspace. The SQL viewer is
 owner only. The root password is not saved. Run the same file
 again to start Hacko later; it keeps the encryption key, the
 database password and any other lines already in `.env`, such as
@@ -663,10 +672,11 @@ it by itself. `HACKO_ENCRYPTION_KEY` is required, make one with
 
 ```
 HACKO_ENCRYPTION_KEY=paste-the-key-here
-HACKO_INVITE_ONLY=1
 HACKO_PUBLIC_URL=https://your-domain
 COOKIE_SECURE=1
 TURN_PUBLIC_IP=YOUR_HOST_LAN_OR_PUBLIC_IP
+# Signup is open by default. Uncomment only for invite only signup:
+# HACKO_INVITE_ONLY=1
 ```
 
 `TURN_PUBLIC_IP` is required in Docker for calls. It must be the
@@ -779,9 +789,10 @@ Checklist for moving an existing Hacko to a new server:
       data. If the old setup used a key file, that value goes in
       the new `hacko.env` as `HACKO_ENCRYPTION_KEY`.
 - [ ] `hacko.env` on the new server, mode 600, with the key,
-      `HACKO_PUBLIC_URL`, `HACKO_INVITE_ONLY=1` and the MySQL
-      settings if you use MySQL. Remember `Environment=` lines in
-      `hacko.service` override `hacko.env`.
+      `HACKO_PUBLIC_URL` and the MySQL settings if you use MySQL.
+      Signup is open by default, add `HACKO_INVITE_ONLY=1` only
+      if you want invite only signup. Remember `Environment=`
+      lines in `hacko.service` override `hacko.env`.
 - [ ] `DATA_FILE` points at the copied database. Node defaults to
       `data.db`, the C++ server to `hacko.db`, set it when
       switching so both open the same file.
@@ -790,7 +801,8 @@ Checklist for moving an existing Hacko to a new server:
       3478 udp and tcp, 49152:49451 udp. Deny 3000 and 3306.
 - [ ] DNS pointed at the new server, Caddyfile domain set,
       `sudo systemctl enable --now caddy`.
-- [ ] Invite only on before it goes public.
+- [ ] Decide on signup: open by default, or invite only on in
+      Settings, Admin, Workspace before it goes public.
 - [ ] First login check: log in as the owner, open a channel,
       check old messages and uploads load, run Call check, and
       look at `sudo journalctl -u hacko -n 50 --no-pager`.
@@ -809,13 +821,22 @@ Checklist for moving an existing Hacko to a new server:
   or logged. There is no email sender yet, so a requested link cannot
   be read back from the server. Use password reset codes for support.
 - Banning revokes sessions, API tokens and live streams at once.
-- Set `HACKO_INVITE_ONLY=1` to require an invite code for new
-  signups after the first account. New passwords need 8+ characters.
-  The owner signs up first, then Settings, Admin, Invite links makes
-  a link like `https://your-address/invite/<code>`. Send the full
-  link: the person opens it logged out, the signup form fills the
-  code in, and creating the account joins the workspace (and the
-  channel, for a channel invite). An admin can turn invite only on
-  or off in Settings, Admin, Workspace. That toggle is saved in SQL
-  and wins over the env value after a restart.
+- Signup is open by default, no invite needed. The first account
+  is the owner. Set `HACKO_INVITE_ONLY=1`, or turn invite only on
+  in Settings, Admin, Workspace, to require an invite code for new
+  signups after the first account. That toggle is saved in SQL and
+  wins over the env value after a restart. New passwords need 8+
+  characters. Settings, Admin, Invite links makes a link like
+  `https://your-address/invite/<code>`. Send the full link: the
+  person opens it logged out, the signup form fills the code in,
+  and creating the account joins the workspace (and the channel
+  and org, for a channel or org invite).
+- Orgs: anyone signed in can make an org with the + button in the
+  left rail. Open orgs can be joined from the org list with no
+  code. The org owner can set the org invite only, rename it, and
+  remove people. People join an invite only org with its join code
+  or join link, `https://your-address/join/<code>`, copied from the
+  org list. Channels made in an org are only visible to org
+  members, even public ones. The default org is the workspace
+  itself, everyone is in it, and it stays open.
 - Keep MySQL on localhost or a private network. Never open 3306.

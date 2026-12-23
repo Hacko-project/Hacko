@@ -143,7 +143,12 @@
     $('profile-name').textContent = emoji + state.me.displayName +
       (state.me.dnd ? ' (DND)' : '');
     $('profile-status').textContent = state.me.status || H.presenceLabel(state.me);
-    if (state.workspace && state.workspace.name) {
+    var currentOrg = H.orgById ? H.orgById(H.currentOrgId()) : null;
+    if (currentOrg && currentOrg.id !== 'org_default') {
+      $('workspace-name').textContent = currentOrg.name;
+      $('workspace-sub').textContent = currentOrg.inviteOnly
+        ? 'Invite only org' : 'Open org';
+    } else if (state.workspace && state.workspace.name) {
       $('workspace-name').textContent = state.workspace.name;
       if (state.workspace.welcomeMessage) {
         $('workspace-sub').textContent = state.workspace.welcomeMessage;
@@ -160,8 +165,10 @@
         H.avatarClass(state.me.displayName, state.me.avatarColor);
       el.title = state.me.displayName + ' - profile';
     });
-    $('member-count').textContent = state.users.length +
-      (state.users.length === 1 ? ' person' : ' people');
+    var peopleCount = currentOrg && currentOrg.id !== 'org_default'
+      ? (currentOrg.memberCount || 0) : state.users.length;
+    $('member-count').textContent = peopleCount +
+      (peopleCount === 1 ? ' person' : ' people');
   };
 
   function badgeHtml(count, mention) {
@@ -172,6 +179,7 @@
 
   H.renderSidebar = function () {
     if (!state.me) return;
+    if (H.renderOrgs) H.renderOrgs();
     var filter = $('sidebar-filter').value.trim().toLowerCase();
 
     var views = [
@@ -204,6 +212,8 @@
     var channels = state.channels.slice().sort(function (a, b) {
       return (a.archived === b.archived ? 0 : a.archived ? 1 : -1) ||
         a.name.localeCompare(b.name);
+    }).filter(function (channel) {
+      return (channel.orgId || 'org_default') === H.currentOrgId();
     }).filter(function (channel) {
       return !filter || channel.name.toLowerCase().includes(filter) ||
         String(channel.category || '').toLowerCase().includes(filter) ||

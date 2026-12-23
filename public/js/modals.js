@@ -119,8 +119,20 @@
   H.openCreateChannel = function () {
     $('channel-error').classList.add('hidden');
     $('channel-private').checked = false;
+    var org = H.orgById ? H.orgById(H.currentOrgId()) : null;
+    var title = $('modal').querySelector('h2');
+    if (title) {
+      title.textContent = 'Create channel' +
+        (org && org.id !== 'org_default' ? ' in ' + org.name : '');
+    }
     var box = $('channel-members');
-    var others = state.users.filter(function (u) { return u.id !== state.me.id; });
+    var others = state.users.filter(function (u) {
+      if (u.id === state.me.id || u.bot) return false;
+      if (org && org.id !== 'org_default') {
+        return (org.members || []).indexOf(u.id) >= 0;
+      }
+      return true;
+    });
     box.innerHTML = others.length
       ? others.map(function (u) {
           return '<label class="check-row"><input type="checkbox" value="' + esc(u.id) +
@@ -447,6 +459,7 @@
             category: $('channel-category').value,
             description: $('channel-description').value,
             private: $('channel-private').checked,
+            orgId: H.currentOrgId ? H.currentOrgId() : 'org_default',
             memberIds: memberIds
           }
         });

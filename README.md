@@ -57,7 +57,18 @@ make
 ./hacko-server
 ```
 
-Open http://localhost:3000 and make an account. First account is owner.
+Open http://localhost:3000 and make an account. Signup is open, no
+invite needed. First account is owner. An admin can turn invite
+only on later in Settings, Admin, Workspace, or set
+`HACKO_INVITE_ONLY=1` before starting.
+
+Orgs: anyone signed in can make an org with the + button in the
+left rail. Open orgs can be joined from the org list, no code
+needed. An org can be set invite only by its owner, then people
+join with its join code or join link (`/join/<code>`, copy it from
+the org list). Channels made in an org are only visible to that
+org. The default org is the workspace itself and everyone is in
+it.
 SSO is on by default: Hacko is its own sign in provider, and the
 login page shows Sign in with Hacko SSO. Other apps can sign people
 in with Hacko too. See SERVER.md.
@@ -126,8 +137,9 @@ http://localhost:3000/sql. It lists databases and tables with row
 counts and shows the first 50 rows of a table as stored, so
 encrypted fields look like random text. Password hashes, salts,
 token hashes and other credential values are hidden. Read only,
-owner only. Sign up first, the first account is the owner, then
-turn on invite only in Settings before anyone else can reach it.
+owner only. Sign up first, the first account is the owner.
+Signup stays open unless an admin turns invite only on in
+Settings, Admin, Workspace.
 
 Lost password support: in Settings, Admin, People, Reset password
 makes a one time code and link for that person. It lasts one hour,

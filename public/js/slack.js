@@ -1938,7 +1938,8 @@
             try {
               var resp = await H.api('/api/channels', { method: 'POST', body: {
                 name: name, topic: d.topic || '', description: d.description || '',
-                category: d.category || '', private: !!d.private
+                category: d.category || '', private: !!d.private,
+                orgId: H.currentOrgId ? H.currentOrgId() : 'org_default'
               } });
               await H.refreshState();
               H.closeOverlays();

@@ -430,7 +430,8 @@ static void setKvExtraLocked(const std::string& id,
 // Caller holds g_dbMutex.
 static std::string themeForLocked(const std::string& userId) {
   Json parsed;
-  JsonParser parser(kvExtraLocked("theme:" + userId));
+  std::string raw = kvExtraLocked("theme:" + userId);
+  JsonParser parser(raw);
   if (parser.parse(parsed) && parsed.type == Json::Str &&
       validTheme(parsed.str))
     return parsed.str;
@@ -634,6 +635,220 @@ static bool containsId(const std::vector<std::string>& list, const std::string& 
   return std::find(list.begin(), list.end(), id) != list.end();
 }
 
+// Orgs. Stored in encrypted extras kv, same shape the Node server
+// reads and writes: Extra id=orgs, kind=__kv, dataJson is a JSON
+// array of {id,name,code,ownerId,inviteOnly,members,created}.
+// Channel to org mapping is Extra id=channel_orgs, kind=__kv,
+// dataJson a JSON object {channelId: orgId}; a channel with no
+// mapping belongs to the default org. The default org
+// (org_default) is named after the workspace and every non-bot user
+// is a member of it automatically. Caller holds g_dbMutex for every
+// Locked helper here. Reads never mutate the extras list, so they
+// are safe inside loops over it; ensureOrgsLocked is the writer.
+static const char* kDefaultOrgId = "org_default";
+struct Org {
+  std::string id, name, code, ownerId;
+  bool inviteOnly = false;
+  std::vector<std::string> members;
+  long long created = 0;
+};
+static bool validOrgName(const std::string& name) {
+  return !name.empty() && name.size() <= 60 && validUtf8(name) &&
+         !hasControl(name, false);
+}
+static std::vector<std::string> allNonBotUserIdsLocked() {
+  std::vector<std::string> out;
+  for (auto& u : g_db.users)
+    if (!u.bot) out.push_back(u.id);
+  return out;
+}
+static std::string globalOwnerIdLocked() {
+  for (auto& u : g_db.users)
+    if (!u.bot && u.role == "owner") return u.id;
+  return "";
+}
+// Parses the stored orgs and syncs the default org in memory: name
+// follows the workspace name, members are all non-bot users, owner
+// is the global owner. A missing default org is synthesised first.
+// Stale member ids (deleted or bot users) are dropped.
+static std::vector<Org> loadOrgsLocked() {
+  std::vector<Org> orgs;
+  Json parsed;
+  // JsonParser keeps a reference, so the raw string must outlive it.
+  std::string raw = kvExtraLocked("orgs");
+  JsonParser parser(raw);
+  if (parser.parse(parsed) && parsed.type == Json::Arr) {
+    for (auto& item : parsed.arr) {
+      if (item.type != Json::Obj) continue;
+      Org org;
+      org.id = item.getStr("id");
+      if (org.id.empty() || org.id.size() > 80) continue;
+      bool dup = false;
+      for (auto& seen : orgs) if (seen.id == org.id) dup = true;
+      if (dup) continue;
+      org.name = item.getStr("name");
+      org.code = toLower(trim(item.getStr("code")));
+      org.ownerId = item.getStr("ownerId");
+      org.inviteOnly = item.getBool("inviteOnly");
+      org.created = item.getInt("created");
+      const Json* members = item.find("members");
+      if (members && members->type == Json::Arr) {
+        for (auto& m : members->arr) {
+          if (m.type != Json::Str || containsId(org.members, m.str))
+            continue;
+          const User* member = findUserLocked(m.str);
+          if (member && !member->bot) org.members.push_back(m.str);
+        }
+      }
+      if (org.code.empty()) org.code = randomHex(8);
+      orgs.push_back(org);
+    }
+  }
+  Org* def = nullptr;
+  for (auto& org : orgs)
+    if (org.id == kDefaultOrgId) def = &org;
+  if (!def) {
+    Org fresh;
+    fresh.id = kDefaultOrgId;
+    fresh.code = randomHex(8);
+    fresh.inviteOnly = false;
+    fresh.created = nowMs();
+    orgs.insert(orgs.begin(), fresh);
+    def = &orgs.front();
+  }
+  def->name = g_db.workspaceName;
+  def->members = allNonBotUserIdsLocked();
+  std::string ownerId = globalOwnerIdLocked();
+  if (!ownerId.empty()) def->ownerId = ownerId;
+  return orgs;
+}
+static void saveOrgsLocked(const std::vector<Org>& orgs) {
+  Json arr = Json::array();
+  for (auto& org : orgs) {
+    Json j = Json::object();
+    j.set("id", Json::string(org.id));
+    j.set("name", Json::string(org.name));
+    j.set("code", Json::string(org.code));
+    j.set("ownerId", Json::string(org.ownerId));
+    j.set("inviteOnly", Json::boolean(org.inviteOnly));
+    j.set("members", strListJson(org.members));
+    j.set("created", Json::number(static_cast<double>(org.created)));
+    arr.arr.push_back(j);
+  }
+  setKvExtraLocked("orgs", jsonStringify(arr));
+}
+// Makes the stored orgs match loadOrgsLocked (default org present,
+// synced). Returns true when the kv value changed. Does not save.
+static bool ensureOrgsLocked() {
+  std::string before = kvExtraLocked("orgs");
+  saveOrgsLocked(loadOrgsLocked());
+  return kvExtraLocked("orgs") != before;
+}
+static const Org* findOrgIn(const std::vector<Org>& orgs,
+                            const std::string& id) {
+  for (auto& org : orgs)
+    if (org.id == id) return &org;
+  return nullptr;
+}
+static bool orgHasMember(const Org& org, const std::string& userId) {
+  return org.ownerId == userId || containsId(org.members, userId);
+}
+static bool isOrgMemberLocked(const std::string& orgId,
+                              const std::string& userId) {
+  if (orgId.empty() || orgId == kDefaultOrgId) {
+    const User* user = findUserLocked(userId);
+    return user && !user->bot;
+  }
+  std::vector<Org> orgs = loadOrgsLocked();
+  const Org* org = findOrgIn(orgs, orgId);
+  return org && orgHasMember(*org, userId);
+}
+static std::map<std::string, std::string> loadChannelOrgsLocked() {
+  std::map<std::string, std::string> out;
+  Json parsed;
+  std::string raw = kvExtraLocked("channel_orgs");
+  JsonParser parser(raw);
+  if (parser.parse(parsed) && parsed.type == Json::Obj) {
+    for (auto& kv : parsed.obj)
+      if (kv.second.type == Json::Str && !kv.second.str.empty())
+        out[kv.first] = kv.second.str;
+  }
+  return out;
+}
+static void saveChannelOrgsLocked(
+    const std::map<std::string, std::string>& map) {
+  Json obj = Json::object();
+  for (auto& kv : map) obj.set(kv.first, Json::string(kv.second));
+  setKvExtraLocked("channel_orgs", jsonStringify(obj));
+}
+// Org a channel belongs to. No mapping, or a mapping to an org that
+// no longer exists, means the default org.
+static std::string channelOrgIdLocked(const std::string& channelId) {
+  if (channelId.empty()) return kDefaultOrgId;
+  std::map<std::string, std::string> map = loadChannelOrgsLocked();
+  auto it = map.find(channelId);
+  if (it == map.end() || it->second == kDefaultOrgId)
+    return kDefaultOrgId;
+  std::vector<Org> orgs = loadOrgsLocked();
+  return findOrgIn(orgs, it->second) ? it->second
+                                     : std::string(kDefaultOrgId);
+}
+static bool addOrgMemberLocked(const std::string& orgId,
+                               const std::string& userId) {
+  if (userId.empty()) return false;
+  if (orgId.empty() || orgId == kDefaultOrgId) return true;
+  std::vector<Org> orgs = loadOrgsLocked();
+  for (auto& org : orgs) {
+    if (org.id != orgId) continue;
+    if (!containsId(org.members, userId)) org.members.push_back(userId);
+    saveOrgsLocked(orgs);
+    return true;
+  }
+  return false;
+}
+// Drops a user from every channel member list in one org. Does not
+// save the database.
+static void stripOrgChannelMembersLocked(const std::string& orgId,
+                                         const std::string& userId) {
+  std::map<std::string, std::string> map = loadChannelOrgsLocked();
+  for (auto& channel : g_db.channels) {
+    auto it = map.find(channel.id);
+    if (it == map.end() || it->second != orgId) continue;
+    channel.members.erase(
+        std::remove(channel.members.begin(), channel.members.end(),
+                    userId),
+        channel.members.end());
+  }
+}
+static bool shareOrgLocked(const std::string& a, const std::string& b) {
+  if (a == b) return true;
+  for (auto& org : loadOrgsLocked())
+    if (orgHasMember(org, a) && orgHasMember(org, b)) return true;
+  return false;
+}
+// Full org for a member (code and member list included), or the
+// public open-org shape (no code, no members) when full is false.
+static Json orgJsonLocked(const Org& org, const User& user, bool full) {
+  Json j = Json::object();
+  j.set("id", Json::string(org.id));
+  j.set("name", Json::string(org.name));
+  if (full) {
+    j.set("code", Json::string(org.code));
+    j.set("ownerId", Json::string(org.ownerId));
+  }
+  j.set("inviteOnly", Json::boolean(full ? org.inviteOnly : false));
+  if (full) j.set("members", strListJson(org.members));
+  j.set("memberCount",
+        Json::number(static_cast<double>(org.members.size())));
+  j.set("joined", Json::boolean(full));
+  if (full) {
+    j.set("isOwner", Json::boolean(org.ownerId == user.id));
+    j.set("default", Json::boolean(org.id == kDefaultOrgId));
+    j.set("created", Json::number(static_cast<double>(org.created)));
+  }
+  return j;
+}
+
 // Rate limiting and account lockout.
 struct RateState {
   std::deque<long long> hits;
@@ -810,12 +1025,30 @@ static bool isGuestLocked(const std::string& userId) {
   return u && u->role == "guest";
 }
 static bool isChannelMemberLocked(const Channel& c, const std::string& userId) {
+  // A channel in a non-default org also needs org membership, even
+  // for admins and even when the channel itself is public.
+  std::string orgId = channelOrgIdLocked(c.id);
+  if (orgId != kDefaultOrgId && !isOrgMemberLocked(orgId, userId))
+    return false;
   // Guests only count as members when they are on the explicit list.
   if (!c.membersSet && !c.isPrivate && !isGuestLocked(userId))
     return true;  // old/seeded public channel
   return containsId(c.members, userId);
 }
 static std::vector<std::string> effectiveMembersLocked(const Channel& c) {
+  std::string orgId = channelOrgIdLocked(c.id);
+  if (orgId != kDefaultOrgId) {
+    std::vector<Org> orgs = loadOrgsLocked();
+    const Org* org = findOrgIn(orgs, orgId);
+    if (!org) return {};
+    // A public org channel belongs to the whole org.
+    if (!c.isPrivate) return org->members;
+    std::vector<std::string> out;
+    for (auto& id : c.members)
+      if (orgHasMember(*org, id) && !containsId(out, id))
+        out.push_back(id);
+    return out;
+  }
   if (!c.membersSet && !c.isPrivate) {
     std::vector<std::string> out;
     for (auto& u : g_db.users)
@@ -834,6 +1067,12 @@ static void materializeMembersLocked(Channel& c) {
   c.membersSet = true;
 }
 static bool canSeeChannelLocked(const User& user, const Channel& c) {
+  // Non-default org channels are invisible outside the org, public
+  // or not, admin or not. Guests also need the explicit channel
+  // member list on top of org membership.
+  std::string orgId = channelOrgIdLocked(c.id);
+  if (orgId != kDefaultOrgId && !isOrgMemberLocked(orgId, user.id))
+    return false;
   if (user.role == "guest") return isChannelMemberLocked(c, user.id);
   return !c.isPrivate || isChannelMemberLocked(c, user.id);
 }
@@ -845,7 +1084,12 @@ static bool canAccessRoomLocked(const User& user, const std::string& room) {
     if (parts.size() != 2) return false;
     bool mine = parts[0] == user.id || parts[1] == user.id;
     std::string other = parts[0] == user.id ? parts[1] : parts[0];
-    return mine && findUserLocked(other) != nullptr;
+    const User* otherUser = findUserLocked(other);
+    if (!mine || !otherUser) return false;
+    // DM participants must share an org. The bot is in no org, so
+    // the welcome DM with it stays open.
+    if (user.bot || otherUser->bot) return true;
+    return shareOrgLocked(user.id, other);
   }
   const Channel* c = findChannelLocked(room);
   return c && canSeeChannelLocked(user, *c);
@@ -1081,6 +1325,10 @@ static bool extraForgedKind(const std::string& kind) {
 // the channel creator joined to that room.
 static bool joinApproverLocked(const User& user, const std::string& room) {
   if (user.banned || user.role == "guest") return false;
+  // Org channels: approvers must be in the org, admins included.
+  std::string orgId = channelOrgIdLocked(room);
+  if (orgId != kDefaultOrgId && !isOrgMemberLocked(orgId, user.id))
+    return false;
   if (isAdminOrAbove(user)) return true;
   const Channel* channel = findChannelLocked(room);
   return channel &&
@@ -1266,6 +1514,12 @@ static bool canReadExtraLocked(const User& user, const Extra& extra) {
     return extraWorkspaceAdminReadKind(extra.kind)
         ? isAdminOrAbove(user) : true;
   if (scope == 2) {
+    // Nothing channel scoped leaks outside the channel org.
+    std::string orgId = channelOrgIdLocked(extra.room);
+    if (orgId != kDefaultOrgId &&
+        !isOrgMemberLocked(orgId, user.id) &&
+        !(extra.kind == "join_request" && extra.ownerId == user.id))
+      return false;
     if (extra.kind == "join_request")
       return extra.ownerId == user.id ||
              joinApproverLocked(user, extra.room);
@@ -1337,6 +1591,10 @@ static bool canCreateExtraLocked(const User& user, const std::string& kind,
     error = "Channel not found.";
     return false;
   }
+  // Org channels are invisible outside the org, join requests too.
+  std::string orgId = channelOrgIdLocked(room);
+  if (orgId != kDefaultOrgId && !isOrgMemberLocked(orgId, user.id))
+    return false;
   if (kind == "join_request") return true;  // even private, not a member
   if (extraRestrictedChannelKind(kind)) {
     if (user.role != "guest" &&
@@ -1371,6 +1629,11 @@ static bool canModifyExtraLocked(const User& user, const Extra& extra,
     return extra.ownerId == user.id || isAdminOrAbove(user);
   }
   if (scope == 2) {
+    std::string orgId = channelOrgIdLocked(extra.room);
+    if (orgId != kDefaultOrgId &&
+        !isOrgMemberLocked(orgId, user.id) &&
+        !(extra.kind == "join_request" && extra.ownerId == user.id))
+      return false;
     if (extra.kind == "join_request")
       return extra.ownerId == user.id ||
              joinApproverLocked(user, extra.room);
@@ -2012,6 +2275,7 @@ static std::string dmRoomId(const std::string& a, const std::string& b) {
 static Json channelJsonLocked(const Channel& c, const User& user) {
   Json j = Json::object();
   j.set("id", Json::string(c.id)); j.set("name", Json::string(c.name));
+  j.set("orgId", Json::string(channelOrgIdLocked(c.id)));
   j.set("topic", Json::string(c.topic)); j.set("createdBy", Json::string(c.createdBy));
   j.set("created", Json::number(static_cast<double>(c.created)));
   j.set("private", Json::boolean(c.isPrivate));
@@ -2075,9 +2339,15 @@ static Json workspaceJsonLocked() {
   return j;
 }
 static Json stateForLocked(const User& user) {
+  ensureOrgsLocked();
   auto online = onlineUsers();
   Json root = Json::object();
   root.set("me", publicUserLocked(user, online, user.id));
+  Json orgs = Json::array();
+  for (auto& org : loadOrgsLocked())
+    if (orgHasMember(org, user.id))
+      orgs.arr.push_back(orgJsonLocked(org, user, true));
+  root.set("orgs", orgs);
   Json users = Json::array();
   for (auto& u : g_db.users) users.arr.push_back(publicUserLocked(u, online, user.id));
   root.set("users", users);
@@ -2726,9 +2996,13 @@ static void broadcastToRoom(const std::string& event, const Json& data,
   {
     std::lock_guard<std::mutex> lock(g_dbMutex);
     const Channel* c = findChannelLocked(room);
-    if (c && c->isPrivate) {
+    if (c && (c->isPrivate ||
+              channelOrgIdLocked(c->id) != kDefaultOrgId)) {
+      // Private and org channels only broadcast to people who can
+      // see the channel.
       restricted = true;
-      members = effectiveMembersLocked(*c);
+      for (auto& u : g_db.users)
+        if (!u.bot && canSeeChannelLocked(u, *c)) members.push_back(u.id);
     } else if (c) {
       // Public rooms go to everyone except guests who are not members.
       std::vector<std::string> effective = effectiveMembersLocked(*c);
@@ -4171,8 +4445,9 @@ static const char* inviteSignupError(const std::string& code) {
 // Caller holds g_dbMutex. With HACKO_INVITE_ONLY=1, signup after the
 // first account needs a live channel invite code (inviteCode /
 // invite / code) or an unused external invite token. Consumes the
-// invite and joins its channel when userId is given. The first real
-// account (owner bootstrap) is always allowed.
+// invite and joins its org and channel when userId is given. An org
+// join code (the /join/<code> link) also works here and joins that
+// org. The first real account (owner bootstrap) is always allowed.
 static bool signupInviteOkLocked(const std::string& code,
                                  const std::string& userId,
                                  bool consume) {
@@ -4180,6 +4455,7 @@ static bool signupInviteOkLocked(const std::string& code,
   for (auto& u : g_db.users) if (!u.bot) anyReal = true;
   if (!anyReal) return true;
   if (code.empty() || code.size() > 200) return false;
+  ensureOrgsLocked();
   for (auto& invite : g_db.invites) {
     if (!constantTimeEqual(invite.code, code)) continue;
     if (invite.expiresAt > 0 && invite.expiresAt <= nowMs()) return false;
@@ -4187,6 +4463,10 @@ static bool signupInviteOkLocked(const std::string& code,
     if (consume) {
       invite.uses++;
       if (!userId.empty()) {
+        std::string orgId = !invite.orgId.empty()
+            ? invite.orgId
+            : channelOrgIdLocked(invite.channelId);
+        addOrgMemberLocked(orgId, userId);
         Channel* channel = findChannelMutLocked(invite.channelId);
         if (channel) {
           materializeMembersLocked(*channel);
@@ -4228,6 +4508,10 @@ static bool signupInviteOkLocked(const std::string& code,
       extra.dataJson = jsonStringify(data);
       extra.updated = nowMs();
       if (!userId.empty()) {
+        std::string orgId = !data.getStr("orgId").empty()
+            ? data.getStr("orgId")
+            : channelOrgIdLocked(extra.room);
+        addOrgMemberLocked(orgId, userId);
         Channel* channel = findChannelMutLocked(extra.room);
         if (channel) {
           materializeMembersLocked(*channel);
@@ -4236,6 +4520,15 @@ static bool signupInviteOkLocked(const std::string& code,
         }
       }
     }
+    return true;
+  }
+  // Org join code: joins that org, no channel, no use limit.
+  std::string orgCode = toLower(trim(code));
+  for (auto& org : loadOrgsLocked()) {
+    if (org.code.empty() || !constantTimeEqual(org.code, orgCode))
+      continue;
+    if (consume && !userId.empty())
+      addOrgMemberLocked(org.id, userId);
     return true;
   }
   return false;
@@ -4267,7 +4560,9 @@ static Response handleSignup(const Request& req) {
     std::lock_guard<std::mutex> lock(g_dbMutex);
     if (!userIdByUsernameIndexLocked(username).empty())
       return errorResponse(409, "That username is taken.");
-    if (inviteOnlySignup() &&
+    // Open by default. A supplied invite or org code is still
+    // checked and consumed, so join links work either way.
+    if ((inviteOnlySignup() || !inviteCode.empty()) &&
         !signupInviteOkLocked(inviteCode, "", false))
       return errorResponse(403, inviteSignupError(inviteCode));
     AuthPolicy policy = loadAuthPolicyLocked();
@@ -4295,10 +4590,11 @@ static Response handleSignup(const Request& req) {
     user.role = anyReal ? "member" : "owner";
     syncAdminFlag(user);
     user.lastSeen = nowMs();
-    if (inviteOnlySignup() &&
+    if ((inviteOnlySignup() || !inviteCode.empty()) &&
         !signupInviteOkLocked(inviteCode, user.id, true))
       return errorResponse(403, inviteSignupError(inviteCode));
     g_db.users.push_back(user);
+    ensureOrgsLocked();
     if (!g_db.workspaceWelcome.empty()) {
       std::string dm = dmRoomId("u_hacko", user.id);
       botMessageLocked(dm, g_db.workspaceWelcome);
@@ -5668,7 +5964,8 @@ static bool oauthFormAuthenticate(
         status = 409;
         return false;
       }
-      if (inviteOnlySignup() &&
+      if ((inviteOnlySignup() ||
+           !trim(oauthFormValue(form, "inviteCode")).empty()) &&
           !signupInviteOkLocked(
               trim(oauthFormValue(form, "inviteCode")), fresh.id, true)) {
         error = inviteSignupError(
@@ -5682,6 +5979,7 @@ static bool oauthFormAuthenticate(
       fresh.role = anyReal ? "member" : "owner";
       syncAdminFlag(fresh);
       g_db.users.push_back(fresh);
+      ensureOrgsLocked();
       if (!g_db.workspaceWelcome.empty())
         botMessageLocked(dmRoomId("u_hacko", fresh.id),
                          g_db.workspaceWelcome);
@@ -7190,6 +7488,7 @@ static Response handleOidcPublic(const Request& req) {
         fresh.role = anyReal ? "member" : "owner";
         syncAdminFlag(fresh);
         g_db.users.push_back(fresh);
+        ensureOrgsLocked();
         user = &g_db.users.back();
         createdUser = true;
         joined.set("user", publicUserLocked(*user, onlineUsers()));
@@ -9019,6 +9318,8 @@ static Json inviteJson(const Invite& i) {
   Json j = Json::object();
   j.set("code", Json::string(i.code));
   j.set("channelId", Json::string(i.channelId));
+  j.set("orgId", Json::string(!i.orgId.empty()
+      ? i.orgId : channelOrgIdLocked(i.channelId)));
   j.set("createdBy", Json::string(i.createdBy));
   j.set("maxUses", Json::number(static_cast<double>(i.maxUses)));
   j.set("uses", Json::number(static_cast<double>(i.uses)));
@@ -13774,10 +14075,9 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     std::lock_guard<std::mutex> lock(g_dbMutex);
     Json list = Json::array();
     for (auto& c : g_db.channels) {
-      if (user.role == "guest") {
-        // Guests only see channels they are members of.
-        if (!canSeeChannelLocked(user, c)) continue;
-      } else if (c.isPrivate) continue;
+      // Browse is public channels the user can see: org channels
+      // only show inside their org, guests only their own.
+      if (c.isPrivate || !canSeeChannelLocked(user, c)) continue;
       list.arr.push_back(channelJsonLocked(c, user));
     }
     Json root = Json::object(); root.set("channels", list);
@@ -14344,12 +14644,264 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
         {"Content-Disposition", "attachment; filename=\"hacko-backup.db\""});
     return true;
   }
+  if (route == "/api/orgs" && method == "GET") {
+    std::lock_guard<std::mutex> lock(g_dbMutex);
+    if (ensureOrgsLocked()) saveDbLocked();
+    Json mine = Json::array();
+    Json open = Json::array();
+    for (auto& org : loadOrgsLocked()) {
+      if (orgHasMember(org, user.id))
+        mine.arr.push_back(orgJsonLocked(org, user, true));
+      else if (!org.inviteOnly && user.role != "guest")
+        open.arr.push_back(orgJsonLocked(org, user, false));
+    }
+    Json root = Json::object();
+    root.set("orgs", mine);
+    root.set("open", open);
+    out = jsonResponse(200, root);
+    return true;
+  }
+  if (route == "/api/orgs" && method == "POST") {
+    if (user.role == "guest")
+      return featErr(out, 403, "Guests cannot create orgs.");
+    if (!rateAllow("org-create:" + user.id, 30, 3600))
+      return featErr(out, 429, "Slow down a bit.");
+    if (!bodyFieldIs(body, "name", Json::Str) ||
+        !bodyFieldIs(body, "inviteOnly", Json::Bool))
+      return featErr(out, 400, "Org is not valid.");
+    std::string name = trim(body.getStr("name"));
+    if (!validOrgName(name))
+      return featErr(out, 400, "Org name must be 1 to 60 characters.");
+    Org created;
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      ensureOrgsLocked();
+      std::vector<Org> orgs = loadOrgsLocked();
+      created.id = makeId("org");
+      created.name = name;
+      created.ownerId = user.id;
+      created.inviteOnly = body.getBool("inviteOnly");
+      created.members.push_back(user.id);
+      created.created = nowMs();
+      do {
+        created.code = randomHex(8);
+      } while ([&] {
+        for (auto& org : orgs)
+          if (org.code == created.code) return true;
+        return false;
+      }());
+      orgs.push_back(created);
+      saveOrgsLocked(orgs);
+      saveDbLocked();
+    }
+    auditDetail("org_created", "ip=" + req.ip + " user=" +
+                user.username + " org=" + created.id);
+    Json root = Json::object();
+    root.set("org", orgJsonLocked(created, user, true));
+    out = jsonResponse(201, root);
+    return true;
+  }
+  if (route == "/api/orgs/join" && method == "POST") {
+    if (user.role == "guest")
+      return featErr(out, 403, "Guests cannot join orgs.");
+    if (!rateAllow("org-join:" + user.id, 30, 3600) ||
+        !rateAllow("org-join-ip:" + req.ip, 60, 3600))
+      return featErr(out, 429, "Slow down a bit.");
+    std::string orgId = trim(body.getStr("orgId", body.getStr("id")));
+    std::string code = toLower(trim(body.getStr("code")));
+    Org joined;
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      ensureOrgsLocked();
+      std::vector<Org> orgs = loadOrgsLocked();
+      Org* org = nullptr;
+      for (auto& candidate : orgs) {
+        if (!orgId.empty()) {
+          if (candidate.id == orgId) org = &candidate;
+        } else if (!code.empty() &&
+                   constantTimeEqual(candidate.code, code)) {
+          org = &candidate;
+        }
+      }
+      if (!org) return featErr(out, 404, "Org not found.");
+      if (!orgHasMember(*org, user.id)) {
+        bool codeOk = !code.empty() &&
+                      constantTimeEqual(org->code, code);
+        if (org->inviteOnly && !codeOk)
+          return featErr(out, 403,
+              "That org is invite only. Use its join code or link.");
+        org->members.push_back(user.id);
+        saveOrgsLocked(orgs);
+        saveDbLocked();
+      }
+      joined = *org;
+    }
+    auditDetail("org_joined", "ip=" + req.ip + " user=" +
+                user.username + " org=" + joined.id);
+    Json root = Json::object();
+    root.set("ok", Json::boolean(true));
+    root.set("org", orgJsonLocked(joined, user, true));
+    out = jsonResponse(200, root);
+    return true;
+  }
+  if (parts.size() >= 3 && parts[0] == "api" && parts[1] == "orgs") {
+    std::string orgId = parts[2];
+    std::string sub = parts.size() >= 4 ? parts[3] : "";
+    if (parts.size() > 4 || !validRoomId(orgId))
+      return featErr(out, 404, "Org not found.");
+    if (sub.empty() && method == "PATCH") {
+      if (!bodyFieldIs(body, "name", Json::Str) ||
+          !bodyFieldIs(body, "inviteOnly", Json::Bool))
+        return featErr(out, 400, "Org is not valid.");
+      std::string name = trim(body.getStr("name"));
+      if (body.find("name") && !validOrgName(name))
+        return featErr(out, 400,
+                       "Org name must be 1 to 60 characters.");
+      Org updated;
+      bool renamedDefault = false;
+      {
+        std::lock_guard<std::mutex> lock(g_dbMutex);
+        ensureOrgsLocked();
+        std::vector<Org> orgs = loadOrgsLocked();
+        Org* org = nullptr;
+        for (auto& candidate : orgs)
+          if (candidate.id == orgId) org = &candidate;
+        if (!org) return featErr(out, 404, "Org not found.");
+        const User* fresh = findUserLocked(user.id);
+        bool allowed = orgId == kDefaultOrgId
+            ? (fresh && isAdminOrAbove(*fresh))
+            : org->ownerId == user.id;
+        if (!allowed)
+          return featErr(out, 403, "Only the org owner can do that.");
+        if (body.find("name")) {
+          org->name = name;
+          if (orgId == kDefaultOrgId) {
+            g_db.workspaceName = name;
+            renamedDefault = true;
+          }
+        }
+        if (body.find("inviteOnly"))
+          org->inviteOnly = body.getBool("inviteOnly");
+        updated = *org;
+        saveOrgsLocked(orgs);
+        saveDbLocked();
+      }
+      auditDetail("org_updated", "ip=" + req.ip + " user=" +
+                  user.username + " org=" + orgId);
+      if (renamedDefault) {
+        Json data = Json::object();
+        std::lock_guard<std::mutex> lock(g_dbMutex);
+        data.set("workspace", workspaceJsonLocked());
+        broadcast("workspace_updated", data, nullptr);
+      }
+      Json root = Json::object();
+      root.set("org", orgJsonLocked(updated, user, true));
+      out = jsonResponse(200, root);
+      return true;
+    }
+    if (sub == "remove" && method == "POST") {
+      std::string targetId =
+          trim(body.getStr("userId", body.getStr("id")));
+      Org updated;
+      {
+        std::lock_guard<std::mutex> lock(g_dbMutex);
+        ensureOrgsLocked();
+        std::vector<Org> orgs = loadOrgsLocked();
+        Org* org = nullptr;
+        for (auto& candidate : orgs)
+          if (candidate.id == orgId) org = &candidate;
+        if (!org) return featErr(out, 404, "Org not found.");
+        if (orgId == kDefaultOrgId)
+          return featErr(out, 400,
+              "People cannot be removed from the default org.");
+        if (org->ownerId != user.id)
+          return featErr(out, 403, "Only the org owner can do that.");
+        if (targetId == org->ownerId)
+          return featErr(out, 400, "The org owner cannot be removed.");
+        if (!containsId(org->members, targetId))
+          return featErr(out, 404, "That user is not in the org.");
+        org->members.erase(
+            std::remove(org->members.begin(), org->members.end(),
+                        targetId),
+            org->members.end());
+        stripOrgChannelMembersLocked(orgId, targetId);
+        updated = *org;
+        saveOrgsLocked(orgs);
+        saveDbLocked();
+      }
+      auditDetail("org_member_removed", "ip=" + req.ip + " user=" +
+                  user.username + " org=" + orgId +
+                  " target=" + targetId);
+      Json root = Json::object();
+      root.set("ok", Json::boolean(true));
+      root.set("org", orgJsonLocked(updated, user, true));
+      out = jsonResponse(200, root);
+      return true;
+    }
+    if (sub == "leave" && method == "POST") {
+      {
+        std::lock_guard<std::mutex> lock(g_dbMutex);
+        ensureOrgsLocked();
+        std::vector<Org> orgs = loadOrgsLocked();
+        Org* org = nullptr;
+        for (auto& candidate : orgs)
+          if (candidate.id == orgId) org = &candidate;
+        if (!org) return featErr(out, 404, "Org not found.");
+        if (orgId == kDefaultOrgId)
+          return featErr(out, 400, "You cannot leave the default org.");
+        if (org->ownerId == user.id)
+          return featErr(out, 400, "The org owner cannot leave.");
+        if (!containsId(org->members, user.id))
+          return featErr(out, 400, "You are not in that org.");
+        org->members.erase(
+            std::remove(org->members.begin(), org->members.end(),
+                        user.id),
+            org->members.end());
+        stripOrgChannelMembersLocked(orgId, user.id);
+        saveOrgsLocked(orgs);
+        saveDbLocked();
+      }
+      auditDetail("org_left", "ip=" + req.ip + " user=" +
+                  user.username + " org=" + orgId);
+      Json root = Json::object();
+      root.set("ok", Json::boolean(true));
+      root.set("orgId", Json::string(orgId));
+      out = jsonResponse(200, root);
+      return true;
+    }
+    if (sub == "members" && method == "GET") {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      ensureOrgsLocked();
+      std::vector<Org> orgs = loadOrgsLocked();
+      const Org* org = findOrgIn(orgs, orgId);
+      if (!org) return featErr(out, 404, "Org not found.");
+      if (!orgHasMember(*org, user.id))
+        return featErr(out, 403, "Only org members can see that.");
+      auto online = onlineUsers();
+      Json members = Json::array();
+      for (auto& id : org->members) {
+        const User* member = findUserLocked(id);
+        if (!member) continue;
+        Json j = publicUserLocked(*member, online);
+        j.set("isOwner", Json::boolean(org->ownerId == id));
+        members.arr.push_back(j);
+      }
+      Json root = Json::object();
+      root.set("orgId", Json::string(orgId));
+      root.set("ownerId", Json::string(org->ownerId));
+      root.set("members", members);
+      out = jsonResponse(200, root);
+      return true;
+    }
+    return featErr(out, 404, "Org not found.");
+  }
   if (route == "/api/invites" && method == "POST") {
     if (!rateAllow("invite:" + user.id, 60, 3600))
       return featErr(out, 429, "Slow down a bit.");
     if (user.role == "guest")
       return featErr(out, 403, "Guests cannot create invites.");
     std::string channelId = body.getStr("channelId");
+    std::string orgId = trim(body.getStr("orgId"));
     long long maxUses = body.getInt("maxUses");
     double expiresHours = 0;
     const Json* field = body.find("expiresHours");
@@ -14367,19 +14919,38 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     Invite invite;
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
+      ensureOrgsLocked();
       if (!channelId.empty()) {
         const Channel* channel = findChannelLocked(channelId);
         if (!channel) return featErr(out, 404, "Channel not found.");
+        std::string channelOrg = channelOrgIdLocked(channelId);
+        if (!orgId.empty() && orgId != channelOrg)
+          return featErr(out, 400,
+              "That channel is not in that org.");
+        orgId = channelOrg;
+        if (orgId != kDefaultOrgId &&
+            !isOrgMemberLocked(orgId, user.id))
+          return featErr(out, 403, "Only org members can do that.");
         if (!isModOrAbove(user) && channel->createdBy != user.id)
           return featErr(out, 403,
               "Only a mod, admin or the channel creator can create "
               "invite links.");
+      } else if (!orgId.empty() && orgId != kDefaultOrgId) {
+        // Org invite: any org member can share one, they already
+        // hold the org join code.
+        std::vector<Org> orgs = loadOrgsLocked();
+        if (!findOrgIn(orgs, orgId))
+          return featErr(out, 404, "Org not found.");
+        if (!isOrgMemberLocked(orgId, user.id))
+          return featErr(out, 403, "Only org members can do that.");
       } else if (!isModOrAbove(user)) {
         return featErr(out, 403,
             "Only a mod or admin can create workspace invites.");
       }
+      if (orgId.empty()) orgId = kDefaultOrgId;
       invite.code = randomHex(16);
       invite.channelId = channelId;
+      invite.orgId = orgId;
       invite.createdBy = user.id;
       invite.maxUses = maxUses;
       invite.uses = 0;
@@ -14431,6 +15002,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       Response res;
       {
         std::lock_guard<std::mutex> lock(g_dbMutex);
+        ensureOrgsLocked();
         Invite* invite = nullptr;
         for (auto& i : g_db.invites) if (i.code == code) invite = &i;
         if (!invite) return featErr(out, 404, "Invite not found.");
@@ -14438,9 +15010,17 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
             ? nullptr : findChannelMutLocked(invite->channelId);
         if (!invite->channelId.empty() && !channel)
           return featErr(out, 404, "Channel not found.");
+        std::string orgId = !invite->orgId.empty()
+            ? invite->orgId
+            : channelOrgIdLocked(invite->channelId);
+        if (orgId != kDefaultOrgId && user.role == "guest")
+          return featErr(out, 403, "Guests cannot join orgs.");
         bool alreadyUsed = false;
         if (channel) {
           alreadyUsed = containsId(channel->members, user.id);
+        } else if (orgId != kDefaultOrgId &&
+                   isOrgMemberLocked(orgId, user.id)) {
+          alreadyUsed = true;
         } else {
           for (auto& extra : g_db.extras)
             if (extra.kind == "invite_use" &&
@@ -14453,6 +15033,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
           if (invite->maxUses > 0 && invite->uses >= invite->maxUses)
             return featErr(out, 403, "That invite has been used up.");
           invite->uses++;
+          addOrgMemberLocked(orgId, user.id);
           if (channel) {
             materializeMembersLocked(*channel);
             if (!containsId(channel->members, user.id)) {
@@ -14473,6 +15054,10 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
             used.created = used.updated = nowMs();
             g_db.extras.push_back(used);
           }
+        } else {
+          // Already in the channel or org: still make sure the org
+          // membership is there, without spending another use.
+          addOrgMemberLocked(orgId, user.id);
         }
         if (channel) updated = *channel;
         saveDbLocked();
@@ -14482,6 +15067,9 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
           root.set("channel", channelJsonLocked(*channel, user));
         else
           root.set("channel", Json());
+        std::vector<Org> orgs = loadOrgsLocked();
+        const Org* org = findOrgIn(orgs, orgId);
+        root.set("org", org ? orgJsonLocked(*org, user, true) : Json());
         res = jsonResponse(200, root);
       }
       if (hasWelcome) {
@@ -14554,6 +15142,8 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       audit(flag->b ? "invite_only_on" : "invite_only_off", req.ip,
             user.username);
     }
+    // Default org name follows the workspace name.
+    ensureOrgsLocked();
     Json root = Json::object();
     root.set("workspace", workspaceJsonLocked());
     saveDbLocked();
@@ -15114,6 +15704,21 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
                             365LL * 24 * 3600 * 1000))));
       }
       if (kind == "external_invite") {
+        ensureOrgsLocked();
+        std::string orgId = trim(data.getStr("orgId"));
+        std::string roomOrg = channelOrgIdLocked(room);
+        if (!orgId.empty() && !room.empty() && orgId != roomOrg)
+          return featErr(out, 400, "That channel is not in that org.");
+        if (orgId.empty()) orgId = roomOrg;
+        if (orgId != kDefaultOrgId) {
+          std::vector<Org> orgs = loadOrgsLocked();
+          if (!findOrgIn(orgs, orgId))
+            return featErr(out, 404, "Org not found.");
+          if (user.role == "guest" ||
+              !isOrgMemberLocked(orgId, user.id))
+            return featErr(out, 403, "Only org members can do that.");
+        }
+        data.set("orgId", Json::string(orgId));
         data.set("status", Json::string("pending"));
         long long expiresAt = data.getInt("expiresAt");
         if (expiresAt <= 0 && data.getInt("expiresHours") > 0)
@@ -15337,6 +15942,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     std::string room;
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
+      ensureOrgsLocked();
       Extra* invite = nullptr;
       Json inviteData;
       for (auto& extra : g_db.extras) {
@@ -15370,6 +15976,12 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
           (!alreadyUsed && uses >= maxUses) ||
           (!alreadyUsed && expiresAt > 0 && expiresAt <= nowMs()))
         return featErr(out, 404, "Invite not found.");
+      std::string orgId = !inviteData.getStr("orgId").empty()
+          ? inviteData.getStr("orgId")
+          : channelOrgIdLocked(invite->room);
+      if (orgId != kDefaultOrgId && user.role == "guest")
+        return featErr(out, 403, "Guests cannot join orgs.");
+      addOrgMemberLocked(orgId, user.id);
       materializeMembersLocked(*channel);
       if (!containsId(channel->members, user.id))
         channel->members.push_back(user.id);
@@ -16248,8 +16860,11 @@ static Response handleApi(const Request& req) {
       return errorResponse(400, "Channel name is not valid.");
     if (topic.size() > 120 || hasControl(topic, false) || !validUtf8(topic))
       return errorResponse(400, "Channel topic is not valid.");
-    if (!bodyFieldIs(body, "private", Json::Bool))
+    if (!bodyFieldIs(body, "private", Json::Bool) ||
+        !bodyFieldIs(body, "orgId", Json::Str))
       return errorResponse(400, "Channel is not valid.");
+    std::string orgId = trim(body.getStr("orgId"));
+    if (orgId.empty()) orgId = kDefaultOrgId;
     std::vector<std::string> memberIds;
     const Json* ids = body.find("memberIds");
     if (!ids) ids = body.find("members");
@@ -16281,14 +16896,28 @@ static Response handleApi(const Request& req) {
     Response res;
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
+      ensureOrgsLocked();
+      std::vector<Org> orgs = loadOrgsLocked();
+      const Org* org = findOrgIn(orgs, orgId);
+      if (!org) return errorResponse(404, "Org not found.");
+      if (!orgHasMember(*org, user.id))
+        return errorResponse(403, "Join the org before creating a channel in it.");
       for (auto& c : g_db.channels)
         if (c.name == name) return errorResponse(409, "That channel already exists.");
       for (auto& id : memberIds) {
         const User* member = findUserLocked(id);
         if (!member || member->bot) return errorResponse(400, "Members are not valid.");
+        if (orgId != kDefaultOrgId && !orgHasMember(*org, id))
+          return errorResponse(403, "Channel members must be in the org.");
         if (!containsId(channel.members, id)) channel.members.push_back(id);
       }
       g_db.channels.push_back(channel);
+      if (orgId != kDefaultOrgId) {
+        std::map<std::string, std::string> map =
+            loadChannelOrgsLocked();
+        map[channel.id] = orgId;
+        saveChannelOrgsLocked(map);
+      }
       saveDbLocked();
       Json cj = channelJsonLocked(g_db.channels.back(), user);
       eventData.set("channel", cj);
@@ -16319,6 +16948,10 @@ static Response handleApi(const Request& req) {
         std::lock_guard<std::mutex> lock(g_dbMutex);
         Channel* channel = findChannelMutLocked(channelId);
         if (!channel) return errorResponse(404, "Channel not found.");
+        std::string orgId = channelOrgIdLocked(channelId);
+        if (orgId != kDefaultOrgId &&
+            !isOrgMemberLocked(orgId, user.id))
+          return errorResponse(403, "Only org members can do that.");
         if (channel->createdBy != user.id && !isModOrAbove(user))
           return errorResponse(403, "Only the channel creator or an admin can do that.");
         Channel next = *channel;
@@ -16390,6 +17023,10 @@ static Response handleApi(const Request& req) {
         std::lock_guard<std::mutex> lock(g_dbMutex);
         Channel* channel = findChannelMutLocked(channelId);
         if (!channel) return errorResponse(404, "Channel not found.");
+        std::string orgId = channelOrgIdLocked(channelId);
+        if (orgId != kDefaultOrgId &&
+            !isOrgMemberLocked(orgId, user.id))
+          return errorResponse(403, "Join the org before joining that channel.");
         if (user.role == "guest" &&
             !isChannelMemberLocked(*channel, user.id))
           return errorResponse(403, "Guests can only use channels they are in.");
@@ -16462,6 +17099,10 @@ static Response handleApi(const Request& req) {
         if (!channel) return errorResponse(404, "Channel not found.");
         if (user.role == "guest")
           return errorResponse(403, "Guests cannot invite people.");
+        std::string orgId = channelOrgIdLocked(channelId);
+        if (orgId != kDefaultOrgId &&
+            !isOrgMemberLocked(orgId, user.id))
+          return errorResponse(403, "Only org members can do that.");
         if (channel->isPrivate && !isModOrAbove(user) &&
             channel->createdBy != user.id)
           return errorResponse(403,
@@ -16477,6 +17118,10 @@ static Response handleApi(const Request& req) {
         if (!found || found->bot) return errorResponse(400, "User not found.");
         if (found->banned)
           return errorResponse(403, "That user is banned.");
+        if (orgId != kDefaultOrgId &&
+            !isOrgMemberLocked(orgId, found->id))
+          return errorResponse(403,
+              "That user is not in the org yet.");
         target = *found;
         materializeMembersLocked(*channel);
         if (!containsId(channel->members, target.id))
@@ -16520,7 +17165,10 @@ static Response handleApi(const Request& req) {
       std::lock_guard<std::mutex> lock(g_dbMutex);
       const Channel* channel = findChannelLocked(channelId);
       if (!channel) return errorResponse(404, "Channel not found.");
+      std::string orgId = channelOrgIdLocked(channelId);
       if (user.role == "guest" ||
+          (orgId != kDefaultOrgId &&
+           !isOrgMemberLocked(orgId, user.id)) ||
           (!isModOrAbove(user) && channel->createdBy != user.id))
         return errorResponse(403,
             "Only a mod, admin or the channel creator can see webhooks.");
@@ -16555,7 +17203,10 @@ static Response handleApi(const Request& req) {
         std::lock_guard<std::mutex> lock(g_dbMutex);
         const Channel* channel = findChannelLocked(channelId);
         if (!channel) return errorResponse(404, "Channel not found.");
+        std::string orgId = channelOrgIdLocked(channelId);
         if (user.role == "guest" ||
+            (orgId != kDefaultOrgId &&
+             !isOrgMemberLocked(orgId, user.id)) ||
             (!isModOrAbove(user) && channel->createdBy != user.id))
           return errorResponse(403,
               "Only a mod, admin or the channel creator can add "
@@ -16587,7 +17238,10 @@ static Response handleApi(const Request& req) {
                              [&](const Webhook& w) { return w.id == webhookId; });
       if (it == g_db.webhooks.end()) return errorResponse(404, "Webhook not found.");
       const Channel* hookChannel = findChannelLocked(it->channelId);
+      std::string orgId = channelOrgIdLocked(it->channelId);
       if (user.role == "guest" ||
+          (orgId != kDefaultOrgId &&
+           !isOrgMemberLocked(orgId, user.id)) ||
           (!isModOrAbove(user) &&
            !(hookChannel && hookChannel->createdBy == user.id)))
         return errorResponse(403,
@@ -17548,10 +18202,14 @@ static Response handleStatic(const Request& req) {
       {"/js/sql.js", {"js/sql.js", "text/javascript; charset=utf-8"}},
       {"/css/sql.css", {"css/sql.css", "text/css; charset=utf-8"}}};
   auto it = files.find(req.path);
-  // Invite links are /invite/<code>: serve the app so the signup form
-  // can read the code from the URL. Logged in, the app joins instead.
-  if (it == files.end() && req.path.rfind("/invite/", 0) == 0) {
-    std::string code = req.path.substr(8);
+  // Invite links are /invite/<code> and org join links are
+  // /join/<code>: serve the app so the signup form can read the
+  // code from the URL. Logged in, the app joins instead.
+  if (it == files.end() &&
+      (req.path.rfind("/invite/", 0) == 0 ||
+       req.path.rfind("/join/", 0) == 0)) {
+    std::string code = req.path.substr(
+        req.path.rfind("/invite/", 0) == 0 ? 8 : 6);
     if (!code.empty() && code.back() == '/') code.pop_back();
     bool codeOk = code.size() >= 8 && code.size() <= 200;
     for (char c : code) {
@@ -17930,6 +18588,7 @@ int main(int argc, char** argv) {
   loadAuditLog();
   {
     std::lock_guard<std::mutex> lock(g_dbMutex);
+    if (ensureOrgsLocked()) saveDbLocked();
     if (!oauthEnsureProviderLocked()) {
       std::cerr << "[hacko] could not set up built-in SSO.\n";
       return 1;

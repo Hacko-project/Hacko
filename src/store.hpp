@@ -139,6 +139,11 @@ struct RoomPref {
 struct ThreadFollow { std::string userId, messageId; };
 struct Invite {
   std::string code, channelId, createdBy;
+  // Org the invite joins the user to. Empty means derive it from the
+  // channel mapping, or the default org for a workspace invite. Org
+  // only invites (no channel) persist this in the workspace_invite
+  // extra data below.
+  std::string orgId;
   long long maxUses = 0, uses = 0, expiresAt = 0, created = 0;
 };
 struct SlashCommand {
@@ -1267,6 +1272,7 @@ static bool saveDbLocked() {
     if (!i.channelId.empty()) continue;
     Json data = Json::object();
     data.set("code", Json::string(i.code));
+    data.set("orgId", Json::string(i.orgId));
     data.set("maxUses", Json::number(static_cast<double>(i.maxUses)));
     data.set("uses", Json::number(static_cast<double>(i.uses)));
     data.set("expiresAt", Json::number(static_cast<double>(i.expiresAt)));
@@ -1673,6 +1679,7 @@ static bool loadFromSql() {
           Invite invite;
           invite.code = data.getStr("code", e.targetId);
           invite.channelId = "";
+          invite.orgId = data.getStr("orgId");
           invite.createdBy = e.ownerId;
           invite.maxUses = data.getInt("maxUses");
           invite.uses = data.getInt("uses");

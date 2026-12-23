@@ -79,7 +79,7 @@
 
   // Heavy app files load after login, in the old script order.
   // Bump the version with the links in index.html and sw.js.
-  var ASSET_V = '5';
+  var ASSET_V = '6';
   var HEAVY = ['render', 'messages', 'composer', 'modals', 'search',
     'panels', 'settings', 'call', 'slack', 'memory'];
   var heavyPromise = null;
@@ -123,14 +123,22 @@
     $('app').classList.remove('hidden');
     H.renderProfile();
     H.renderSidebar();
+    var orgId = H.currentOrgId();
+    var inOrg = function (c) {
+      return (c.orgId || 'org_default') === orgId;
+    };
     var general = state.channels.find(function (c) {
-      return c.name === 'general' && H.isJoined(c);
-    }) || state.channels.find(function (c) { return H.isJoined(c) && !c.archived; }) ||
-      state.channels.find(function (c) { return H.isJoined(c); });
+      return c.name === 'general' && H.isJoined(c) && inOrg(c);
+    }) || state.channels.find(function (c) {
+      return H.isJoined(c) && !c.archived && inOrg(c);
+    }) || state.channels.find(function (c) {
+      return H.isJoined(c) && inOrg(c);
+    });
     if (general) H.openRoom(general.id, 'channel');
     else H.renderHeader();
     H.connectEvents();
     if (H.onShowApp) H.onShowApp();
+    H.maybeJoinOrgFromUrl();
   };
   H.showAuth = function () {
     $('app').classList.add('hidden');
@@ -178,6 +186,398 @@
       return new URLSearchParams(location.search).get('invite') || '';
     } catch (e) { return ''; }
   };
+
+  // ---- Orgs ----
+  // Org buttons go in the rail, built here so index.html stays as is.
+  // Plain black, white and grey through the rail-btn class.
+  H.switchOrg = function (id) {
+    H.setCurrentOrg(id);
+    H.renderOrgs();
+    H.renderSidebar();
+    var channel = state.channels.find(function (c) {
+      return (c.orgId || 'org_default') === id && H.isJoined(c) &&
+        !c.archived;
+    }) || state.channels.find(function (c) {
+      return (c.orgId || 'org_default') === id && H.isJoined(c);
+    });
+    if (channel) H.openRoom(channel.id, 'channel');
+    else {
+      state.room = null;
+      state.roomKind = 'channel';
+      H.renderHeader();
+      var box = $('messages');
+      if (box) {
+        box.innerHTML = H.emptyHtml
+          ? H.emptyHtml('No channels yet', 'Create a channel in this org.')
+          : '';
+      }
+    }
+    H.closeSidebarMobile();
+  };
+  H.renderOrgs = function () {
+    var rail = document.querySelector('.rail');
+    if (!rail || !state.me) return;
+    var old = $('org-rail');
+    if (old) old.remove();
+    var wrap = document.createElement('div');
+    wrap.id = 'org-rail';
+    wrap.style.display = 'contents';
+    (state.orgs || []).forEach(function (org) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rail-btn' +
+        (H.currentOrgId() === org.id ? ' active' : '');
+      btn.textContent = String(org.name || '?').trim().charAt(0)
+        .toUpperCase() || '?';
+      btn.title = org.name;
+      btn.setAttribute('aria-label', org.name);
+      btn.dataset.orgId = org.id;
+      btn.onclick = function () { H.switchOrg(org.id); };
+      btn.ondblclick = function () { H.openOrgs(org.id); };
+      wrap.appendChild(btn);
+    });
+    var add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'rail-btn';
+    add.id = 'org-add-btn';
+    add.textContent = '+';
+    add.title = 'Orgs';
+    add.setAttribute('aria-label', 'Orgs');
+    add.onclick = function () { H.openOrgs(); };
+    wrap.appendChild(add);
+    var workspace = rail.querySelector('.rail-workspace');
+    if (workspace && workspace.nextSibling) {
+      rail.insertBefore(wrap, workspace.nextSibling);
+    } else {
+      rail.insertBefore(wrap, rail.firstChild);
+    }
+  };
+
+  var orgModalSelected = null;
+  function orgError(err) {
+    var el = $('org-error');
+    if (el) {
+      el.textContent = (err && err.message) || String(err);
+      el.classList.remove('hidden');
+    } else H.toast((err && err.message) || String(err));
+  }
+  function copyText(text, done) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function () {
+        window.prompt('Copy this link', text);
+      });
+    } else {
+      window.prompt('Copy this link', text);
+    }
+  }
+  async function orgRefresh(selectedId) {
+    await H.refreshState();
+    if (selectedId !== undefined) orgModalSelected = selectedId;
+    if ($('org-modal') && !$('org-modal').classList.contains('hidden')) {
+      await drawOrgs();
+    }
+  }
+  H.openOrgs = async function (selectedId) {
+    if (selectedId) orgModalSelected = selectedId;
+    var modal = $('org-modal');
+    if (!modal) {
+      modal = document.createElement('div');
+      modal.id = 'org-modal';
+      modal.className = 'overlay hidden';
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      modal.innerHTML = '<div class="modal-card">' +
+        '<div class="modal-head"><h2>Orgs</h2>' +
+        '<button class="icon-btn modal-close" id="org-close" ' +
+        'title="Close" type="button">&times;</button></div>' +
+        '<div id="org-body"><p class="modal-sub">Loading...</p></div>' +
+        '<p id="org-error" class="error hidden"></p></div>';
+      document.body.appendChild(modal);
+      if (H.OVERLAYS && H.OVERLAYS.indexOf('org-modal') < 0) {
+        H.OVERLAYS.push('org-modal');
+      }
+      $('org-close').onclick = function () { H.closeOverlays(); };
+      modal.addEventListener('click', function (e) {
+        if (e.target === modal) H.closeOverlays();
+      });
+    }
+    if (H.openOverlay) H.openOverlay('org-modal');
+    else modal.classList.remove('hidden');
+    try { await drawOrgs(); } catch (err) { orgError(err); }
+  };
+  async function drawOrgs() {
+    var data = await H.api('/api/orgs');
+    if (data.orgs) state.orgs = data.orgs;
+    var open = data.open || [];
+    var esc = H.esc;
+    var guest = state.me && state.me.role === 'guest';
+    var html = '';
+    html += '<div class="field-label">Your orgs</div>';
+    html += '<ul class="people-list">' + (state.orgs || []).map(
+      function (org) {
+        var bits = [(org.memberCount || 0) + ' people',
+          org.inviteOnly ? 'invite only' : 'open'];
+        if (org.default) bits.push('default');
+        if (org.isOwner) bits.push('owner');
+        return '<li class="people-item"><span class="people-text">' +
+          '<span class="people-name">' + esc(org.name) + '</span><br>' +
+          '<span class="people-status">' + esc(bits.join(' - ')) +
+          '</span></span>' +
+          '<button type="button" class="btn-secondary small-btn" ' +
+          'data-org-open="' + esc(org.id) + '">Open</button>' +
+          '<button type="button" class="btn-secondary small-btn" ' +
+          'data-org-members="' + esc(org.id) + '">Members</button>' +
+          (org.code
+            ? '<button type="button" class="btn-secondary small-btn" ' +
+              'data-org-copy="' + esc(org.id) + '">Copy join link</button>'
+            : '') +
+          (!org.default && !org.isOwner
+            ? '<button type="button" class="btn-secondary small-btn" ' +
+              'data-org-leave="' + esc(org.id) + '">Leave</button>'
+            : '') +
+          '</li>';
+      }).join('') + '</ul>';
+    var selected = H.orgById(orgModalSelected);
+    if (selected) {
+      var canEdit = selected.isOwner ||
+        (selected.default && H.isAdmin());
+      html += '<div class="modal-section"><div class="field-label">' +
+        esc(selected.name) + ' members</div>' +
+        '<ul class="people-list" id="org-members">' +
+        '<li class="search-empty">Loading...</li></ul>';
+      if (canEdit) {
+        html += '<label>Name <input id="org-rename" maxlength="60" ' +
+          'value="' + esc(selected.name) + '"></label>';
+        if (!selected.default) {
+          html += '<label class="check-row">' +
+            '<input type="checkbox" id="org-invite-only"' +
+            (selected.inviteOnly ? ' checked' : '') +
+            '> Invite only</label>';
+        }
+        html += '<div class="modal-actions">' +
+          '<button type="button" class="btn-primary small-btn" ' +
+          'id="org-save">Save</button></div>';
+      }
+      html += '</div>';
+    }
+    if (!guest) {
+      html += '<div class="modal-section">' +
+        '<div class="field-label">Create org</div>' +
+        '<label>Name <input id="org-new-name" maxlength="60" ' +
+        'placeholder="Org name"></label>' +
+        '<label class="check-row"><input type="checkbox" ' +
+        'id="org-new-invite-only"> Invite only</label>' +
+        '<div class="modal-actions">' +
+        '<button type="button" class="btn-primary small-btn" ' +
+        'id="org-create">Create org</button></div></div>';
+      html += '<div class="modal-section">' +
+        '<div class="field-label">Join an open org</div>';
+      if (open.length) {
+        html += '<ul class="people-list">' + open.map(function (org) {
+          return '<li class="people-item"><span class="people-text">' +
+            '<span class="people-name">' + esc(org.name) + '</span><br>' +
+            '<span class="people-status">' + (org.memberCount || 0) +
+            ' people - open</span></span>' +
+            '<button type="button" class="btn-primary small-btn" ' +
+            'data-org-join="' + esc(org.id) + '">Join</button></li>';
+        }).join('') + '</ul>';
+      } else {
+        html += '<p class="modal-sub">No open orgs to join.</p>';
+      }
+      html += '<label>Join code or link <input id="org-join-code" ' +
+        'placeholder="Paste code or link"></label>' +
+        '<div class="modal-actions">' +
+        '<button type="button" class="btn-primary small-btn" ' +
+        'id="org-join-code-btn">Join</button></div></div>';
+    }
+    $('org-body').innerHTML = html;
+    var errEl = $('org-error');
+    if (errEl) errEl.classList.add('hidden');
+    var body = $('org-body');
+    body.querySelectorAll('[data-org-open]').forEach(function (btn) {
+      btn.onclick = function () {
+        H.closeOverlays();
+        H.switchOrg(btn.dataset.orgOpen);
+      };
+    });
+    body.querySelectorAll('[data-org-members]').forEach(function (btn) {
+      btn.onclick = function () {
+        orgModalSelected = btn.dataset.orgMembers;
+        drawOrgs().catch(orgError);
+      };
+    });
+    body.querySelectorAll('[data-org-copy]').forEach(function (btn) {
+      btn.onclick = function () {
+        var org = H.orgById(btn.dataset.orgCopy);
+        if (!org || !org.code) return;
+        copyText(location.origin + '/join/' + org.code, function () {
+          H.toast('Join link copied');
+        });
+      };
+    });
+    body.querySelectorAll('[data-org-leave]').forEach(function (btn) {
+      btn.onclick = async function () {
+        var org = H.orgById(btn.dataset.orgLeave);
+        if (!window.confirm('Leave ' + (org ? org.name : 'this org') +
+            '?')) return;
+        try {
+          await H.api('/api/orgs/' +
+            encodeURIComponent(btn.dataset.orgLeave) + '/leave',
+            { method: 'POST', body: {} });
+          if (H.currentOrgId() === btn.dataset.orgLeave) {
+            H.setCurrentOrg('org_default');
+          }
+          H.toast('Left org');
+          await orgRefresh(null);
+          H.switchOrg(H.currentOrgId());
+        } catch (err) { orgError(err); }
+      };
+    });
+    body.querySelectorAll('[data-org-join]').forEach(function (btn) {
+      btn.onclick = async function () {
+        try {
+          var joined = await H.api('/api/orgs/join', {
+            method: 'POST', body: { orgId: btn.dataset.orgJoin }
+          });
+          H.toast('Joined ' + joined.org.name);
+          await orgRefresh(joined.org.id);
+          H.setCurrentOrg(joined.org.id);
+          H.renderOrgs();
+          H.renderSidebar();
+        } catch (err) { orgError(err); }
+      };
+    });
+    var createBtn = $('org-create');
+    if (createBtn) {
+      createBtn.onclick = async function () {
+        try {
+          var made = await H.api('/api/orgs', {
+            method: 'POST',
+            body: {
+              name: $('org-new-name').value,
+              inviteOnly: $('org-new-invite-only').checked
+            }
+          });
+          H.toast('Org created');
+          await orgRefresh(made.org.id);
+          H.closeOverlays();
+          H.switchOrg(made.org.id);
+        } catch (err) { orgError(err); }
+      };
+    }
+    var joinCodeBtn = $('org-join-code-btn');
+    if (joinCodeBtn) {
+      joinCodeBtn.onclick = async function () {
+        var raw = $('org-join-code').value.trim();
+        var match = raw.match(/\/join\/([A-Za-z0-9_-]{8,200})/);
+        var code = match ? match[1] : raw;
+        try {
+          var joined = await H.api('/api/orgs/join', {
+            method: 'POST', body: { code: code }
+          });
+          H.toast('Joined ' + joined.org.name);
+          await orgRefresh(joined.org.id);
+          H.closeOverlays();
+          H.switchOrg(joined.org.id);
+        } catch (err) { orgError(err); }
+      };
+    }
+    var saveBtn = $('org-save');
+    if (saveBtn && selected) {
+      saveBtn.onclick = async function () {
+        try {
+          var patch = { name: $('org-rename').value };
+          var toggle = $('org-invite-only');
+          if (toggle) patch.inviteOnly = toggle.checked;
+          await H.api('/api/orgs/' + encodeURIComponent(selected.id), {
+            method: 'PATCH', body: patch
+          });
+          H.toast('Org saved');
+          await orgRefresh(selected.id);
+        } catch (err) { orgError(err); }
+      };
+    }
+    if (selected) {
+      try {
+        var memberData = await H.api('/api/orgs/' +
+          encodeURIComponent(selected.id) + '/members');
+        var list = $('org-members');
+        if (!list) return;
+        var canRemove = selected.isOwner && !selected.default;
+        list.innerHTML = (memberData.members || []).map(function (user) {
+          return '<li class="people-item">' +
+            H.avatarHtml(user.displayName, true, user, user.id) +
+            '<span class="people-text"><span class="people-name">' +
+            esc(user.displayName) + (user.isOwner ? ' (owner)' : '') +
+            '</span><br><span class="people-status">@' +
+            esc(user.username) + '</span></span>' +
+            (canRemove && !user.isOwner
+              ? '<button type="button" class="btn-secondary small-btn" ' +
+                'data-org-remove="' + esc(user.id) + '">Remove</button>'
+              : '') + '</li>';
+        }).join('') || '<li class="search-empty">No members.</li>';
+        list.querySelectorAll('[data-org-remove]').forEach(function (btn) {
+          btn.onclick = async function () {
+            if (!window.confirm('Remove this person from the org?')) {
+              return;
+            }
+            try {
+              await H.api('/api/orgs/' +
+                encodeURIComponent(selected.id) + '/remove', {
+                method: 'POST', body: { userId: btn.dataset.orgRemove }
+              });
+              H.toast('Removed from org');
+              await orgRefresh(selected.id);
+            } catch (err) { orgError(err); }
+          };
+        });
+      } catch (err) {
+        var listEl = $('org-members');
+        if (listEl) {
+          listEl.innerHTML = '<li class="search-empty">' +
+            esc(err.message) + '</li>';
+        }
+      }
+    }
+  }
+
+  // Org join links are /join/<code>. Signed in, join straight away and
+  // clear the code from the URL. Signed out, the code waits in
+  // sessionStorage until login or signup finishes.
+  H.joinCodeFromUrl = function () {
+    try {
+      var match = location.pathname.match(
+        /^\/join\/([A-Za-z0-9_-]{8,200})\/?$/);
+      return match ? match[1] : '';
+    } catch (e) { return ''; }
+  };
+  var joinAttempted = '';
+  H.maybeJoinOrgFromUrl = async function () {
+    if (!state.me) return;
+    var code = H.joinCodeFromUrl();
+    if (!code) {
+      try { code = sessionStorage.getItem('hacko-join-code') || ''; }
+      catch (e) {}
+    }
+    if (!code) return;
+    var key = state.me.id + ':' + code;
+    if (joinAttempted === key) return;
+    joinAttempted = key;
+    try { sessionStorage.removeItem('hacko-join-code'); } catch (e) {}
+    try {
+      var data = await H.api('/api/orgs/join', {
+        method: 'POST', body: { code: code }
+      });
+      try { history.replaceState(null, '', '/'); } catch (e) {}
+      await H.refreshState();
+      H.toast('Joined ' + data.org.name);
+      H.switchOrg(data.org.id);
+    } catch (err) {
+      try { history.replaceState(null, '', '/'); } catch (e) {}
+      H.toast(err.message);
+    }
+  };
+
   function setAuthMode(mode) {
     state.authMode = mode;
     var signup = mode === 'signup';
@@ -297,6 +697,10 @@
       if (H.disconnectEvents) H.disconnectEvents();
       else if (state.events) state.events.close();
       state.me = null;
+      state.orgs = [];
+      state.currentOrg = 'org_default';
+      var orgRail = $('org-rail');
+      if (orgRail) orgRail.remove();
       state.room = null;
       H.closeOverlays();
       H.showAuth();
@@ -474,6 +878,19 @@
       }
     });
 
+    var urlJoin = H.joinCodeFromUrl();
+    if (urlJoin) {
+      try { sessionStorage.setItem('hacko-join-code', urlJoin); }
+      catch (e) {}
+      var joinNote = $('invite-note');
+      if (joinNote) {
+        joinNote.textContent = 'Create your account or log in, ' +
+          'then you will join the org.';
+        joinNote.classList.remove('hidden');
+      }
+      setAuthMode('signup');
+      if (joinNote) joinNote.classList.remove('hidden');
+    }
     var urlInvite = H.inviteCodeFromUrl();
     if (urlInvite && $('auth-invite')) {
       $('auth-invite').value = urlInvite;

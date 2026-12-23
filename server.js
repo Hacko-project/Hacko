@@ -1811,11 +1811,174 @@ function publicUser(user, viewer) {
 }
 function findUser(id) { return db.users.find(u => u.id === id); }
 function findChannel(id) { return db.channels.find(c => c.id === id); }
+// Orgs. Stored in the encrypted extras kv store, same shape the C++
+// server reads: key `orgs` is an array of {id, name, code, ownerId,
+// inviteOnly, members, created} and key `channel_orgs` maps a channel
+// id to its org id. A channel with no mapping is in the default org.
+// The default org is the workspace itself: open, and every non-bot
+// user is a member.
+const DEFAULT_ORG_ID = 'org_default';
+function orgCode() { return crypto.randomBytes(8).toString('hex'); }
+function ensureOrgs() {
+  if (!db.extras) db.extras = {};
+  let orgs = Array.isArray(db.extras.orgs) ? db.extras.orgs : [];
+  orgs = orgs.filter(o => o && typeof o === 'object' && o.id);
+  db.extras.orgs = orgs;
+  const ws = getExtra('workspace', {}) || {};
+  const wsName = String(ws.name || '').trim().slice(0, 60) || 'Hacko';
+  let def = orgs.find(o => o.id === DEFAULT_ORG_ID);
+  if (!def) {
+    def = {
+      id: DEFAULT_ORG_ID, name: wsName, code: orgCode(),
+      ownerId: ownerId() || '', inviteOnly: false, members: [],
+      created: Date.now()
+    };
+    orgs.unshift(def);
+  }
+  const humans = db.users.filter(u => !u.bot).map(u => u.id);
+  for (const org of orgs) {
+    org.name = String(org.name || '').trim().slice(0, 60) || 'Org';
+    if (!/^[0-9a-f]{16}$/.test(String(org.code || '')))
+      org.code = orgCode();
+    org.ownerId = String(org.ownerId || '');
+    org.inviteOnly = !!org.inviteOnly;
+    org.created = Number(org.created) || Date.now();
+    const seen = new Set();
+    org.members = (Array.isArray(org.members) ? org.members : [])
+      .filter(id => humans.includes(id) && !seen.has(id) && seen.add(id));
+  }
+  // Default org always matches the workspace name, stays open, and
+  // holds every non-bot user.
+  def.name = wsName;
+  def.inviteOnly = false;
+  def.ownerId = ownerId() || def.ownerId || '';
+  def.members = humans.slice();
+  if (!db.extras.channel_orgs ||
+      typeof db.extras.channel_orgs !== 'object' ||
+      Array.isArray(db.extras.channel_orgs))
+    db.extras.channel_orgs = {};
+  const map = db.extras.channel_orgs;
+  for (const channelId of Object.keys(map)) {
+    if (!findChannel(channelId) ||
+        !orgs.some(o => o.id === map[channelId]))
+      delete map[channelId];
+  }
+  return orgs;
+}
+function findOrg(id) {
+  if (!id) return null;
+  return ensureOrgs().find(o => o.id === id) || null;
+}
+function orgByCode(code) {
+  const clean = String(code || '').trim().toLowerCase();
+  if (!clean) return null;
+  return ensureOrgs().find(o => o.code === clean) || null;
+}
+function channelOrgId(channel) {
+  if (!channel) return DEFAULT_ORG_ID;
+  ensureOrgs();
+  const orgId = (db.extras.channel_orgs || {})[channel.id];
+  if (orgId && orgId !== DEFAULT_ORG_ID &&
+      db.extras.orgs.some(o => o.id === orgId))
+    return orgId;
+  return DEFAULT_ORG_ID;
+}
+function isOrgMember(org, userId) {
+  return !!org && (org.members || []).includes(userId);
+}
+function orgMemberIds(org) {
+  if (!org) return [];
+  if (org.id === DEFAULT_ORG_ID)
+    return db.users.filter(u => !u.bot).map(u => u.id);
+  return (org.members || []).filter(id => {
+    const member = findUser(id);
+    return member && !member.bot;
+  });
+}
+function cleanOrgName(raw) {
+  const name = String(raw || '').trim().replace(/\s+/g, ' ');
+  if (!name || name.length > 60 || !validText(name, 60)) return '';
+  return name;
+}
+function orgJson(org, user) {
+  const members = orgMemberIds(org);
+  return {
+    id: org.id, name: org.name, code: org.code, ownerId: org.ownerId,
+    inviteOnly: !!org.inviteOnly, members, memberCount: members.length,
+    joined: true, isOwner: !!user && org.ownerId === user.id,
+    default: org.id === DEFAULT_ORG_ID, created: org.created
+  };
+}
+function openOrgJson(org) {
+  // Open orgs a person has not joined: no code, no member list.
+  return {
+    id: org.id, name: org.name, memberCount: orgMemberIds(org).length,
+    inviteOnly: false, joined: false, default: false,
+    created: org.created
+  };
+}
+function myOrgs(user) {
+  return ensureOrgs()
+    .filter(org => orgMemberIds(org).includes(user.id))
+    .map(org => orgJson(org, user));
+}
+function addToOrg(org, userId) {
+  if (!org || org.id === DEFAULT_ORG_ID || !userId) return false;
+  if (!Array.isArray(org.members)) org.members = [];
+  if (org.members.includes(userId)) return false;
+  org.members.push(userId);
+  return true;
+}
+function removeFromOrgChannels(orgId, userId) {
+  for (const channel of db.channels) {
+    if (channelOrgId(channel) !== orgId) continue;
+    if ((channel.members || []).includes(userId)) {
+      materialize(channel);
+      channel.members = channel.members.filter(id => id !== userId);
+    }
+    markChannelRemoved(channel.id, userId, true);
+  }
+}
+function broadcastOrg(org, extraIds) {
+  if (!org) return;
+  const ids = [...new Set(orgMemberIds(org).concat(extraIds || []))];
+  for (const id of ids) {
+    const member = findUser(id);
+    const payload = isOrgMember(org, id) || org.id === DEFAULT_ORG_ID
+      ? { orgId: org.id, org: orgJson(org, member) }
+      : { orgId: org.id, org: null };
+    broadcast('org_updated', payload, [id]);
+  }
+}
+function shareOrg(aId, bId) {
+  const a = findUser(aId);
+  const b = findUser(bId);
+  if (!a || !b) return false;
+  if (a.bot || b.bot) return true;
+  return ensureOrgs().some(org => {
+    const members = orgMemberIds(org);
+    return members.includes(aId) && members.includes(bId);
+  });
+}
 function isMember(channel, userId) {
+  const orgId = channelOrgId(channel);
+  if (orgId !== DEFAULT_ORG_ID) {
+    const org = findOrg(orgId);
+    if (!org || !org.members.includes(userId)) return false;
+  }
   if (!channel.membersSet && !channel.private) return true;
-  return channel.members.includes(userId);
+  return (channel.members || []).includes(userId);
 }
 function effectiveMembers(channel) {
+  const orgId = channelOrgId(channel);
+  if (orgId !== DEFAULT_ORG_ID) {
+    const org = findOrg(orgId);
+    const orgMembers = orgMemberIds(org);
+    // A public channel in an org belongs to the whole org. A private
+    // one is its explicit list, cut down to org members.
+    if (!channel.private) return orgMembers;
+    return (channel.members || []).filter(id => orgMembers.includes(id));
+  }
   if (!channel.membersSet && !channel.private)
     return db.users.filter(u => !u.bot).map(u => u.id);
   return channel.members.slice();
@@ -1830,10 +1993,20 @@ function explicitMember(channel, userId) {
 }
 function isGuest(user) { return !!user && user.role === 'guest'; }
 function canSeeChannel(user, channel) {
+  if (!user || !channel) return false;
+  const orgId = channelOrgId(channel);
+  if (orgId !== DEFAULT_ORG_ID) {
+    // Org channels need org membership first, public or not, and
+    // even for a global admin who is not in the org.
+    const org = findOrg(orgId);
+    if (!org || !org.members.includes(user.id)) return false;
+  }
   // Guests only see channels they were explicitly added to.
   if (isGuest(user)) return explicitMember(channel, user.id);
   return !channel.private || isMember(channel, user.id);
 }
+ensureOrgs();
+saveDb();
 function dmParts(room) {
   if (!room || !room.startsWith('dm.')) return null;
   const parts = room.slice(3).split('.');
@@ -1845,7 +2018,8 @@ function canAccessRoom(user, room) {
   if (parts) {
     if (!parts.includes(user.id)) return false;
     const other = parts[0] === user.id ? parts[1] : parts[0];
-    return !!findUser(other);
+    if (!findUser(other)) return false;
+    return shareOrg(user.id, other);
   }
   const channel = findChannel(room);
   return !!channel && canSeeChannel(user, channel);
@@ -1854,7 +2028,8 @@ function isJoined(user, room) {
   if (dmParts(room)) return canAccessRoom(user, room);
   const channel = findChannel(room);
   if (!channel) return false;
-  if (isGuest(user)) return explicitMember(channel, user.id);
+  if (isGuest(user))
+    return canSeeChannel(user, channel) && explicitMember(channel, user.id);
   return isMember(channel, user.id);
 }
 function canPost(user, room) {
@@ -2278,6 +2453,7 @@ function channelJson(channel, user) {
   const pref = channelPref(user.id, channel.id);
   return {
     id: channel.id, name: channel.name, topic: channel.topic,
+    orgId: channelOrgId(channel),
     description: channel.description || '',
     slowModeSec: channel.slowModeSec || 0,
     readOnly: !!channel.readOnly, category: channel.category || '',
@@ -2308,8 +2484,10 @@ function scheduledJson(s) {
   };
 }
 function stateFor(user) {
+  ensureOrgs();
   return {
     me: publicUser(user, user),
+    orgs: myOrgs(user),
     workspace: workspaceSettings(),
     blocks: blockedIds(user.id),
     mutedUsers: mutedUserIds(user.id),
@@ -2381,9 +2559,9 @@ function serveStatic(req, res, urlPath, urlSearch) {
     return sendError(res, 405, 'Method not allowed.');
   }
   let entry = STATIC_FILES[urlPath];
-  // Invite links are /invite/<code>: serve the app so the signup form
-  // can read the code from the URL. Logged in, the app joins instead.
-  if (!entry && /^\/invite\/[A-Za-z0-9_-]{8,200}\/?$/.test(urlPath))
+  // Invite links are /invite/<code> and org join links are
+  // /join/<code>: serve the app so it can read the code from the URL.
+  if (!entry && /^\/(invite|join)\/[A-Za-z0-9_-]{8,200}\/?$/.test(urlPath))
     entry = STATIC_FILES['/'];
   if (!entry) {
     if (urlPath.includes('..') || urlPath.includes('\\')) {
@@ -2683,6 +2861,7 @@ function findUsableInvite(code) {
 function consumeInvite(found, userId) {
   if (!found) return;
   let channelId = null;
+  let orgId = null;
   if (found.invite) {
     const invite = found.invite;
     invite.uses = (invite.uses || 0) + 1;
@@ -2691,6 +2870,7 @@ function consumeInvite(found, userId) {
       invite.usedBy.push(userId);
     setExtra('invite:' + invite.code, invite);
     channelId = invite.channelId;
+    orgId = invite.orgId || null;
   } else if (found.external) {
     const item = found.external;
     const data = item.data;
@@ -2707,7 +2887,14 @@ function consumeInvite(found, userId) {
     data.status = data.uses >= maxUses ? 'accepted' : 'pending';
     item.updated = Date.now();
     channelId = item.room;
+    orgId = data.orgId || null;
   }
+  // An invite for an org, or for a channel in an org, joins that org.
+  if (!orgId && channelId) {
+    const invited = findChannel(channelId);
+    if (invited) orgId = channelOrgId(invited);
+  }
+  if (orgId && userId) addToOrg(findOrg(orgId), userId);
   // A channel invite joins its channel at signup, not just the workspace.
   if (channelId && userId) {
     const channel = findChannel(channelId);
@@ -3037,6 +3224,14 @@ function channelCreator(user, room) {
   return !!channel && channel.createdBy === user.id;
 }
 function channelPrivileged(user, room) {
+  const channel = findChannel(room);
+  if (channel) {
+    const orgId = channelOrgId(channel);
+    if (orgId !== DEFAULT_ORG_ID) {
+      const org = findOrg(orgId);
+      if (!org || !user || !org.members.includes(user.id)) return false;
+    }
+  }
   return isMod(user) || channelCreator(user, room);
 }
 // Who may approve a join request into a room: the owner or an admin, or
@@ -3045,6 +3240,14 @@ function channelPrivileged(user, room) {
 // they cannot see.
 function joinApprover(user, room) {
   if (!user || user.banned || isGuestUser(user)) return false;
+  const channel = findChannel(room);
+  if (channel) {
+    const orgId = channelOrgId(channel);
+    if (orgId !== DEFAULT_ORG_ID) {
+      const org = findOrg(orgId);
+      if (!org || !org.members.includes(user.id)) return false;
+    }
+  }
   if (isAdmin(user)) return true;
   return (user.role === 'mod' || channelCreator(user, room)) &&
     isJoined(user, room);
@@ -4284,6 +4487,7 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
       sendError(res, 404, 'Invite not found.');
       return true;
     }
+    addToOrg(findOrg(channelOrgId(channel)), user.id);
     materialize(channel);
     if (!channel.members.includes(user.id)) channel.members.push(user.id);
     // Accepting an invite never downgrades an existing account to
@@ -5412,13 +5616,10 @@ function oauthFormAuthenticate(req, form) {
     if (db.users.some(u => u.username === username))
       return { error: 'That username is taken.', status: 409 };
     const isFirst = !db.users.some(u => !u.bot);
-    let invite = null;
-    if (inviteOnlyEnabled() && !isFirst) {
-      invite = findUsableInvite(form.inviteCode || form.invite || form.code);
-      if (!invite)
-        return { error: inviteSignupError(
-          form.inviteCode || form.invite || form.code), status: 403 };
-    }
+    const inviteCode = form.inviteCode || form.invite || form.code;
+    let invite = inviteCode ? findUsableInvite(inviteCode) : null;
+    if (inviteOnlyEnabled() && !isFirst && !invite)
+      return { error: inviteSignupError(inviteCode), status: 403 };
     const salt = crypto.randomBytes(16).toString('hex');
     const user = {
       id: makeId('u'), username,
@@ -7495,11 +7696,19 @@ function analyticsData() {
   };
 }
 function exportWorkspaceData(user) {
+  const orgOk = (channel) => {
+    if (!channel) return true;
+    const orgId = channelOrgId(channel);
+    if (orgId === DEFAULT_ORG_ID) return true;
+    const org = findOrg(orgId);
+    return !!org && org.members.includes(user.id);
+  };
   return {
     exportedAt: Date.now(), workspace: workspaceSettings(),
     users: db.users.map(u => publicUser(u, user)),
-    channels: db.channels.map(c => channelJson(c, user)),
-    messages: db.messages.filter(m => !m.deleted)
+    channels: db.channels.filter(orgOk).map(c => channelJson(c, user)),
+    messages: db.messages.filter(m => !m.deleted &&
+      orgOk(findChannel(m.room)))
       .map(m => decorateMessage(m, user)),
     files: db.files.map(f => Object.assign(fileJson(f),
       { uploaderId: f.uploaderId, created: f.created })),
@@ -10350,13 +10559,10 @@ async function handleApi(req, res, url) {
     const links = normalizeLinks(body.links);
     if (!links) return sendError(res, 400, 'Links are not valid.');
     const isFirst = !db.users.some(u => !u.bot);
-    let invite = null;
-    if (inviteOnlyEnabled() && !isFirst) {
-      invite = findUsableInvite(body.inviteCode || body.invite || body.code);
-      if (!invite)
-        return sendError(res, 403, inviteSignupError(
-          body.inviteCode || body.invite || body.code));
-    }
+    const inviteCode = body.inviteCode || body.invite || body.code;
+    let invite = inviteCode ? findUsableInvite(inviteCode) : null;
+    if (inviteOnlyEnabled() && !isFirst && !invite)
+      return sendError(res, 403, inviteSignupError(inviteCode));
     const salt = crypto.randomBytes(16).toString('hex');
     const user = {
       id: makeId('u'), username,
@@ -11133,6 +11339,148 @@ async function handleApi(req, res, url) {
     } : undefined;
     return sendJson(res, 200, { me: publicUser(user, user) }, headers);
   }
+  if (route === '/api/orgs' && method === 'GET') {
+    ensureOrgs();
+    const mine = myOrgs(user);
+    const mineIds = new Set(mine.map(o => o.id));
+    const open = ensureOrgs()
+      .filter(org => !org.inviteOnly && !mineIds.has(org.id))
+      .map(openOrgJson);
+    return sendJson(res, 200, { orgs: mine, open });
+  }
+  if (route === '/api/orgs' && method === 'POST') {
+    if (isGuest(user) || user.banned)
+      return sendError(res, 403, 'Guests cannot create orgs.');
+    const body = await readBody(req);
+    const name = cleanOrgName(body.name);
+    if (!name) return sendError(res, 400, 'Org name is not valid.');
+    if ('inviteOnly' in body && typeof body.inviteOnly !== 'boolean')
+      return sendError(res, 400, 'Invite only must be on or off.');
+    const org = {
+      id: makeId('org'), name, code: orgCode(), ownerId: user.id,
+      inviteOnly: !!body.inviteOnly, members: [user.id],
+      created: Date.now()
+    };
+    ensureOrgs().push(org);
+    saveDb();
+    audit('org_created', 'user=' + user.username + ' org=' + org.id);
+    broadcastOrg(org);
+    return sendJson(res, 201, { org: orgJson(org, user) });
+  }
+  if (route === '/api/orgs/join' && method === 'POST') {
+    if (isGuest(user) || user.banned)
+      return sendError(res, 403, 'Guests cannot join orgs.');
+    if (!rateAllow('org-join-user:' + user.id, 30, 600))
+      return sendError(res, 429, 'Too many attempts. Try again later.');
+    const body = await readBody(req);
+    const code = String(body.code || '').trim();
+    let org = null;
+    if (code) {
+      org = orgByCode(code);
+      if (!org) return sendError(res, 404, 'Org not found.');
+    } else if (body.orgId || body.id) {
+      org = findOrg(String(body.orgId || body.id));
+      if (!org) return sendError(res, 404, 'Org not found.');
+      if (org.inviteOnly && !isOrgMember(org, user.id))
+        return sendError(res, 403,
+          'That org is invite only. Use its join code or link.');
+    } else {
+      return sendError(res, 400, 'Org is not valid.');
+    }
+    const added = addToOrg(org, user.id);
+    ensureOrgs();
+    saveDb();
+    if (added) {
+      audit('org_joined', 'user=' + user.username + ' org=' + org.id);
+      broadcastOrg(org);
+    }
+    return sendJson(res, 200, { ok: true, org: orgJson(org, user) });
+  }
+  if (parts.length >= 3 && parts[1] === 'orgs') {
+    const org = findOrg(parts[2]);
+    const sub = parts[3] || '';
+    if (!org || parts.length > 4)
+      return sendError(res, 404, 'Org not found.');
+    const isDefault = org.id === DEFAULT_ORG_ID;
+    const orgOwner = isDefault
+      ? (isAdmin(user) || isOwnerUser(user))
+      : org.ownerId === user.id;
+    if (!sub && method === 'PATCH') {
+      const body = await readBody(req);
+      if (!orgOwner)
+        return sendError(res, 403, 'Only the org owner can do that.');
+      if ('name' in body) {
+        const name = cleanOrgName(body.name);
+        if (!name) return sendError(res, 400, 'Org name is not valid.');
+        org.name = name;
+        if (isDefault) {
+          const settings = workspaceSettings();
+          settings.name = name;
+          settings.welcomeMessage = settings.welcome;
+          setExtra('workspace', settings);
+          broadcast('workspace_updated', { workspace: settings });
+        }
+      }
+      if ('inviteOnly' in body) {
+        if (typeof body.inviteOnly !== 'boolean')
+          return sendError(res, 400, 'Invite only must be on or off.');
+        // The default org is the workspace and stays open. Workspace
+        // invite only signup is the admin toggle in Settings.
+        if (!isDefault) org.inviteOnly = body.inviteOnly;
+      }
+      ensureOrgs();
+      saveDb();
+      audit('org_updated', 'user=' + user.username + ' org=' + org.id);
+      broadcastOrg(org);
+      return sendJson(res, 200, { org: orgJson(org, user) });
+    }
+    if (sub === 'remove' && method === 'POST') {
+      const body = await readBody(req);
+      if (isDefault)
+        return sendError(res, 403,
+          'People cannot be removed from the default org.');
+      if (!orgOwner)
+        return sendError(res, 403, 'Only the org owner can do that.');
+      const targetId = String(body.userId || body.id || '');
+      if (targetId === org.ownerId)
+        return sendError(res, 403, 'The org owner cannot be removed.');
+      if (!org.members.includes(targetId))
+        return sendError(res, 404, 'That person is not in this org.');
+      org.members = org.members.filter(id => id !== targetId);
+      removeFromOrgChannels(org.id, targetId);
+      saveDb();
+      audit('org_member_removed', 'user=' + user.username +
+        ' org=' + org.id + ' target=' + targetId);
+      broadcastOrg(org, [targetId]);
+      return sendJson(res, 200, { ok: true, org: orgJson(org, user) });
+    }
+    if (sub === 'leave' && method === 'POST') {
+      await readBody(req);
+      if (isDefault)
+        return sendError(res, 403, 'You cannot leave the default org.');
+      if (org.ownerId === user.id)
+        return sendError(res, 403, 'The org owner cannot leave.');
+      if (!org.members.includes(user.id))
+        return sendError(res, 400, 'You are not in that org.');
+      org.members = org.members.filter(id => id !== user.id);
+      removeFromOrgChannels(org.id, user.id);
+      saveDb();
+      audit('org_left', 'user=' + user.username + ' org=' + org.id);
+      broadcastOrg(org, [user.id]);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (sub === 'members' && method === 'GET') {
+      if (!orgMemberIds(org).includes(user.id))
+        return sendError(res, 403, 'Only org members can see that.');
+      const members = orgMemberIds(org).map(id => findUser(id))
+        .filter(Boolean)
+        .map(member => Object.assign(publicUser(member, user), {
+          isOwner: member.id === org.ownerId
+        }));
+      return sendJson(res, 200, { members });
+    }
+    return sendError(res, 404, 'Org not found.');
+  }
   if (route === '/api/channels' && method === 'GET') {
     return sendJson(res, 200, {
       channels: db.channels.filter(c => canSeeChannel(user, c))
@@ -11142,7 +11490,7 @@ async function handleApi(req, res, url) {
   if (route === '/api/channels/browse' && method === 'GET') {
     return sendJson(res, 200, {
       channels: db.channels.filter(c => !c.private && !c.archived &&
-        (!isGuest(user) || explicitMember(c, user.id)))
+        canSeeChannel(user, c))
         .map(c => channelJson(c, user))
     });
   }
@@ -11158,6 +11506,11 @@ async function handleApi(req, res, url) {
       return sendError(res, 400, 'Channel name is not valid.');
     if (topic.length > 120)
       return sendError(res, 400, 'Channel topic is not valid.');
+    const orgId = String(body.orgId || DEFAULT_ORG_ID);
+    const org = findOrg(orgId);
+    if (!org) return sendError(res, 404, 'Org not found.');
+    if (!orgMemberIds(org).includes(user.id))
+      return sendError(res, 403, 'Join that org first.');
     if (db.channels.some(c => c.name === name))
       return sendError(res, 409, 'That channel already exists.');
     const memberIds = body.memberIds || body.members || [];
@@ -11168,6 +11521,8 @@ async function handleApi(req, res, url) {
       const member = findUser(id);
       if (!member || member.bot)
         return sendError(res, 400, 'Members are not valid.');
+      if (org.id !== DEFAULT_ORG_ID && !org.members.includes(id))
+        return sendError(res, 403, 'Members must be in that org.');
       if (!members.includes(id)) members.push(id);
     }
     const description = String(body.description || '').trim();
@@ -11182,6 +11537,8 @@ async function handleApi(req, res, url) {
       description, slowModeSec, readOnly: !!body.readOnly, category
     };
     db.channels.push(channel);
+    if (org.id !== DEFAULT_ORG_ID)
+      db.extras.channel_orgs[channel.id] = org.id;
     saveDb();
     audit('channel_created', 'user=' + user.username + ' channel=' + channel.id +
       (channel.private ? ' private=1' : ' private=0'));
@@ -11196,6 +11553,10 @@ async function handleApi(req, res, url) {
       return sendError(res, 404, 'Channel not found.');
     if (!sub && method === 'PATCH') {
       const body = await readBody(req);
+      const patchOrgId = channelOrgId(channel);
+      if (patchOrgId !== DEFAULT_ORG_ID &&
+          !findOrg(patchOrgId).members.includes(user.id))
+        return sendError(res, 403, 'Join that org first.');
       if (channel.createdBy !== user.id && !isAdmin(user))
         return sendError(res, 403, 'Only the channel creator or an admin can do that.');
       if ('name' in body) {
@@ -11240,6 +11601,10 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { channel: channelJson(channel, user) });
     }
     if (sub === 'join' && method === 'POST') {
+      const joinOrgId = channelOrgId(channel);
+      if (joinOrgId !== DEFAULT_ORG_ID &&
+          !findOrg(joinOrgId).members.includes(user.id))
+        return sendError(res, 403, 'Join that org first.');
       if (isGuest(user) && !explicitMember(channel, user.id))
         return sendError(res, 403, 'Guests can only join channels they are invited to.');
       if (channel.private && !isMember(channel, user.id))
@@ -11281,6 +11646,14 @@ async function handleApi(req, res, url) {
       if (!target || target.bot) return sendError(res, 400, 'User not found.');
       if (target.banned)
         return sendError(res, 403, 'That user is banned.');
+      const inviteOrgId = channelOrgId(channel);
+      if (inviteOrgId !== DEFAULT_ORG_ID) {
+        const inviteOrg = findOrg(inviteOrgId);
+        if (!inviteOrg.members.includes(user.id))
+          return sendError(res, 403, 'Join that org first.');
+        if (!inviteOrg.members.includes(target.id))
+          return sendError(res, 403, 'That user is not in this org.');
+      }
       materialize(channel);
       if (!channel.members.includes(target.id)) channel.members.push(target.id);
       markChannelRemoved(channel.id, target.id, false);
@@ -11374,6 +11747,10 @@ async function handleApi(req, res, url) {
       });
     }
     if (sub === 'export' && method === 'GET') {
+      const exportOrgId = channelOrgId(channel);
+      if (exportOrgId !== DEFAULT_ORG_ID &&
+          !findOrg(exportOrgId).members.includes(user.id))
+        return sendError(res, 403, 'Join that org first.');
       if (!isOwnerUser(user) &&
           !(isAdmin(user) && isJoined(user, channel.id)))
         return sendError(res, 403, 'Admins only.');
@@ -13127,6 +13504,14 @@ async function handleApi(req, res, url) {
       return sendError(res, 403, 'Guests cannot create invites.');
     const body = await readBody(req);
     const channelId = body.channelId || null;
+    let orgId = body.orgId ? String(body.orgId) : null;
+    if (orgId) {
+      const org = findOrg(orgId);
+      if (!org) return sendError(res, 404, 'Org not found.');
+      if (org.id !== DEFAULT_ORG_ID && !org.members.includes(user.id))
+        return sendError(res, 403, 'Join that org first.');
+      if (org.id === DEFAULT_ORG_ID) orgId = null;
+    }
     if (channelId) {
       const channel = findChannel(channelId);
       if (!channel)
@@ -13134,7 +13519,14 @@ async function handleApi(req, res, url) {
       if (!channelPrivileged(user, channelId))
         return sendError(res, 403, 'Only a mod, admin or the ' +
           'channel creator can create invite links.');
-    } else if (!isMod(user)) {
+      const channelOrg = channelOrgId(channel);
+      if (channelOrg !== DEFAULT_ORG_ID) {
+        if (orgId && orgId !== channelOrg)
+          return sendError(res, 400,
+            'That channel is in a different org.');
+        orgId = channelOrg;
+      }
+    } else if (!orgId && !isMod(user)) {
       return sendError(res, 403,
         'Only a mod or admin can create workspace invites.');
     }
@@ -13147,7 +13539,7 @@ async function handleApi(req, res, url) {
     if (!Number.isFinite(maxUses) || maxUses <= 0) maxUses = 25;
     const invite = {
       id: crypto.randomBytes(16).toString('hex'),
-      code: '', channelId, createdBy: user.id, created: Date.now(),
+      code: '', channelId, orgId, createdBy: user.id, created: Date.now(),
       expiresAt: capFutureTime(expiresAt, 7 * 24 * 3600 * 1000,
         30 * 24 * 3600 * 1000),
       maxUses: Math.min(maxUses, 100),
@@ -13178,14 +13570,20 @@ async function handleApi(req, res, url) {
       if (!channel) return sendError(res, 404, 'Channel not found.');
     }
     invite.usedBy = Array.isArray(invite.usedBy) ? invite.usedBy : [];
-    const alreadyMember = channel
+    const inviteOrgId = invite.orgId ||
+      (channel ? channelOrgId(channel) : null);
+    const inviteOrg = inviteOrgId ? findOrg(inviteOrgId) : null;
+    const alreadyMember = (channel
       ? channel.members.includes(user.id)
-      : invite.usedBy.includes(user.id);
+      : invite.usedBy.includes(user.id)) &&
+      (!inviteOrg || inviteOrg.id === DEFAULT_ORG_ID ||
+        inviteOrg.members.includes(user.id));
     if (!alreadyMember) {
       if (invite.expiresAt && invite.expiresAt < Date.now())
         return sendError(res, 410, 'That invite has expired.');
       if (invite.maxUses && invite.uses >= invite.maxUses)
         return sendError(res, 410, 'That invite has been used up.');
+      if (inviteOrg) addToOrg(inviteOrg, user.id);
       if (channel) {
         materialize(channel);
         if (!channel.members.includes(user.id))
@@ -13197,8 +13595,11 @@ async function handleApi(req, res, url) {
     setExtra('invite:' + code, invite);
     saveDb();
     if (channel) broadcastChannel(channel, user);
+    if (inviteOrg && inviteOrg.id !== DEFAULT_ORG_ID)
+      broadcastOrg(inviteOrg);
     return sendJson(res, 200, {
       ok: true, invite,
+      org: inviteOrg ? orgJson(inviteOrg, user) : null,
       channel: channel ? channelJson(channel, user) : null
     });
   }
@@ -13240,8 +13641,10 @@ async function handleApi(req, res, url) {
     }
     settings.welcomeMessage = settings.welcome;
     setExtra('workspace', settings);
+    ensureOrgs();
     saveDb();
     broadcast('workspace_updated', { workspace: settings });
+    broadcastOrg(findOrg(DEFAULT_ORG_ID));
     return sendJson(res, 200, { workspace: settings });
   }
   if (parts.length === 4 && parts[1] === 'calendar-events' &&

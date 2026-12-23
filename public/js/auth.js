@@ -415,6 +415,13 @@
   }
 
   function init() {
+    // Signup is open. An invite code is optional, it only joins the
+    // org or channel the invite was made for.
+    var inviteInput = $('auth-invite');
+    if (inviteInput) {
+      inviteInput.required = false;
+      inviteInput.placeholder = 'Invite code (optional)';
+    }
     var rememberEl = $('auth-remember');
     if (rememberEl) {
       rememberEl.checked = rememberPref;
