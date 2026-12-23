@@ -85,22 +85,58 @@ fi
 echo "Starting tunnel. Your public URL prints below."
 ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000 > tunnel.log 2>&1 &
 TUNNEL_PID=$!
+
+# A quick tunnel URL appears in the log seconds before public DNS and
+# routing catch up, so an early curl to it often fails (NXDOMAIN or a
+# Cloudflare 530) on a tunnel that is actually fine. Never throw the
+# URL away for that. Once cloudflared logs a registered connection the
+# tunnel is up; only fall back if no URL ever appears, cloudflared
+# dies, or there is no registration and no HTTP answer after retries.
+URL_WAIT="${HACKO_TUNNEL_URL_WAIT:-60}"
+HEALTH_WAIT="${HACKO_TUNNEL_HEALTH_WAIT:-45}"
 URL=""
-for i in $(seq 1 45); do
-  URL=$(grep -E 'Your quick Tunnel has been created|trycloudflare\.com' tunnel.log | grep -vE 'ERR|error|failed|Requesting' | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | head -1 || true)
-  if [ -n "$URL" ] && ! curl -sf -m 5 "$URL/" > /dev/null 2>&1; then URL=""; fi
+for i in $(seq 1 "$URL_WAIT"); do
+  URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log 2>/dev/null | head -1 || true)
   if [ -n "$URL" ]; then break; fi
   if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then break; fi
   sleep 1
 done
-cat tunnel.log
+
+TUNNEL_OK=""
 if [ -n "$URL" ]; then
   echo ""
   echo "Hacko public URL: $URL"
+  echo "Waiting for the tunnel to answer. DNS can take a bit."
+  echo ""
+  for i in $(seq 1 "$HEALTH_WAIT"); do
+    if grep -q "Registered tunnel connection" tunnel.log 2>/dev/null; then
+      TUNNEL_OK=1
+      echo "Tunnel connection registered with Cloudflare."
+      break
+    fi
+    CODE=$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$URL/" 2>/dev/null || echo 000)
+    case "$CODE" in
+      2*|3*|4*) TUNNEL_OK=1; echo "Tunnel answered HTTP $CODE."; break ;;
+    esac
+    if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then break; fi
+    sleep 2
+  done
+fi
+
+cat tunnel.log
+if [ -n "$URL" ] && [ -n "$TUNNEL_OK" ]; then
+  echo ""
+  echo "Hacko public URL: $URL"
+  echo "Sign up first, the first account is the owner."
   echo ""
   wait "$TUNNEL_PID"
 else
-  echo "Cloudflare tunnel did not start. Trying backup tunnel."
+  if [ -n "$URL" ]; then
+    echo "Cloudflare gave $URL but it never registered or answered."
+  else
+    echo "Cloudflare tunnel did not start. No URL in its log."
+  fi
+  echo "Trying backup tunnel."
   kill "$TUNNEL_PID" 2>/dev/null || true
   ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 80:127.0.0.1:3000 nokey@localhost.run
 fi
