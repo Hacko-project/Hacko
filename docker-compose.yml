@@ -7,14 +7,22 @@ services:
     restart: unless-stopped
     ports:
       - "3000:3000"
+      # Hacko TURN, used when TURN_PUBLIC_IP is set. Open the same
+      # ports in the host firewall.
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+      - "49152-49451:49152-49451/udp"
     environment:
       PORT: 3000
       DATA_FILE: /app/data/hacko.db
       UPLOAD_DIR: /app/data/uploads
       # HACKO_ENCRYPTION_KEY: set a 64 hex char key, see SERVER.md
-      # TURN for calls. Same secret as the turn service below.
+      # Calls TURN, easiest setup: TURN_PUBLIC_IP=YOUR_PUBLIC_IP
+      # docker compose up -d. Hacko starts its own hacko-turn.
+      TURN_PUBLIC_IP: ${TURN_PUBLIC_IP:-}
       HACKO_TURN_URL: ${HACKO_TURN_URL:-}
       HACKO_TURN_SECRET: ${HACKO_TURN_SECRET:-}
+      HACKO_TURN_AUTOSTART: ${HACKO_TURN_AUTOSTART:-}
     volumes:
       - hacko-data:/app/data
 
@@ -78,6 +86,9 @@ services:
         condition: service_healthy
     ports:
       - "${HACKO_PORT:-3000}:3000"
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+      - "49152-49451:49152-49451/udp"
     environment:
       PORT: 3000
       DATA_FILE: /app/data/hacko.db
@@ -89,8 +100,10 @@ services:
       HACKO_MYSQL_PASSWORD: ${HACKO_MYSQL_PASSWORD:?set HACKO_MYSQL_PASSWORD}
       HACKO_MYSQL_DATABASE: ${HACKO_MYSQL_DATABASE:-hacko}
       HACKO_ENCRYPTION_KEY: ${HACKO_ENCRYPTION_KEY:?set HACKO_ENCRYPTION_KEY, see SERVER.md}
+      TURN_PUBLIC_IP: ${TURN_PUBLIC_IP:-}
       HACKO_TURN_URL: ${HACKO_TURN_URL:-}
       HACKO_TURN_SECRET: ${HACKO_TURN_SECRET:-}
+      HACKO_TURN_AUTOSTART: ${HACKO_TURN_AUTOSTART:-}
     volumes:
       - hacko-data:/app/data
 

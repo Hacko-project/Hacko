@@ -14,14 +14,11 @@
  * member list cannot be loaded, ringing falls back to one room-scoped
  * signal with no toUserId, which only works if the server relays those.
  *
- * ICE / TURN config, in order:
- *   1. GET /api/call/config returning { iceServers: [...] } when the
- *      server provides it. This is where TURN belongs, for example
- *      { iceServers: [{ urls: 'stun:stun.l.google.com:19302' },
- *                     { urls: 'turn:turn.example.com:3478',
- *                       username: '...', credential: '...' }] }
- *   2. window.HACKO_ICE_SERVERS, same array shape, if set before load.
- *   3. STUN only: stun:stun.l.google.com:19302.
+ * ICE / TURN config comes only from GET /api/call/config. Hacko
+ * returns its own STUN and TURN when TURN_PUBLIC_IP is set on the
+ * server, with a time limited credential for the signed in user.
+ * Empty means host candidates only. No outside STUN or TURN service
+ * is used as a fallback.
  * Without TURN, calls between some NATs will not connect. A mesh also
  * means each person uploads their media once per other participant, so
  * group calls are capped at 8 people and ringing at 12 members.
@@ -428,16 +425,16 @@
         var config = await api('/api/call/config', configOpts);
         servers = validIceServers(config && config.iceServers);
         diag.signaling.configTest = servers ? 'ok' : 'ok, no ICE servers in reply';
-        diag.iceServers.source = servers ? '/api/call/config' : 'fallback';
+        diag.iceServers.source = '/api/call/config';
       } catch (e) {
         diag.signaling.configTest = 'failed';
         diag.signaling.configError = plainError(e, 'Call config');
-        diag.iceServers.source = 'fallback';
+        diag.iceServers.source = 'none';
       }
     }
     if (!servers) {
       try { servers = await iceServers(); } catch (e) { servers = null; }
-      if (diag.iceServers.source === 'unknown') diag.iceServers.source = 'fallback';
+      if (diag.iceServers.source === 'unknown') diag.iceServers.source = 'none';
     }
     var summary = iceSummary(servers);
     diag.iceServers.count = summary.count;
@@ -496,9 +493,10 @@
     }
     if (diag.iceServers.types.indexOf('turn') < 0 &&
         diag.iceServers.types.indexOf('turns') < 0) {
-      diag.hints.push('No TURN server is configured, only ' +
-        (diag.iceServers.types.join(', ') || 'no ICE') +
-        '. Some networks (strict NAT) will ring but never connect media.');
+      diag.hints.push('No Hacko TURN server is configured. Set ' +
+        'TURN_PUBLIC_IP on the server and open 3478 udp/tcp plus ' +
+        '49152-49451 udp. Some networks (strict NAT) will ring but ' +
+        'never connect media.');
     }
     if (diag.signaling.eventsState !== 'open') {
       diag.hints.push('Live events (SSE) are "' + diag.signaling.eventsState +
@@ -675,7 +673,8 @@
 
   // ---- ICE config ------------------------------------------------------
   function validIceServers(list) {
-    if (!Array.isArray(list) || !list.length) return null;
+    if (!Array.isArray(list)) return null;
+    if (!list.length) return [];
     var ok = list.every(function (entry) {
       return entry && (typeof entry.urls === 'string' || Array.isArray(entry.urls));
     });
@@ -695,9 +694,8 @@
         var data = await api('/api/call/config', opts);
         var fromServer = validIceServers(data && data.iceServers);
         if (fromServer) return fromServer;
-      } catch (e) { /* No config endpoint. Fall through. */ }
-      return validIceServers(window.HACKO_ICE_SERVERS) ||
-        [{ urls: 'stun:stun.l.google.com:19302' }];
+      } catch (e) { /* No config endpoint. Host candidates only. */ }
+      return [];
     })();
     return iceConfigPromise;
   }

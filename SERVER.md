@@ -335,87 +335,106 @@ server first. Calls, camera, microphone and screen share need HTTPS.
 
 ## Calls and TURN
 
-Calls use WebRTC. Default STUN is Google's public one. Some networks
-block direct connections, those calls need a TURN server. Hacko ships
-its own, `hacko-turn`. Without TURN most calls still work, some will
-not connect. Group calls are mesh, so they suit small groups, up to
-8 people.
+Calls use WebRTC. Hacko ships its own STUN and TURN server,
+`hacko-turn`. No outside STUN or TURN service is used. Without TURN
+most calls still work, some strict NAT calls will ring and never
+connect media. Group calls are mesh, so they suit small groups, up
+to 8 people.
 
-### Run hacko-turn
+### Easiest setup, TURN on the same server
 
-`make` builds both `hacko-server` and `hacko-turn`. On the server:
-
-```
-sudo cp hacko-turn /opt/hacko/
-sudo cp hacko-turn.service /etc/systemd/system/
-```
-
-Make a secret and put this in `/opt/hacko/hacko.env`, shared by both
-services. `YOUR_PUBLIC_IP` is the public IPv4 address of the server
-running TURN, and the domain in the URL must point at it.
+On a VPS or any server with a public IPv4 address, set one value in
+`/opt/hacko/hacko.env`:
 
 ```
-HACKO_TURN_SECRET=paste-openssl-rand-hex-32-here
-HACKO_TURN_URL=turn:your-domain:3478
-HACKO_TURN_EXTERNAL_IP=YOUR_PUBLIC_IP
+TURN_PUBLIC_IP=YOUR_PUBLIC_IP
 ```
 
-Then:
-
-```
-sudo systemctl daemon-reload
-sudo systemctl enable --now hacko-turn
-sudo systemctl restart hacko
-```
+Restart Hacko. Hacko starts `hacko-turn` itself and makes a shared
+secret for that run. Signed in users get Hacko STUN and TURN in
+`/api/call/config`, with a time limited credential tied to their
+user id. Guests get no relay credential.
 
 Open these ports in the firewall and in any cloud security group:
 
 - `3478` UDP and TCP, where clients talk to TURN
 - `49152-49451` UDP, the relay ports. Each allocation takes one.
-  Widen with `HACKO_TURN_RELAY_MIN` and `HACKO_TURN_RELAY_MAX` if you
-  need more than 300 at once, and open the same range.
+
+That is the whole setup. `make` builds both `hacko-server` and
+`hacko-turn`, keep them in the same folder. The Node server does the
+same auto start when `hacko-turn` sits next to `server.js`.
 
 If the server sits behind NAT, forward the same ports to it and set
-`HACKO_TURN_EXTERNAL_IP` to the outside address. The relay address
-handed to clients is built from that value, so a wrong one means
-calls connect to TURN and then go nowhere.
+`TURN_PUBLIC_IP` to the outside address. The relay address handed to
+clients is built from that value, so a wrong one means calls connect
+to TURN and then go nowhere.
 
-For a quick run by hand, `scripts/start-turn.sh` makes a secret if
-you do not have one, works out the public IP, prints the ports to
-open, and starts `hacko-turn` if built, else coturn if installed.
-
-### How credentials work
-
-With `HACKO_TURN_SECRET` and `HACKO_TURN_URL` set, `GET
-/api/call/config` gives each signed in user time limited credentials
-that last one hour (`HACKO_TURN_TTL` changes that, in seconds). The
-username is `expiry:userid` and the credential is an HMAC of it. The
-secret itself never leaves the server. The reply lists the TURN
-server over both UDP and TCP. Old static setup still works:
+Optional domain name instead of the IP in call config:
 
 ```
-TURN_URL=turn:your-turn-server:3478
-TURN_USERNAME=name
-TURN_CREDENTIAL=secret
+HACKO_TURN_URL=turn:your-domain:3478
 ```
 
-`STUN_URL` overrides the STUN server.
+The domain must point at the TURN server. `TURN_PUBLIC_IP` is still
+needed so relay addresses are right.
+
+### TURN on a different server
+
+Run this on the TURN server:
+
+```
+TURN_PUBLIC_IP=YOUR_PUBLIC_IP scripts/start-turn.sh
+```
+
+It builds `hacko-turn` if needed, makes and saves a secret in
+`.hacko-turn-secret`, and prints the ports to open. On the Hacko
+server put in `hacko.env`:
+
+```
+TURN_PUBLIC_IP=YOUR_PUBLIC_IP
+HACKO_TURN_SECRET=the-same-secret-as-the-turn-server
+HACKO_TURN_AUTOSTART=0
+```
+
+Restart Hacko. The secret itself never goes to browsers. Each user
+gets `expiry:userid` plus an HMAC credential that lasts one hour
+(`HACKO_TURN_TTL` changes that, in seconds).
+
+With systemd, the easy same server setup needs only `hacko.service`
+plus `TURN_PUBLIC_IP` in `hacko.env`. `hacko-turn.service` is only
+for the separate server setup. Do not run both on the same machine
+unless `HACKO_TURN_AUTOSTART=0` is set, or they fight for port 3478.
+
+Caddy only does HTTPS for the web app. It cannot proxy TURN. TURN
+ports go direct to `hacko-turn`, see the firewall list above.
+
+### Limits and safety
 
 `hacko-turn` speaks STUN binding and TURN allocate, refresh, create
-permission, channel bind, send and data indications and channel data,
-over UDP and TCP, with long term credential auth. It relays IPv4 UDP
-only. No TURN over TLS, no IPv6 relay. Options: `--port`, `--listen`,
-`--realm`, `--secret`, `--external-ip`, `--relay-min`, `--relay-max`,
-`--user name:password` for a static user. Env names match the ones
-above plus `HACKO_TURN_PORT`, `HACKO_TURN_LISTEN`, `HACKO_TURN_REALM`.
-It refuses to start with no secret and no static user.
+permission, channel bind, send and data indications and channel
+data, over UDP and TCP. It relays IPv4 UDP only. No TURN over TLS,
+no IPv6 relay.
 
-### coturn instead
+Defaults: 300 allocations total, 12 per user, 24 per IP, 600
+requests per minute per IP, about 24 Mbit/s and 2000 packets per
+second per allocation. Change with `HACKO_TURN_MAX_ALLOCATIONS`,
+`HACKO_TURN_MAX_PER_USER`, `HACKO_TURN_MAX_PER_IP`,
+`HACKO_TURN_REQUESTS_PER_MINUTE`,
+`HACKO_TURN_RELAY_BYTES_PER_SEC` and
+`HACKO_TURN_RELAY_PACKETS_PER_SEC`. Relay range is
+`HACKO_TURN_RELAY_MIN` and `HACKO_TURN_RELAY_MAX`, port is
+`HACKO_TURN_PORT`, realm is `HACKO_TURN_REALM`.
 
-`turn/turnserver.conf` is a coturn config with the same secret based
-credentials. `scripts/start-turn.sh` fills it in and runs coturn if
-`hacko-turn` is not built. By hand, replace the `CHANGE_ME` values
-and run `turnserver -c turn/turnserver.conf`.
+A public TURN will not relay into private or loopback networks.
+For a LAN only setup where `TURN_PUBLIC_IP` is a private address,
+that is allowed automatically. Force it with
+`HACKO_TURN_ALLOW_PRIVATE_PEERS=1` only on a LAN, never on a public
+server, or anyone with a credential could probe your network.
+
+One static long term user is still possible with
+`HACKO_TURN_USERNAME` and `HACKO_TURN_PASSWORD` in the TURN server
+env. Normal Hacko calls do not need it. There is no anonymous mode.
+Secrets come from env only, never the command line.
 
 ### GitHub Actions limit
 
@@ -423,9 +442,9 @@ TURN cannot work from a GitHub Actions runner. The runner has no
 inbound UDP and the tunnel in `scripts/boot-actions.sh` only carries
 HTTP, so a TURN server started there will not relay for outside
 users. TURN must run on a real server or VPS with a public IP and
-open UDP ports. The boot script starts `hacko-turn` for local testing
-and only puts TURN in the call config when `TURN_PUBLIC_IP` is set to
-that outside server, with `HACKO_TURN_SECRET` matching it.
+open UDP ports. The boot script only puts TURN in call config when
+`TURN_PUBLIC_IP` and `HACKO_TURN_SECRET` point at that outside
+server.
 
 ## Docker
 

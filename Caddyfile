@@ -1,3 +1,7 @@
+# Caddy only does HTTPS for the Hacko web app.
+# It cannot proxy TURN. TURN is direct UDP and TCP to hacko-turn:
+# open 3478 udp/tcp and 49152-49451 udp in the firewall, and set
+# TURN_PUBLIC_IP in hacko.env. See SERVER.md, Calls and TURN.
 hacko.example.com {
 	reverse_proxy 127.0.0.1:3000
 }

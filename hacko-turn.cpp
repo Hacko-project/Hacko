@@ -1,12 +1,13 @@
-// Hacko TURN server. STUN and TURN over UDP and TCP, IPv4 relay.
+// Hacko TURN server. Our own STUN and TURN over UDP and TCP, IPv4 relay.
 // Build: make hacko-turn
 //
 // Supports binding, allocate, refresh, create permission, channel bind,
 // send and data indications, channel data, long term credentials and
-// time limited REST style credentials:
+// time limited credentials tied to a signed in Hacko user:
 //   username = expiryUnix:userid
 //   password = base64(HMAC-SHA1(secret, username))
-// No TLS, no IPv6 relay, no TCP relay to peers.
+// No outside STUN or TURN service is used. No TLS, no IPv6 relay, and
+// no TCP relay to peers. TURN over TCP still relays UDP to the peer.
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
@@ -23,6 +24,7 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
+#include <chrono>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
@@ -44,9 +46,16 @@ struct Config {
   std::string secret;
   std::string externalIp;
   int relayMin = 49152;
-  int relayMax = 65535;
-  int maxAllocations = 512;
-  bool allowAnonymous = false;
+  int relayMax = 49451;
+  int maxAllocations = 300;
+  int maxPerUser = 12;
+  int maxPerIp = 24;
+  int maxTcpClients = 128;
+  int maxTcpPerIp = 16;
+  int requestsPerMinute = 600;
+  int relayBytesPerSec = 3000000;  // about 24 Mbit/s per allocation
+  int relayPacketsPerSec = 2000;
+  bool allowPrivatePeers = false;
   std::map<std::string, std::string> users;  // static user -> password
 };
 static Config g_cfg;
@@ -245,6 +254,7 @@ static bool parseMessage(const std::string& raw, Message& msg) {
   msg.raw = raw.substr(0, 20 + len);
   size_t off = 20;
   size_t end = 20 + len;
+  if (len > 8192) return false;
   while (off + 4 <= end) {
     uint16_t t = get16(raw, off);
     uint16_t alen = get16(raw, off + 2);
@@ -254,6 +264,7 @@ static bool parseMessage(const std::string& raw, Message& msg) {
     a.value = raw.substr(off + 4, alen);
     a.offset = off;
     msg.attrs.push_back(std::move(a));
+    if (msg.attrs.size() > 64) return false;
     off += 4 + ((alen + 3) & ~3u);
   }
   return off == end;
@@ -352,7 +363,11 @@ struct Channel {
 struct Allocation {
   Client client;
   std::string username;
-  std::string key;  // long term key, empty when anonymous
+  std::string quotaUser;
+  std::string key;  // long term key
+  double byteTokens = 0;
+  double packetTokens = 0;
+  std::chrono::steady_clock::time_point lastRefill;
   int relayFd = -1;
   sockaddr_in relayAddr{};
   uint32_t advertisedIp = 0;  // host order
@@ -364,6 +379,11 @@ struct TcpClient {
   sockaddr_in addr{};
   std::string in;
   std::string out;
+  std::time_t lastSeen = 0;
+};
+struct RateWindow {
+  std::time_t start = 0;
+  int count = 0;
 };
 
 static int g_udpFd = -1;
@@ -371,7 +391,8 @@ static int g_tcpFd = -1;
 static std::map<std::string, Allocation> g_allocs;   // client key
 static std::map<int, std::string> g_relayOwner;      // relay fd -> client key
 static std::map<int, TcpClient> g_tcpClients;
-static std::map<std::string, std::time_t> g_nonces;
+static std::map<uint32_t, RateWindow> g_requestRates;
+static std::string g_nonceKey;
 
 static void setNonBlocking(int fd) {
   int flags = fcntl(fd, F_GETFL, 0);
@@ -408,10 +429,100 @@ static void sendToClient(const Client& client, const std::string& data) {
   it->second.out += data;
 }
 
+static std::string nonceMac(const std::string& body) {
+  std::string mac = hmacSha1(g_nonceKey, body);
+  static const char* d = "0123456789abcdef";
+  std::string out;
+  for (size_t i = 0; i < mac.size() && out.size() < 32; i++) {
+    unsigned char c = static_cast<unsigned char>(mac[i]);
+    out += d[c >> 4];
+    out += d[c & 15];
+  }
+  return out;
+}
+// Stateless nonce: expiry.random.mac. No nonce table to fill up.
 static std::string newNonce() {
-  std::string n = randomHex(16);
-  if (!n.empty()) g_nonces[n] = std::time(nullptr) + NONCE_LIFETIME;
-  return n;
+  std::string body = std::to_string(std::time(nullptr) + NONCE_LIFETIME) +
+                     "." + randomHex(8);
+  return body + "." + nonceMac(body);
+}
+static bool validNonce(const std::string& nonce) {
+  size_t first = nonce.find('.');
+  size_t last = nonce.rfind('.');
+  if (first == std::string::npos || last == first) return false;
+  std::string expiryText = nonce.substr(0, first);
+  if (expiryText.empty() || expiryText.size() > 12) return false;
+  for (char c : expiryText)
+    if (c < '0' || c > '9') return false;
+  long long expiry = std::strtoll(expiryText.c_str(), nullptr, 10);
+  std::time_t now = std::time(nullptr);
+  if (expiry <= now || expiry > now + NONCE_LIFETIME + 60) return false;
+  return constEqual(nonceMac(nonce.substr(0, last)), nonce.substr(last + 1));
+}
+static bool allowRequest(const Client& client) {
+  if (g_cfg.requestsPerMinute <= 0) return true;
+  uint32_t ip = ntohl(client.addr.sin_addr.s_addr);
+  std::time_t now = std::time(nullptr);
+  auto it = g_requestRates.find(ip);
+  if (it == g_requestRates.end()) {
+    if (g_requestRates.size() >= 10000) return false;
+    g_requestRates[ip] = {now, 1};
+    return true;
+  }
+  if (now - it->second.start >= 60) {
+    it->second = {now, 1};
+    return true;
+  }
+  return ++it->second.count <= g_cfg.requestsPerMinute;
+}
+static bool isPrivateOrReserved(uint32_t ip) {
+  uint32_t a = ip >> 24, b = (ip >> 16) & 255;
+  if (a == 0 || a == 10 || a == 127 || a >= 224) return true;
+  if (a == 100 && b >= 64 && b <= 127) return true;      // CGNAT
+  if (a == 169 && b == 254) return true;                 // link local
+  if (a == 172 && b >= 16 && b <= 31) return true;
+  if (a == 192 && (b == 0 || b == 168)) return true;
+  if (a == 198 && (b == 18 || b == 19 || b == 51)) return true;
+  if (a == 203 && b == 0) return true;
+  return false;
+}
+static bool peerAllowed(const sockaddr_in& peer) {
+  uint16_t port = ntohs(peer.sin_port);
+  uint32_t ip = ntohl(peer.sin_addr.s_addr);
+  if (port == 0 || ip == 0 || ip == 0xffffffffu) return false;
+  if (!g_cfg.allowPrivatePeers && isPrivateOrReserved(ip)) return false;
+  if (!g_cfg.allowPrivatePeers) {
+    // Do not relay back into this server's control or relay ports.
+    in_addr ext{};
+    if (!g_cfg.externalIp.empty() &&
+        inet_pton(AF_INET, g_cfg.externalIp.c_str(), &ext) == 1 &&
+        ip == ntohl(ext.s_addr) &&
+        (port == g_cfg.port ||
+         (port >= g_cfg.relayMin && port <= g_cfg.relayMax)))
+      return false;
+  }
+  return true;
+}
+static bool consumeRelay(Allocation& a, size_t bytes) {
+  auto now = std::chrono::steady_clock::now();
+  double elapsed =
+      std::chrono::duration<double>(now - a.lastRefill).count();
+  if (elapsed > 0) {
+    a.byteTokens = std::min<double>(
+        g_cfg.relayBytesPerSec,
+        a.byteTokens + elapsed * g_cfg.relayBytesPerSec);
+    a.packetTokens = std::min<double>(
+        g_cfg.relayPacketsPerSec,
+        a.packetTokens + elapsed * g_cfg.relayPacketsPerSec);
+    a.lastRefill = now;
+  }
+  if (g_cfg.relayBytesPerSec > 0 &&
+      a.byteTokens < static_cast<double>(bytes))
+    return false;
+  if (g_cfg.relayPacketsPerSec > 0 && a.packetTokens < 1) return false;
+  a.byteTokens -= static_cast<double>(bytes);
+  a.packetTokens -= 1;
+  return true;
 }
 
 static void sendError(const Client& client, const Message& req, int code,
@@ -429,51 +540,86 @@ static void sendError(const Client& client, const Message& req, int code,
                buildMessage(req.method, C_ERROR, req.txn, attrs, key));
 }
 
+struct Auth {
+  std::string username;
+  std::string quotaUser;
+  std::string key;
+  long long credentialExpiry = 0;  // REST only, 0 for static users
+};
 // Returns 0 ok, else an error code to send back as a challenge.
-static int checkAuth(const Message& msg, std::string& username,
-                     std::string& key) {
+static int checkAuth(const Message& msg, Auth& auth) {
   const Attribute* user = msg.find(A_USERNAME);
   const Attribute* realm = msg.find(A_REALM);
   const Attribute* nonce = msg.find(A_NONCE);
   const Attribute* mi = msg.find(A_INTEGRITY);
-  if (!user || !mi) {
-    if (g_cfg.allowAnonymous && !user && !mi) {
-      username = "anonymous";
-      key = "";
-      return 0;
-    }
-    return 401;
-  }
-  username = user->value;
-  if (username.empty() || username.size() > 512) return 401;
+  if (!user || !mi) return 401;
+  auth.username = user->value;
+  auth.quotaUser = auth.username;
+  auth.credentialExpiry = 0;
+  if (auth.username.empty() || auth.username.size() > 512) return 401;
   if (!realm || realm->value != g_cfg.realm) return 401;
-  if (!nonce) return 401;
-  auto nit = g_nonces.find(nonce->value);
-  if (nit == g_nonces.end() || nit->second <= std::time(nullptr)) return 438;
+  if (!nonce || !validNonce(nonce->value)) return 438;
 
   std::string password;
-  auto uit = g_cfg.users.find(username);
+  auto uit = g_cfg.users.find(auth.username);
   if (uit != g_cfg.users.end()) {
     password = uit->second;
   } else if (!g_cfg.secret.empty()) {
-    // REST style: expiry:userid, or just expiry.
-    size_t colon = username.find(':');
-    std::string head = username.substr(0, colon);
+    // Time limited credential for one signed in Hacko user:
+    // expiryUnix:userid, password is base64 HMAC of the username.
+    size_t colon = auth.username.find(':');
+    std::string head = auth.username.substr(0, colon);
     bool digits = !head.empty() && head.size() <= 12;
     for (char c : head)
       if (c < '0' || c > '9') digits = false;
-    if (!digits) return 401;
-    if (colon != std::string::npos && colon + 1 >= username.size())
+    if (!digits || colon == std::string::npos ||
+        colon + 1 >= auth.username.size())
       return 401;
-    long long expiry = std::strtoll(head.c_str(), nullptr, 10);
-    if (expiry <= static_cast<long long>(std::time(nullptr))) return 401;
-    password = b64Encode(hmacSha1(g_cfg.secret, username));
+    auth.credentialExpiry = std::strtoll(head.c_str(), nullptr, 10);
+    if (auth.credentialExpiry <=
+        static_cast<long long>(std::time(nullptr)))
+      return 401;
+    auth.quotaUser = auth.username.substr(colon + 1);
+    password = b64Encode(hmacSha1(g_cfg.secret, auth.username));
   } else {
     return 401;
   }
-  key = md5(username + ":" + g_cfg.realm + ":" + password);
-  if (!verifyIntegrity(msg, key)) return 401;
+  auth.key = md5(auth.username + ":" + g_cfg.realm + ":" + password);
+  if (!verifyIntegrity(msg, auth.key)) return 401;
   return 0;
+}
+static int cappedLifetime(int want, const Auth& auth) {
+  int lifetime = std::min(want, MAX_LIFETIME);
+  if (auth.credentialExpiry > 0) {
+    long long left = auth.credentialExpiry - std::time(nullptr);
+    if (left < lifetime) lifetime = static_cast<int>(std::max<long long>(left, 0));
+  }
+  return lifetime;
+}
+static bool rejectUnknownAttrs(const Client& client, const Message& msg,
+                               const std::string& key) {
+  static const uint16_t known[] = {
+      A_USERNAME, A_INTEGRITY, A_CHANNEL, A_LIFETIME, A_XOR_PEER, A_DATA,
+      A_REALM, A_NONCE, A_REQ_FAMILY, A_REQ_TRANSPORT, 0x001a, 0x0024,
+      0x0025, 0x8022, 0x8028};
+  std::string unknown;
+  for (auto& a : msg.attrs) {
+    if (a.type >= 0x8000) continue;
+    bool ok = false;
+    for (uint16_t k : known)
+      if (a.type == k) ok = true;
+    if (!ok) put16(unknown, a.type);
+  }
+  if (unknown.empty()) return false;
+  while (unknown.size() % 4) unknown += '\0';
+  std::string val;
+  put32(val, (4u << 8) | 20u);
+  val += "Unknown Attribute";
+  std::string attrs = attrBytes(A_ERROR, val);
+  attrs += attrBytes(0x000a, unknown);
+  sendToClient(client,
+               buildMessage(msg.method, C_ERROR, msg.txn, attrs, key));
+  return true;
 }
 
 static uint32_t advertisedIpFor(const Client& client) {
@@ -515,13 +661,16 @@ static void dropAllocation(const std::string& clientKey) {
 }
 
 static void handleAllocate(const Client& client, const Message& msg) {
-  std::string username, key;
-  int auth = checkAuth(msg, username, key);
+  Auth authInfo;
+  int auth = checkAuth(msg, authInfo);
   if (auth) {
     sendError(client, msg, auth,
               auth == 438 ? "Stale Nonce" : "Unauthorized", true);
     return;
   }
+  const std::string& username = authInfo.username;
+  const std::string& key = authInfo.key;
+  if (rejectUnknownAttrs(client, msg, key)) return;
   const Attribute* transport = msg.find(A_REQ_TRANSPORT);
   if (!transport || transport->value.size() != 4) {
     sendError(client, msg, 400, "Bad Request", false, key);
@@ -545,6 +694,11 @@ static void handleAllocate(const Client& client, const Message& msg) {
       lifetime = static_cast<int>(
           std::min<uint32_t>(want, static_cast<uint32_t>(MAX_LIFETIME)));
   }
+  lifetime = cappedLifetime(lifetime, authInfo);
+  if (lifetime <= 0) {
+    sendError(client, msg, 401, "Unauthorized", true);
+    return;
+  }
 
   std::string clientKey = client.key();
   auto existing = g_allocs.find(clientKey);
@@ -567,7 +721,16 @@ static void handleAllocate(const Client& client, const Message& msg) {
                  buildMessage(msg.method, C_SUCCESS, msg.txn, attrs, key));
     return;
   }
-  if (static_cast<int>(g_allocs.size()) >= g_cfg.maxAllocations) {
+  int userCount = 0, ipCount = 0;
+  for (auto& kv : g_allocs) {
+    if (kv.second.quotaUser == authInfo.quotaUser) userCount++;
+    if (kv.second.client.addr.sin_addr.s_addr ==
+        client.addr.sin_addr.s_addr)
+      ipCount++;
+  }
+  if (static_cast<int>(g_allocs.size()) >= g_cfg.maxAllocations ||
+      (g_cfg.maxPerUser > 0 && userCount >= g_cfg.maxPerUser) ||
+      (g_cfg.maxPerIp > 0 && ipCount >= g_cfg.maxPerIp)) {
     sendError(client, msg, 486, "Allocation Quota Reached", false, key);
     return;
   }
@@ -604,7 +767,11 @@ static void handleAllocate(const Client& client, const Message& msg) {
   Allocation a;
   a.client = client;
   a.username = username;
+  a.quotaUser = authInfo.quotaUser;
   a.key = key;
+  a.byteTokens = g_cfg.relayBytesPerSec;
+  a.packetTokens = g_cfg.relayPacketsPerSec;
+  a.lastRefill = std::chrono::steady_clock::now();
   a.relayFd = relayFd;
   a.relayAddr = relayAddr;
   a.advertisedIp = advertisedIpFor(client);
@@ -628,25 +795,29 @@ static void handleAllocate(const Client& client, const Message& msg) {
 
 // Shared auth plus allocation lookup for refresh, permission, channel bind.
 static Allocation* authedAllocation(const Client& client, const Message& msg,
-                                    std::string& key) {
-  std::string username;
-  int auth = checkAuth(msg, username, key);
+                                    Auth& authInfo) {
+  int auth = checkAuth(msg, authInfo);
   if (auth) {
     sendError(client, msg, auth,
               auth == 438 ? "Stale Nonce" : "Unauthorized", true);
     return nullptr;
   }
+  if (rejectUnknownAttrs(client, msg, authInfo.key)) return nullptr;
   auto it = g_allocs.find(client.key());
-  if (it == g_allocs.end() || it->second.username != username) {
-    sendError(client, msg, 437, "Allocation Mismatch", false, key);
+  if (it == g_allocs.end() || it->second.username != authInfo.username ||
+      it->second.expires <= std::time(nullptr)) {
+    if (it != g_allocs.end() && it->second.expires <= std::time(nullptr))
+      dropAllocation(client.key());
+    sendError(client, msg, 437, "Allocation Mismatch", false, authInfo.key);
     return nullptr;
   }
   return &it->second;
 }
 
 static void handleRefresh(const Client& client, const Message& msg) {
-  std::string key;
-  Allocation* a = authedAllocation(client, msg, key);
+  Auth authInfo;
+  Allocation* a = authedAllocation(client, msg, authInfo);
+  const std::string& key = authInfo.key;
   if (!a) return;
   int lifetime = DEFAULT_LIFETIME;
   const Attribute* life = msg.find(A_LIFETIME);
@@ -655,6 +826,7 @@ static void handleRefresh(const Client& client, const Message& msg) {
     lifetime = static_cast<int>(
         std::min<uint32_t>(want, static_cast<uint32_t>(MAX_LIFETIME)));
   }
+  if (lifetime > 0) lifetime = cappedLifetime(lifetime, authInfo);
   std::string attrs = u32Attr(A_LIFETIME, static_cast<uint32_t>(lifetime));
   sendToClient(client,
                buildMessage(msg.method, C_SUCCESS, msg.txn, attrs, key));
@@ -666,30 +838,43 @@ static void handleRefresh(const Client& client, const Message& msg) {
 }
 
 static void handleCreatePermission(const Client& client, const Message& msg) {
-  std::string key;
-  Allocation* a = authedAllocation(client, msg, key);
+  Auth authInfo;
+  Allocation* a = authedAllocation(client, msg, authInfo);
+  const std::string& key = authInfo.key;
   if (!a) return;
   auto peers = msg.findAll(A_XOR_PEER);
   if (peers.empty()) {
     sendError(client, msg, 400, "Bad Request", false, key);
     return;
   }
-  std::time_t until = std::time(nullptr) + PERMISSION_LIFETIME;
+  if (peers.size() > 16) {
+    sendError(client, msg, 400, "Bad Request", false, key);
+    return;
+  }
+  std::vector<sockaddr_in> checked;
   for (auto* p : peers) {
     sockaddr_in peer{};
     if (!readXorAddr(p->value, peer)) {
       sendError(client, msg, 400, "Bad Request", false, key);
       return;
     }
-    a->permissions[ntohl(peer.sin_addr.s_addr)] = until;
+    if (!peerAllowed(peer)) {
+      sendError(client, msg, 403, "Forbidden", false, key);
+      return;
+    }
+    checked.push_back(peer);
   }
+  std::time_t until = std::time(nullptr) + PERMISSION_LIFETIME;
+  for (auto& peer : checked)
+    a->permissions[ntohl(peer.sin_addr.s_addr)] = until;
   sendToClient(client,
                buildMessage(msg.method, C_SUCCESS, msg.txn, "", key));
 }
 
 static void handleChannelBind(const Client& client, const Message& msg) {
-  std::string key;
-  Allocation* a = authedAllocation(client, msg, key);
+  Auth authInfo;
+  Allocation* a = authedAllocation(client, msg, authInfo);
+  const std::string& key = authInfo.key;
   if (!a) return;
   const Attribute* chan = msg.find(A_CHANNEL);
   const Attribute* peerAttr = msg.find(A_XOR_PEER);
@@ -701,6 +886,15 @@ static void handleChannelBind(const Client& client, const Message& msg) {
   sockaddr_in peer{};
   if (number < 0x4000 || number > 0x7fff || !readXorAddr(peerAttr->value, peer)) {
     sendError(client, msg, 400, "Bad Request", false, key);
+    return;
+  }
+  if (!peerAllowed(peer)) {
+    sendError(client, msg, 403, "Forbidden", false, key);
+    return;
+  }
+  if (a->channels.size() >= 64 &&
+      a->channels.find(number) == a->channels.end()) {
+    sendError(client, msg, 486, "Allocation Quota Reached", false, key);
     return;
   }
   auto existing = a->channels.find(number);
@@ -749,7 +943,10 @@ static void handleSendIndication(const Client& client, const Message& msg) {
   if (!peerAttr || !data) return;
   sockaddr_in peer{};
   if (!readXorAddr(peerAttr->value, peer)) return;
-  if (!hasPermission(it->second, peer)) return;
+  if (it->second.expires <= std::time(nullptr) || !peerAllowed(peer) ||
+      !hasPermission(it->second, peer))
+    return;
+  if (!consumeRelay(it->second, data->value.size())) return;
   sendUdp(it->second.relayFd, peer, data->value);
 }
 
@@ -758,9 +955,12 @@ static void handleChannelData(const Client& client, uint16_t number,
   auto it = g_allocs.find(client.key());
   if (it == g_allocs.end()) return;
   auto ch = it->second.channels.find(number);
-  if (ch == it->second.channels.end() ||
-      ch->second.expires <= std::time(nullptr))
+  if (it->second.expires <= std::time(nullptr) ||
+      ch == it->second.channels.end() ||
+      ch->second.expires <= std::time(nullptr) ||
+      !peerAllowed(ch->second.peer))
     return;
+  if (!consumeRelay(it->second, data.size())) return;
   sendUdp(it->second.relayFd, ch->second.peer, data);
 }
 
@@ -779,13 +979,12 @@ static void handleMessage(const Client& client, const std::string& raw) {
     return;
   }
   if (msg.cls != C_REQUEST) return;
+  if (!allowRequest(client)) return;
   switch (msg.method) {
     case M_BINDING: {
       std::string attrs;
       attrs += addrAttr(A_XOR_MAPPED, ntohl(client.addr.sin_addr.s_addr),
                         ntohs(client.addr.sin_port), true);
-      attrs += addrAttr(A_MAPPED, ntohl(client.addr.sin_addr.s_addr),
-                        ntohs(client.addr.sin_port), false);
       sendToClient(client,
                    buildMessage(msg.method, C_SUCCESS, msg.txn, attrs, ""));
       break;
@@ -808,19 +1007,22 @@ static void handleMessage(const Client& client, const std::string& raw) {
   }
 }
 
-static void handleRelayData(int relayFd) {
+static bool handleRelayData(int relayFd) {
   auto owner = g_relayOwner.find(relayFd);
-  if (owner == g_relayOwner.end()) return;
+  if (owner == g_relayOwner.end()) return false;
   auto ait = g_allocs.find(owner->second);
-  if (ait == g_allocs.end()) return;
+  if (ait == g_allocs.end()) return false;
   Allocation& a = ait->second;
   std::vector<char> buf(65536);
   sockaddr_in peer{};
   socklen_t plen = sizeof(peer);
   ssize_t n = recvfrom(relayFd, buf.data(), buf.size(), 0,
                        reinterpret_cast<sockaddr*>(&peer), &plen);
-  if (n < 0) return;
-  if (!hasPermission(a, peer)) return;
+  if (n < 0) return false;
+  if (a.expires <= std::time(nullptr) || !peerAllowed(peer) ||
+      !hasPermission(a, peer))
+    return true;
+  if (!consumeRelay(a, static_cast<size_t>(n))) return true;
   std::string data(buf.data(), static_cast<size_t>(n));
 
   for (auto& kv : a.channels) {
@@ -834,7 +1036,7 @@ static void handleRelayData(int relayFd) {
       if (a.client.tcp)
         while (frame.size() % 4) frame += '\0';
       sendToClient(a.client, frame);
-      return;
+      return true;
     }
   }
   // Data indication with a fresh transaction id.
@@ -849,6 +1051,7 @@ static void handleRelayData(int relayFd) {
   attrs += attrBytes(A_DATA, data);
   sendToClient(a.client,
                buildMessage(M_DATA, C_INDICATION, rawTxn, attrs, ""));
+  return true;
 }
 
 static void sweep() {
@@ -875,9 +1078,9 @@ static void sweep() {
     }
   }
   for (auto& k : dead) dropAllocation(k);
-  for (auto it = g_nonces.begin(); it != g_nonces.end();) {
-    if (it->second <= now)
-      it = g_nonces.erase(it);
+  for (auto it = g_requestRates.begin(); it != g_requestRates.end();) {
+    if (now - it->second.start >= 120)
+      it = g_requestRates.erase(it);
     else
       ++it;
   }
@@ -929,30 +1132,44 @@ static void drainTcpBuffer(int fd) {
 static void usage() {
   std::cerr
       << "hacko-turn [--port 3478] [--listen 0.0.0.0] [--realm hacko]\n"
-      << "  [--secret SECRET] [--external-ip IP]\n"
-      << "  [--relay-min 49152] [--relay-max 65535]\n"
-      << "  [--user name:password] [--allow-anonymous]\n"
-      << "Env: HACKO_TURN_SECRET, HACKO_TURN_PORT, HACKO_TURN_LISTEN,\n"
-      << "  HACKO_TURN_REALM, HACKO_TURN_EXTERNAL_IP or TURN_PUBLIC_IP,\n"
-      << "  HACKO_TURN_RELAY_MIN, HACKO_TURN_RELAY_MAX,\n"
-      << "  HACKO_TURN_USERNAME and HACKO_TURN_PASSWORD\n"
-      << "  (or TURN_USERNAME and TURN_CREDENTIAL).\n";
+      << "  [--external-ip IP] [--relay-min 49152] [--relay-max 49451]\n"
+      << "Secret comes from env only, never the command line:\n"
+      << "  TURN_PUBLIC_IP=YOUR_PUBLIC_IP HACKO_TURN_SECRET=... ./hacko-turn\n"
+      << "Env: HACKO_TURN_SECRET, TURN_PUBLIC_IP or\n"
+      << "  HACKO_TURN_EXTERNAL_IP, HACKO_TURN_PORT, HACKO_TURN_LISTEN,\n"
+      << "  HACKO_TURN_REALM, HACKO_TURN_RELAY_MIN, HACKO_TURN_RELAY_MAX,\n"
+      << "  HACKO_TURN_MAX_ALLOCATIONS, HACKO_TURN_MAX_PER_USER,\n"
+      << "  HACKO_TURN_MAX_PER_IP, HACKO_TURN_REQUESTS_PER_MINUTE,\n"
+      << "  HACKO_TURN_RELAY_BYTES_PER_SEC,\n"
+      << "  HACKO_TURN_RELAY_PACKETS_PER_SEC,\n"
+      << "  HACKO_TURN_ALLOW_PRIVATE_PEERS=1 for LAN only setups,\n"
+      << "  HACKO_TURN_USERNAME and HACKO_TURN_PASSWORD for one static\n"
+      << "  long term user. Normal Hacko calls use time limited\n"
+      << "  credentials from HACKO_TURN_SECRET instead.\n";
 }
 
 int main(int argc, char** argv) {
   g_cfg.listenIp = envOr("HACKO_TURN_LISTEN", nullptr, g_cfg.listenIp);
   g_cfg.realm = envOr("HACKO_TURN_REALM", nullptr, g_cfg.realm);
-  g_cfg.secret = envOr("HACKO_TURN_SECRET", "TURN_SECRET", "");
-  g_cfg.externalIp = envOr("HACKO_TURN_EXTERNAL_IP", "TURN_PUBLIC_IP", "");
-  parseInt(envOr("HACKO_TURN_PORT", "TURN_PORT", ""), g_cfg.port);
+  g_cfg.secret = envOr("HACKO_TURN_SECRET", nullptr, "");
+  g_cfg.externalIp = envOr("TURN_PUBLIC_IP", "HACKO_TURN_EXTERNAL_IP", "");
+  parseInt(envOr("HACKO_TURN_PORT", nullptr, ""), g_cfg.port);
   parseInt(envOr("HACKO_TURN_RELAY_MIN", nullptr, ""), g_cfg.relayMin);
   parseInt(envOr("HACKO_TURN_RELAY_MAX", nullptr, ""), g_cfg.relayMax);
-  if (envOr("HACKO_TURN_ALLOW_ANONYMOUS", nullptr, "") == "1")
-    g_cfg.allowAnonymous = true;
-  std::string staticUser =
-      envOr("HACKO_TURN_USERNAME", "TURN_USERNAME", "");
-  std::string staticPass =
-      envOr("HACKO_TURN_PASSWORD", "TURN_CREDENTIAL", "");
+  parseInt(envOr("HACKO_TURN_MAX_ALLOCATIONS", nullptr, ""),
+           g_cfg.maxAllocations);
+  parseInt(envOr("HACKO_TURN_MAX_PER_USER", nullptr, ""), g_cfg.maxPerUser);
+  parseInt(envOr("HACKO_TURN_MAX_PER_IP", nullptr, ""), g_cfg.maxPerIp);
+  parseInt(envOr("HACKO_TURN_REQUESTS_PER_MINUTE", nullptr, ""),
+           g_cfg.requestsPerMinute);
+  parseInt(envOr("HACKO_TURN_RELAY_BYTES_PER_SEC", nullptr, ""),
+           g_cfg.relayBytesPerSec);
+  parseInt(envOr("HACKO_TURN_RELAY_PACKETS_PER_SEC", nullptr, ""),
+           g_cfg.relayPacketsPerSec);
+  std::string privatePeers =
+      envOr("HACKO_TURN_ALLOW_PRIVATE_PEERS", nullptr, "");
+  std::string staticUser = envOr("HACKO_TURN_USERNAME", nullptr, "");
+  std::string staticPass = envOr("HACKO_TURN_PASSWORD", nullptr, "");
   if (!staticUser.empty() && !staticPass.empty())
     g_cfg.users[staticUser] = staticPass;
 
@@ -972,8 +1189,6 @@ int main(int argc, char** argv) {
       next(g_cfg.listenIp);
     } else if (arg == "--realm") {
       next(g_cfg.realm);
-    } else if (arg == "--secret") {
-      next(g_cfg.secret);
     } else if (arg == "--external-ip") {
       next(g_cfg.externalIp);
     } else if (arg == "--relay-min") {
@@ -985,13 +1200,6 @@ int main(int argc, char** argv) {
     } else if (arg == "--max-allocations") {
       next(val);
       parseInt(val, g_cfg.maxAllocations);
-    } else if (arg == "--user") {
-      next(val);
-      size_t colon = val.find(':');
-      if (colon != std::string::npos && colon > 0)
-        g_cfg.users[val.substr(0, colon)] = val.substr(colon + 1);
-    } else if (arg == "--allow-anonymous") {
-      g_cfg.allowAnonymous = true;
     } else {
       std::cerr << "hacko-turn unknown option " << arg << "\n";
       usage();
@@ -999,9 +1207,12 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (g_cfg.port < 1 || g_cfg.port > 65535 || g_cfg.relayMin < 1 ||
-      g_cfg.relayMax > 65535 || g_cfg.relayMin > g_cfg.relayMax) {
-    std::cerr << "hacko-turn bad port or relay range\n";
+  if (g_cfg.port < 1 || g_cfg.port > 65535 || g_cfg.relayMin < 1024 ||
+      g_cfg.relayMax > 65535 || g_cfg.relayMin > g_cfg.relayMax ||
+      g_cfg.maxAllocations < 1 || g_cfg.maxPerUser < 0 ||
+      g_cfg.maxPerIp < 0 || g_cfg.requestsPerMinute < 0 ||
+      g_cfg.relayBytesPerSec < 0 || g_cfg.relayPacketsPerSec < 0) {
+    std::cerr << "hacko-turn bad port, relay range or quota\n";
     return 1;
   }
   in_addr check{};
@@ -1011,12 +1222,35 @@ int main(int argc, char** argv) {
   }
   if (!g_cfg.externalIp.empty() &&
       inet_pton(AF_INET, g_cfg.externalIp.c_str(), &check) != 1) {
-    std::cerr << "hacko-turn external ip must be IPv4\n";
+    std::cerr << "hacko-turn TURN_PUBLIC_IP must be an IPv4 address, "
+                 "not a domain name\n";
     return 1;
   }
-  if (g_cfg.secret.empty() && g_cfg.users.empty() && !g_cfg.allowAnonymous) {
+  if (g_cfg.secret.empty() && g_cfg.users.empty()) {
     std::cerr << "hacko-turn set HACKO_TURN_SECRET first. "
                  "Make one with openssl rand -hex 32\n";
+    return 1;
+  }
+  if (g_cfg.secret.size() > 0 && g_cfg.secret.size() < 16) {
+    std::cerr << "hacko-turn HACKO_TURN_SECRET is too short, "
+                 "use at least 16 characters\n";
+    return 1;
+  }
+  // A public TURN must not relay into private networks. A local or LAN
+  // TURN (public IP is private or loopback) may, or calls there break.
+  if (privatePeers == "1") {
+    g_cfg.allowPrivatePeers = true;
+  } else if (privatePeers != "0") {
+    std::string advertised =
+        g_cfg.externalIp.empty() ? g_cfg.listenIp : g_cfg.externalIp;
+    in_addr a{};
+    if (inet_pton(AF_INET, advertised.c_str(), &a) == 1 &&
+        isPrivateOrReserved(ntohl(a.s_addr)))
+      g_cfg.allowPrivatePeers = true;
+  }
+  g_nonceKey = randomHex(32);
+  if (g_nonceKey.empty()) {
+    std::cerr << "hacko-turn could not make a nonce key\n";
     return 1;
   }
 
@@ -1072,12 +1306,20 @@ int main(int argc, char** argv) {
       break;
     }
     sweep();
+    {
+      std::vector<int> idle;
+      std::time_t now = std::time(nullptr);
+      for (auto& kv : g_tcpClients)
+        if (now - kv.second.lastSeen > 300) idle.push_back(kv.first);
+      for (int fd : idle)
+        if (g_tcpClients.count(fd)) closeTcpClient(fd);
+    }
     if (ready == 0) continue;
 
     for (auto& p : fds) {
       if (!p.revents) continue;
       if (p.fd == g_udpFd && (p.revents & POLLIN)) {
-        for (int i = 0; i < 64; i++) {
+        for (int i = 0; i < 128; i++) {
           sockaddr_in from{};
           socklen_t flen = sizeof(from);
           ssize_t n = recvfrom(g_udpFd, buf.data(), buf.size(), 0,
@@ -1094,9 +1336,20 @@ int main(int argc, char** argv) {
           socklen_t flen = sizeof(from);
           int fd = accept(g_tcpFd, reinterpret_cast<sockaddr*>(&from), &flen);
           if (fd < 0) break;
+          int sameIp = 0;
+          for (auto& kv : g_tcpClients)
+            if (kv.second.addr.sin_addr.s_addr == from.sin_addr.s_addr)
+              sameIp++;
+          if (static_cast<int>(g_tcpClients.size()) >=
+                  g_cfg.maxTcpClients ||
+              sameIp >= g_cfg.maxTcpPerIp) {
+            close(fd);
+            continue;
+          }
           setNonBlocking(fd);
           TcpClient tc;
           tc.addr = from;
+          tc.lastSeen = std::time(nullptr);
           g_tcpClients[fd] = std::move(tc);
         }
       } else if (g_tcpClients.count(p.fd)) {
@@ -1108,6 +1361,7 @@ int main(int argc, char** argv) {
           if (n <= 0) {
             dead = true;
           } else {
+            g_tcpClients[p.fd].lastSeen = std::time(nullptr);
             g_tcpClients[p.fd].in.append(chunk, static_cast<size_t>(n));
             if (g_tcpClients[p.fd].in.size() > 256 * 1024)
               dead = true;
@@ -1125,7 +1379,8 @@ int main(int argc, char** argv) {
         }
         if (dead && g_tcpClients.count(p.fd)) closeTcpClient(p.fd);
       } else if (g_relayOwner.count(p.fd) && (p.revents & POLLIN)) {
-        handleRelayData(p.fd);
+        for (int i = 0; i < 32 && handleRelayData(p.fd); i++) {
+        }
       }
     }
     // Flush anything queued while handling this round.

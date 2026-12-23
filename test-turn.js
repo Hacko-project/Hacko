@@ -155,7 +155,8 @@ function authAttrs(username, realm, nonce) {
 }
 
 // UDP client with a small inbox.
-function udpClient() {
+function udpClient(turnPort) {
+  turnPort = turnPort || TURN_PORT;
   const sock = dgram.createSocket('udp4');
   const inbox = [];
   const waiters = [];
@@ -173,7 +174,7 @@ function udpClient() {
     // Connected UDP. Some sandboxes block sendto to a new address but
     // allow a connected socket, and connected is fine everywhere.
     bind: () => new Promise(r => sock.bind(0, '127.0.0.1', () =>
-      sock.connect(TURN_PORT, '127.0.0.1', r))),
+      sock.connect(turnPort, '127.0.0.1', r))),
     port: () => sock.address().port,
     send: buf => sock.send(buf),
     waitFor(pred, timeoutMs) {
@@ -203,6 +204,54 @@ const REALM = 'hacko-test';
 const TURN_PORT = 13478;
 const RELAY_MIN = 51000, RELAY_MAX = 51100;
 
+
+const transportAttr = () => attr(A.REQ_TRANSPORT, Buffer.from([17, 0, 0, 0]));
+async function allocateClient(turnPort, realm, username, password) {
+  const client = udpClient(turnPort);
+  await client.bind();
+  let res = await client.request(
+    build(M.ALLOCATE, 0, [transportAttr()]), turnPort);
+  const nonce = res && first(res, A.NONCE) &&
+    first(res, A.NONCE).toString();
+  const key = longTermKey(username, realm, password);
+  res = await client.request(build(M.ALLOCATE, 0,
+    [transportAttr()].concat(authAttrs(username, realm, nonce)), key),
+    turnPort);
+  const relayed = res && readXorAddr(first(res, A.XOR_RELAYED));
+  return { client, res, nonce, key, username, realm, relayed };
+}
+async function permission(alloc, peer) {
+  return alloc.client.request(build(M.CREATE_PERMISSION, 0,
+    [xorAddrAttr(A.XOR_PEER, peer.ip, peer.port)]
+      .concat(authAttrs(alloc.username, alloc.realm, alloc.nonce)),
+    alloc.key));
+}
+function sendIndication(peer, payload) {
+  return build(M.SEND, 1,
+    [xorAddrAttr(A.XOR_PEER, peer.ip, peer.port),
+     attr(A.DATA, Buffer.from(payload))]);
+}
+// Two allocated clients relay to each other, both ways, through
+// permissions and send/data indications. This is the call media path.
+async function relayBetween(a, b) {
+  if (!a.relayed || !b.relayed) return false;
+  let res = await permission(a, b.relayed);
+  if (!res || res.cls !== 2) return false;
+  res = await permission(b, a.relayed);
+  if (!res || res.cls !== 2) return false;
+  const waitB = b.client.waitFor(m => m && m.method === M.DATA);
+  a.client.send(sendIndication(b.relayed, 'hello-from-a').buf);
+  res = await waitB;
+  if (!res || first(res, A.DATA).toString() !== 'hello-from-a')
+    return false;
+  const peer = readXorAddr(first(res, A.XOR_PEER));
+  if (!peer || peer.port !== a.relayed.port) return false;
+  const waitA = a.client.waitFor(m => m && m.method === M.DATA);
+  b.client.send(sendIndication(a.relayed, 'hello-from-b').buf);
+  res = await waitA;
+  return !!res && first(res, A.DATA).toString() === 'hello-from-b';
+}
+
 async function turnTests() {
   if (!fs.existsSync(path.join(__dirname, 'hacko-turn'))) {
     const r = spawnSync('make', ['hacko-turn'], { cwd: __dirname,
@@ -219,8 +268,8 @@ async function turnTests() {
       HACKO_TURN_EXTERNAL_IP: '127.0.0.1',
       HACKO_TURN_RELAY_MIN: String(RELAY_MIN),
       HACKO_TURN_RELAY_MAX: String(RELAY_MAX),
-      TURN_USERNAME: 'alice',
-      TURN_CREDENTIAL: 'alice-password'
+      HACKO_TURN_USERNAME: 'alice',
+      HACKO_TURN_PASSWORD: 'alice-password'
     }),
     stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -411,6 +460,38 @@ async function turnTests() {
     check('REST allocation relays data',
       !!res && first(res, A.DATA).toString() === 'echo:rest-relay');
 
+    // Two clients relay to each other through their allocations.
+    const peerB = await allocateClient(TURN_PORT, REALM,
+      (now + 3600) + ':user2',
+      crypto.createHmac('sha1', SECRET)
+        .update((now + 3600) + ':user2').digest('base64'));
+    check('second client allocate success',
+      !!peerB.res && peerB.res.cls === 2 && !!peerB.relayed);
+    const restAlloc = { client, nonce: nonce2, key: restKey,
+      username: restUser, realm: REALM, relayed: restRelayed };
+    check('two clients relay data both ways',
+      await relayBetween(restAlloc, peerB));
+    // Channel data from B to A, data indication back from A to B.
+    const chanB = Buffer.alloc(4);
+    chanB.writeUInt16BE(0x4002, 0);
+    res = await peerB.client.request(build(M.CHANNEL_BIND, 0,
+      [attr(A.CHANNEL, chanB),
+       xorAddrAttr(A.XOR_PEER, restRelayed.ip, restRelayed.port)]
+        .concat(authAttrs(peerB.username, REALM, peerB.nonce)),
+      peerB.key), TURN_PORT);
+    check('second client channel bind to first relay', !!res && res.cls === 2);
+    const chanPayload = Buffer.from('channel-from-b');
+    const chanFrame = Buffer.alloc(4 + chanPayload.length);
+    chanFrame.writeUInt16BE(0x4002, 0);
+    chanFrame.writeUInt16BE(chanPayload.length, 2);
+    chanPayload.copy(chanFrame, 4);
+    const waitAChan = client.waitFor(m => m && m.method === M.DATA);
+    peerB.client.send(chanFrame);
+    res = await waitAChan;
+    check('channel data relays between clients',
+      !!res && first(res, A.DATA).toString() === 'channel-from-b');
+    peerB.client.close();
+
     // Allocation expiry: short lifetime, then it is gone.
     const client2 = udpClient();
     await client2.bind();
@@ -429,9 +510,57 @@ async function turnTests() {
     // TURN over TCP: binding, 401, then allocate with REST credentials.
     const tcpRes = await tcpTurn(now);
     check('tcp binding and allocate with REST credential', tcpRes);
+    // Public TURN: private peers denied, per user quota, rate limit.
+    const pub = await publicTurnTests(now);
+    check('public TURN denies private peer, quota and rate limit', pub);
   } finally {
     client.close();
     echo.close();
+    server.kill();
+  }
+}
+
+
+async function publicTurnTests(now) {
+  const port = TURN_PORT + 1;
+  const server = spawn('./hacko-turn', [], {
+    cwd: __dirname,
+    env: Object.assign({}, process.env, {
+      HACKO_TURN_SECRET: SECRET,
+      HACKO_TURN_REALM: REALM,
+      HACKO_TURN_PORT: String(port),
+      HACKO_TURN_LISTEN: '127.0.0.1',
+      TURN_PUBLIC_IP: '1.2.3.4',
+      HACKO_TURN_RELAY_MIN: String(RELAY_MIN + 200),
+      HACKO_TURN_RELAY_MAX: String(RELAY_MAX + 200),
+      HACKO_TURN_MAX_PER_USER: '1',
+      HACKO_TURN_REQUESTS_PER_MINUTE: '20'
+    }),
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  try {
+    await sleep(300);
+    const user = (now + 3600) + ':pubuser';
+    const pass = crypto.createHmac('sha1', SECRET).update(user)
+      .digest('base64');
+    const a = await allocateClient(port, REALM, user, pass);
+    if (!a.relayed || a.relayed.ip !== '1.2.3.4') return false;
+    let res = await permission(a, { ip: '127.0.0.1', port: 9999 });
+    if (!res || errorCode(res) !== 403) return false;
+    res = await permission(a, { ip: '5.6.7.8', port: 9999 });
+    if (!res || res.cls !== 2) return false;
+    const b = await allocateClient(port, REALM, user, pass);
+    const quotaOk = !!b.res && errorCode(b.res) === 486;
+    b.client.close();
+    // Flood binding requests past the per IP rate limit.
+    let last = null;
+    for (let i = 0; i < 30; i++) {
+      last = await a.client.request(build(M.BINDING, 0, []), port);
+      if (!last) break;
+    }
+    a.client.close();
+    return quotaOk && last === null;
+  } finally {
     server.kill();
   }
 }
@@ -499,8 +628,9 @@ async function callConfig(label, cmd, args, port, env, expect) {
     DATA_FILE: path.join(dir, 'hacko.db'),
     UPLOAD_DIR: path.join(dir, 'uploads')
   }, env);
-  for (const k of ['HACKO_TURN_SECRET', 'TURN_SECRET', 'HACKO_TURN_URL',
-      'TURN_URL', 'TURN_USERNAME', 'TURN_CREDENTIAL']) {
+  for (const k of ['HACKO_TURN_SECRET', 'HACKO_TURN_URL',
+      'TURN_PUBLIC_IP', 'HACKO_TURN_EXTERNAL_IP', 'HACKO_TURN_PORT',
+      'HACKO_TURN_AUTOSTART', 'HACKO_TURN_BIN', 'HACKO_TURN_TTL']) {
     if (!(k in env)) delete baseEnv[k];
   }
   const server = spawn(cmd, args, { cwd: __dirname, env: baseEnv,
@@ -553,32 +683,53 @@ async function callConfig(label, cmd, args, port, env, expect) {
     const config = await call('GET', '/api/call/config');
     const ice = config.data.iceServers || [];
     const turn = ice.find(e => JSON.stringify(e.urls).includes('turn:'));
-    check(label + ' call config has stun and turn',
+    if (expect === 'off') {
+      check(label + ' call config empty, no outside STUN or TURN',
+        config.status === 200 && Array.isArray(ice) && ice.length === 0 &&
+        !config.text.includes('google'));
+      return;
+    }
+    const wantHost = expect === 'auto' ? '127.0.0.1' : '1.2.3.4';
+    const wantPort = env.HACKO_TURN_PORT || '3478';
+    check(label + ' call config has own stun and turn',
       config.status === 200 && ice.length === 2 && !!turn &&
-      String(ice[0].urls[0]).startsWith('stun:'));
-    if (expect === 'rest') {
-      const now = Math.floor(Date.now() / 1000);
-      const match = turn && /^(\d+):(.+)$/.exec(turn.username || '');
-      const expiry = match ? Number(match[1]) : 0;
-      check(label + ' turn urls are udp and tcp',
-        !!turn && turn.urls.includes(
-          'turn:turn.example.com:3478?transport=udp') &&
-        turn.urls.includes('turn:turn.example.com:3478?transport=tcp'));
-      check(label + ' username is expiry:userid about 1h out',
-        !!match && match[2] === String(userId).replace(/[: ]/g, '-') &&
-        expiry > now + 3500 && expiry < now + 3700);
+      ice[0].urls[0] === 'stun:' + wantHost + ':' + wantPort);
+    check(label + ' turn urls are udp and tcp',
+      !!turn &&
+      turn.urls.includes('turn:' + wantHost + ':' + wantPort +
+        '?transport=udp') &&
+      turn.urls.includes('turn:' + wantHost + ':' + wantPort +
+        '?transport=tcp'));
+    const now = Math.floor(Date.now() / 1000);
+    const match = turn && /^(\d+):(.+)$/.exec(turn.username || '');
+    const expiry = match ? Number(match[1]) : 0;
+    check(label + ' username is expiry:userid about 1h out',
+      !!match && match[2] === String(userId).replace(/[: ]/g, '-') &&
+      expiry > now + 3500 && expiry < now + 3700);
+    if (expect === 'separate') {
       const want = crypto.createHmac('sha1', SECRET)
         .update(turn ? turn.username : '').digest('base64');
       check(label + ' credential is base64 HMAC of username',
         !!turn && turn.credential === want);
       check(label + ' secret not in call config reply',
         !config.text.includes(SECRET));
-    } else {
-      check(label + ' static turn credentials unchanged',
-        !!turn && turn.urls.length === 1 &&
-        turn.urls[0] === 'turn:turn.example.com:3478' &&
-        turn.username === 'static-name' &&
-        turn.credential === 'static-credential');
+    }
+    if (expect === 'auto') {
+      check(label + ' generated secret not in call config reply',
+        !!turn && !!turn.credential && turn.credential.length >= 20);
+      // End to end: the credential Hacko handed out allocates on the
+      // TURN Hacko auto started, and two clients relay both ways.
+      const a = await allocateClient(Number(wantPort), 'hacko',
+        turn.username, turn.credential);
+      const b = await allocateClient(Number(wantPort), 'hacko',
+        turn.username, turn.credential);
+      check(label + ' auto started TURN allocates with config credential',
+        !!a.relayed && !!b.relayed &&
+        a.relayed.ip === '127.0.0.1' && b.relayed.ip === '127.0.0.1');
+      check(label + ' auto started TURN relays between two clients',
+        await relayBetween(a, b));
+      a.client.close();
+      b.client.close();
     }
   } finally {
     server.kill();
@@ -588,20 +739,22 @@ async function callConfig(label, cmd, args, port, env, expect) {
 
 async function main() {
   await turnTests();
-  const restEnv = { HACKO_TURN_SECRET: SECRET,
-    HACKO_TURN_URL: 'turn:turn.example.com:3478' };
-  const staticEnv = { TURN_URL: 'turn:turn.example.com:3478',
-    TURN_USERNAME: 'static-name', TURN_CREDENTIAL: 'static-credential' };
+  const separateEnv = { HACKO_TURN_SECRET: SECRET,
+    TURN_PUBLIC_IP: '1.2.3.4', HACKO_TURN_AUTOSTART: '0' };
   if (fs.existsSync(path.join(__dirname, 'hacko-server'))) {
-    await callConfig('cpp rest', './hacko-server', [], 13491, restEnv, 'rest');
-    await callConfig('cpp static', './hacko-server', [], 13492, staticEnv,
-      'static');
+    await callConfig('cpp auto', './hacko-server', [], 13491,
+      { TURN_PUBLIC_IP: '127.0.0.1', HACKO_TURN_PORT: '13481' }, 'auto');
+    await callConfig('cpp separate', './hacko-server', [], 13492,
+      separateEnv, 'separate');
+    await callConfig('cpp off', './hacko-server', [], 13495, {}, 'off');
   } else {
     console.log('skip cpp call config, hacko-server not built');
   }
-  await callConfig('node rest', 'node', ['server.js'], 13493, restEnv, 'rest');
-  await callConfig('node static', 'node', ['server.js'], 13494, staticEnv,
-    'static');
+  await callConfig('node auto', 'node', ['server.js'], 13493,
+    { TURN_PUBLIC_IP: '127.0.0.1', HACKO_TURN_PORT: '13483' }, 'auto');
+  await callConfig('node separate', 'node', ['server.js'], 13494,
+    separateEnv, 'separate');
+  await callConfig('node off', 'node', ['server.js'], 13496, {}, 'off');
   console.log(passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
 }

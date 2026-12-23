@@ -28,6 +28,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -60,6 +61,196 @@ std::string g_dataFile = "hacko.db";
 static std::string g_uploadDir;
 static std::string g_publicDir = "public";
 static bool g_cookieSecure = false;
+
+// Our own TURN for calls. Minimal setup on a VPS or public server:
+//   TURN_PUBLIC_IP=YOUR_PUBLIC_IP ./hacko-server
+// Hacko starts ./hacko-turn itself and makes a shared secret for this
+// run when HACKO_TURN_SECRET is not set. Open 3478 udp/tcp and
+// 49152-49451 udp. No outside STUN or TURN service is used.
+// TURN on another server: set TURN_PUBLIC_IP, the same
+// HACKO_TURN_SECRET there and here, and HACKO_TURN_AUTOSTART=0 here.
+// HACKO_TURN_URL=turn:your-domain:3478 is optional, for a domain name.
+static std::string g_turnHost;
+static int g_turnPort = 3478;
+static std::string g_turnSecret;
+static bool g_turnReady = false;
+static bool g_turnSecretGenerated = false;
+static pid_t g_turnPid = -1;
+static volatile sig_atomic_t g_turnStopping = 0;
+static std::string turnEnv(const char* name) {
+  const char* v = std::getenv(name);
+  return v ? std::string(v) : std::string();
+}
+static bool validIpv4(const std::string& value) {
+  in_addr a{};
+  return inet_pton(AF_INET, value.c_str(), &a) == 1;
+}
+static std::string turnBinPath() {
+  std::string env = turnEnv("HACKO_TURN_BIN");
+  if (!env.empty()) return env;
+  if (access("./hacko-turn", X_OK) == 0) return "./hacko-turn";
+  char exe[4096];
+  ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+  if (n > 0) {
+    exe[n] = '\0';
+    std::string dir(exe);
+    size_t slash = dir.rfind('/');
+    if (slash != std::string::npos) {
+      std::string candidate = dir.substr(0, slash) + "/hacko-turn";
+      if (access(candidate.c_str(), X_OK) == 0) return candidate;
+    }
+  }
+  return "./hacko-turn";
+}
+static pid_t launchTurnChild(const std::string& bin,
+                             const std::string& publicIp) {
+  pid_t pid = fork();
+  if (pid != 0) return pid;
+  setenv("HACKO_TURN_SECRET", g_turnSecret.c_str(), 1);
+  setenv("TURN_PUBLIC_IP", publicIp.c_str(), 1);
+  setenv("HACKO_TURN_EXTERNAL_IP", publicIp.c_str(), 1);
+  setenv("HACKO_TURN_PORT", std::to_string(g_turnPort).c_str(), 1);
+  execl(bin.c_str(), bin.c_str(), static_cast<char*>(nullptr));
+  _exit(127);
+}
+static bool turnChildAlive(pid_t pid) {
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  int status = 0;
+  pid_t done = waitpid(pid, &status, WNOHANG);
+  return done == 0;
+}
+static void monitorTurnChild(std::string bin, std::string publicIp) {
+  int restarts = 0;
+  while (!g_turnStopping && g_turnPid > 0) {
+    int status = 0;
+    pid_t done = waitpid(g_turnPid, &status, 0);
+    if (done < 0 && errno == EINTR) continue;
+    g_turnPid = -1;
+    g_turnReady = false;
+    if (g_turnStopping) return;
+    if (restarts >= 10) {
+      std::cerr << "Hacko TURN: hacko-turn keeps stopping. "
+                   "Calls that need TURN will not connect.\n";
+      return;
+    }
+    restarts++;
+    std::cerr << "Hacko TURN: hacko-turn stopped, restarting it.\n";
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    if (g_turnStopping) return;
+    pid_t pid = launchTurnChild(bin, publicIp);
+    if (pid < 0) continue;
+    if (!turnChildAlive(pid)) continue;
+    g_turnPid = pid;
+    g_turnReady = true;
+  }
+}
+static void startHackoTurn() {
+  std::string publicIp = turnEnv("TURN_PUBLIC_IP");
+  if (publicIp.empty()) publicIp = turnEnv("HACKO_TURN_EXTERNAL_IP");
+  std::string url = turnEnv("HACKO_TURN_URL");
+  const char* portEnv = std::getenv("HACKO_TURN_PORT");
+  if (portEnv && *portEnv) g_turnPort = std::atoi(portEnv);
+  if (g_turnPort < 1 || g_turnPort > 65535) g_turnPort = 3478;
+  if (!url.empty()) {
+    // turn:host or turn:host:port only. Our server has no TURN TLS.
+    std::string rest =
+        url.rfind("turn:", 0) == 0 ? url.substr(5) : std::string();
+    size_t colon = rest.rfind(':');
+    std::string host = rest;
+    if (colon != std::string::npos &&
+        rest.find(']') == std::string::npos) {
+      host = rest.substr(0, colon);
+      int port = std::atoi(rest.substr(colon + 1).c_str());
+      if (port >= 1 && port <= 65535) g_turnPort = port;
+      else host.clear();
+    }
+    bool hostOk = !host.empty() && host.size() <= 253;
+    for (char c : host) {
+      bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                c == '[' || c == ']' || c == ':';
+      if (!ok) hostOk = false;
+    }
+    if (hostOk) g_turnHost = host;
+    else
+      std::cerr << "Hacko TURN: HACKO_TURN_URL must look like "
+                   "turn:your-domain:3478. TURN is off.\n";
+  }
+  if (g_turnHost.empty() && !publicIp.empty()) {
+    if (validIpv4(publicIp)) g_turnHost = publicIp;
+    else
+      std::cerr << "Hacko TURN: TURN_PUBLIC_IP must be an IPv4 "
+                   "address, not a domain name. TURN is off.\n";
+  }
+  g_turnSecret = turnEnv("HACKO_TURN_SECRET");
+  if (!g_turnSecret.empty() && g_turnSecret.size() < 16) {
+    std::cerr << "Hacko TURN: HACKO_TURN_SECRET is too short, "
+                 "use at least 16 characters. TURN is off.\n";
+    g_turnSecret.clear();
+    g_turnHost.clear();
+  }
+  if (g_turnHost.empty()) {
+    std::cerr << "Hacko TURN: off. Set TURN_PUBLIC_IP to this "
+                 "server public IPv4 address to turn it on.\n";
+    return;
+  }
+  bool autostart = turnEnv("HACKO_TURN_AUTOSTART") != "0" &&
+                   validIpv4(publicIp);
+  if (!autostart) {
+    if (!g_turnSecret.empty()) {
+      g_turnReady = true;
+      std::cerr << "Hacko TURN: using hacko-turn at " << g_turnHost
+                << ":" << g_turnPort << " (not auto started here).\n";
+    } else {
+      std::cerr << "Hacko TURN: off. Set HACKO_TURN_SECRET to the "
+                   "same secret as hacko-turn, or run TURN on this "
+                   "server.\n";
+    }
+    return;
+  }
+  std::string bin = turnBinPath();
+  if (access(bin.c_str(), X_OK) != 0) {
+    if (!g_turnSecret.empty()) {
+      g_turnReady = true;
+      std::cerr << "Hacko TURN: hacko-turn binary not found here, "
+                   "using the one at " << g_turnHost << ":"
+                << g_turnPort << ".\n";
+    } else {
+      std::cerr << "Hacko TURN: off. Build it with make hacko-turn, "
+                   "then restart Hacko.\n";
+    }
+    return;
+  }
+  if (g_turnSecret.empty()) {
+    g_turnSecret = randomHex(32);
+    g_turnSecretGenerated = true;
+  }
+  pid_t pid = launchTurnChild(bin, publicIp);
+  if (pid < 0 || !turnChildAlive(pid)) {
+    g_turnReady = false;
+    std::cerr << "Hacko TURN: hacko-turn did not start, so call "
+                 "config will not include TURN. Check port "
+              << g_turnPort << " udp/tcp is free.\n";
+    if (!g_turnSecretGenerated) {
+      // A separate hacko-turn with the same secret may already run.
+      g_turnReady = true;
+      std::cerr << "Hacko TURN: using the hacko-turn already at "
+                << g_turnHost << ":" << g_turnPort << ".\n";
+    }
+    return;
+  }
+  g_turnPid = pid;
+  g_turnReady = true;
+  std::cerr << "Hacko TURN: on at " << g_turnHost << ":" << g_turnPort
+            << ". Open " << g_turnPort
+            << " udp/tcp and 49152-49451 udp.\n";
+  std::thread(monitorTurnChild, bin, publicIp).detach();
+}
+static void stopHackoTurnSignal(int) {
+  g_turnStopping = 1;
+  if (g_turnPid > 0) kill(g_turnPid, SIGTERM);
+  _exit(0);
+}
 
 
 static std::mutex g_logMutex;
@@ -14261,65 +14452,46 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
   if (route == "/api/call/config" && method == "GET") {
     if (user.role == "guest")
       return featErr(out, 403, "Guests cannot use call relay.");
+    if (!rateAllow("call-config:" + user.id, 60, 60))
+      return featErr(out, 429, "Slow down a bit.");
     Json servers = Json::array();
-    const char* stun = std::getenv("STUN_URL");
-    Json stunEntry = Json::object();
-    Json stunUrls = Json::array();
-    stunUrls.arr.push_back(Json::string(
-        stun && *stun ? stun : "stun:stun.l.google.com:19302"));
-    stunEntry.set("urls", stunUrls);
-    servers.arr.push_back(stunEntry);
-    const char* turnEnv = std::getenv("HACKO_TURN_URL");
-    if (!turnEnv || !*turnEnv) turnEnv = std::getenv("TURN_URL");
-    if (turnEnv && *turnEnv) {
-      std::string turnUrl = turnEnv;
+    if (!g_turnHost.empty() && !g_turnSecret.empty() && g_turnReady) {
+      // Own STUN and TURN only, with a time limited credential tied
+      // to this signed in user. The secret never leaves the server.
+      long long ttl = 3600;
+      const char* ttlEnv = std::getenv("HACKO_TURN_TTL");
+      if (ttlEnv && *ttlEnv) {
+        long long want = std::atoll(ttlEnv);
+        if (want >= 60 && want <= 86400) ttl = want;
+      }
+      std::string userPart = user.id;
+      for (char& c : userPart)
+        if (c == ':' || c == ' ') c = '-';
+      std::string username =
+          std::to_string(nowSec() + ttl) + ":" + userPart;
+      unsigned char mac[EVP_MAX_MD_SIZE];
+      unsigned int macLen = 0;
+      HMAC(EVP_sha1(), g_turnSecret.data(),
+           static_cast<int>(g_turnSecret.size()),
+           reinterpret_cast<const unsigned char*>(username.data()),
+           username.size(), mac, &macLen);
+      std::string credential =
+          b64Encode(std::string(reinterpret_cast<char*>(mac), macLen));
+      std::string base = g_turnHost + ":" + std::to_string(g_turnPort);
+      Json stunEntry = Json::object();
+      Json stunUrls = Json::array();
+      stunUrls.arr.push_back(Json::string("stun:" + base));
+      stunEntry.set("urls", stunUrls);
+      servers.arr.push_back(stunEntry);
       Json turnEntry = Json::object();
       Json turnUrls = Json::array();
-      const char* secretEnv = std::getenv("HACKO_TURN_SECRET");
-      if (!secretEnv || !*secretEnv) secretEnv = std::getenv("TURN_SECRET");
-      if (secretEnv && *secretEnv) {
-        // Time limited credentials for hacko-turn or coturn use-auth-secret.
-        // username = expiry:userid, credential is an HMAC of the username.
-        // The secret itself never leaves the server.
-        long long ttl = 3600;
-        const char* ttlEnv = std::getenv("HACKO_TURN_TTL");
-        if (ttlEnv && *ttlEnv) {
-          long long want = std::atoll(ttlEnv);
-          if (want >= 60 && want <= 86400) ttl = want;
-        }
-        std::string userPart = user.id;
-        for (char& c : userPart)
-          if (c == ':' || c == ' ') c = '-';
-        std::string username =
-            std::to_string(nowSec() + ttl) + ":" + userPart;
-        unsigned char mac[EVP_MAX_MD_SIZE];
-        unsigned int macLen = 0;
-        HMAC(EVP_sha1(), secretEnv, static_cast<int>(std::strlen(secretEnv)),
-             reinterpret_cast<const unsigned char*>(username.data()),
-             username.size(), mac, &macLen);
-        std::string credential = b64Encode(
-            std::string(reinterpret_cast<char*>(mac), macLen));
-        // Offer the same server over UDP and TCP. turns: stays as given.
-        std::string base = turnUrl;
-        size_t q = base.find('?');
-        if (q != std::string::npos) base = base.substr(0, q);
-        if (base.rfind("turn:", 0) == 0) {
-          turnUrls.arr.push_back(Json::string(base + "?transport=udp"));
-          turnUrls.arr.push_back(Json::string(base + "?transport=tcp"));
-        } else {
-          turnUrls.arr.push_back(Json::string(turnUrl));
-        }
-        turnEntry.set("urls", turnUrls);
-        turnEntry.set("username", Json::string(username));
-        turnEntry.set("credential", Json::string(credential));
-      } else {
-        turnUrls.arr.push_back(Json::string(turnUrl));
-        turnEntry.set("urls", turnUrls);
-        const char* turnUser = std::getenv("TURN_USERNAME");
-        const char* turnCred = std::getenv("TURN_CREDENTIAL");
-        if (turnUser) turnEntry.set("username", Json::string(turnUser));
-        if (turnCred) turnEntry.set("credential", Json::string(turnCred));
-      }
+      turnUrls.arr.push_back(
+          Json::string("turn:" + base + "?transport=udp"));
+      turnUrls.arr.push_back(
+          Json::string("turn:" + base + "?transport=tcp"));
+      turnEntry.set("urls", turnUrls);
+      turnEntry.set("username", Json::string(username));
+      turnEntry.set("credential", Json::string(credential));
       servers.arr.push_back(turnEntry);
     }
     Json root = Json::object();
@@ -17280,6 +17452,9 @@ int main(int argc, char** argv) {
     }
   }
   std::thread(backgroundLoop).detach();
+  startHackoTurn();
+  std::signal(SIGTERM, stopHackoTurnSignal);
+  std::signal(SIGINT, stopHackoTurnSignal);
 
   int serverFd = socket(AF_INET, SOCK_STREAM, 0);
   if (serverFd < 0) { std::perror("socket"); return 1; }

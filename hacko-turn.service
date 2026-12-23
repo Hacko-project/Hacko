@@ -6,12 +6,18 @@ After=network.target
 Type=simple
 User=hacko
 WorkingDirectory=/opt/hacko
-# Shared with hacko.service. Needs HACKO_TURN_SECRET and
-# HACKO_TURN_EXTERNAL_IP in this file. See SERVER.md.
+# Separate TURN server only. Same server setup does not need this:
+# set TURN_PUBLIC_IP in hacko.env and hacko.service auto starts
+# hacko-turn. If you use this unit on the Hacko machine, set
+# HACKO_TURN_AUTOSTART=0 in hacko.env or both fight for port 3478.
+# Needs TURN_PUBLIC_IP and HACKO_TURN_SECRET in hacko.env.
 EnvironmentFile=-/opt/hacko/hacko.env
 Environment=HACKO_TURN_PORT=3478
 Environment=HACKO_TURN_RELAY_MIN=49152
 Environment=HACKO_TURN_RELAY_MAX=49451
+Environment=HACKO_TURN_MAX_ALLOCATIONS=300
+Environment=HACKO_TURN_MAX_PER_USER=12
+Environment=HACKO_TURN_MAX_PER_IP=24
 ExecStart=/opt/hacko/hacko-turn
 Restart=always
 RestartSec=3

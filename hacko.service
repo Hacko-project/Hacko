@@ -9,6 +9,9 @@ WorkingDirectory=/opt/hacko
 Environment=PORT=3000
 Environment=DATA_FILE=/opt/hacko/data/hacko.db
 EnvironmentFile=-/opt/hacko/hacko.env
+# Calls TURN: put TURN_PUBLIC_IP=YOUR_PUBLIC_IP in hacko.env and
+# Hacko auto starts /opt/hacko/hacko-turn. Open 3478 udp/tcp and
+# 49152-49451 udp. See SERVER.md, Calls and TURN.
 Environment=UPLOAD_DIR=/opt/hacko/data/uploads
 Environment=COOKIE_SECURE=1
 ExecStart=/opt/hacko/hacko-server

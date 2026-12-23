@@ -26,8 +26,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 RUN useradd -m hacko && mkdir -p /app/data/uploads && chown -R hacko:hacko /app
 COPY --from=build /app/hacko-server ./hacko-server
+COPY --from=build /app/hacko-turn ./hacko-turn
 COPY public ./public
 USER hacko
 ENV PORT=3000 DATA_FILE=/app/data/hacko.db UPLOAD_DIR=/app/data/uploads
-EXPOSE 3000
+EXPOSE 3000 3478/udp 3478/tcp
 CMD ["./hacko-server"]

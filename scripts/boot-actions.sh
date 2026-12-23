@@ -9,33 +9,19 @@ mkdir -p data/uploads
 if [ -z "${HACKO_ENCRYPTION_KEY:-}" ]; then unset HACKO_ENCRYPTION_KEY; fi
 
 # TURN for calls. Honest limit: a GitHub Actions runner has no inbound
-# UDP and the tunnel below only carries HTTP, so a TURN server running
-# here cannot relay calls for outside users. TURN must run on a real
-# server or VPS with a public IP and open UDP ports. If you have one,
-# set TURN_PUBLIC_IP to its address and HACKO_TURN_SECRET to the same
-# secret that server uses, and call config will include it.
-TURN_PID=""
-if [ -z "${HACKO_TURN_SECRET:-}" ]; then
-  HACKO_TURN_SECRET="$(openssl rand -hex 32 2> /dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-  export HACKO_TURN_SECRET
-  echo "Made a TURN secret for this run. It is not printed."
-  echo "An outside TURN server needs this same secret to accept the"
-  echo "credentials Hacko hands out, so set HACKO_TURN_SECRET yourself"
-  echo "if TURN runs somewhere else."
-fi
-if [ -x ./hacko-turn ]; then
-  HACKO_TURN_EXTERNAL_IP="${TURN_PUBLIC_IP:-}" ./hacko-turn &
-  TURN_PID=$!
-  echo "hacko-turn started here on port 3478."
-  echo "On Actions this will not relay for outside users: no inbound"
-  echo "UDP reaches this runner. It only helps local testing."
-fi
-if [ -n "${TURN_PUBLIC_IP:-}" ]; then
+# UDP and the tunnel below only carries HTTP, so TURN cannot run here
+# for outside users. It must run on a real server or VPS with a public
+# IP and open UDP ports. If you have one, set TURN_PUBLIC_IP to its
+# address and HACKO_TURN_SECRET to the same secret that server uses.
+# Hacko then gives signed in users its own STUN and TURN config.
+export HACKO_TURN_AUTOSTART=0
+if [ -n "${TURN_PUBLIC_IP:-}" ] && [ -n "${HACKO_TURN_SECRET:-}" ]; then
   export HACKO_TURN_EXTERNAL_IP="$TURN_PUBLIC_IP"
-  export HACKO_TURN_URL="${HACKO_TURN_URL:-turn:$TURN_PUBLIC_IP:3478}"
-  echo "Call config will include TURN at $HACKO_TURN_URL"
-  echo "That address must be a real server with 3478 udp/tcp and the"
-  echo "relay range open. This runner alone is not enough."
+  echo "Call config will include Hacko TURN at turn:$TURN_PUBLIC_IP:${HACKO_TURN_PORT:-3478}"
+  echo "That must be a real server with 3478 udp/tcp and 49152-49451 udp open."
+elif [ -n "${TURN_PUBLIC_IP:-}" ]; then
+  echo "TURN_PUBLIC_IP is set but HACKO_TURN_SECRET is not, so TURN is off."
+  echo "Set the same secret as the outside hacko-turn server."
 else
   echo "No TURN_PUBLIC_IP set, so call config will not include TURN."
   echo "Calls that need TURN will not connect from strict networks."
@@ -43,7 +29,7 @@ fi
 
 PORT=3000 DATA_FILE="$PWD/data/hacko.db" UPLOAD_DIR="$PWD/data/uploads" ./hacko-server &
 SERVER_PID=$!
-trap "kill $SERVER_PID $TURN_PID 2>/dev/null" EXIT
+trap "kill $SERVER_PID 2>/dev/null" EXIT
 
 READY=""
 for i in $(seq 1 30); do

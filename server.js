@@ -14,6 +14,7 @@ const crypto = require('crypto');
 const dns = require('dns').promises;
 const net = require('net');
 const zlib = require('zlib');
+const { spawn } = require('child_process');
 let DatabaseSync = null;
 try { DatabaseSync = require('node:sqlite').DatabaseSync; } catch (e) {}
 // Load a .env file next to server.js when present, so double-clicking
@@ -39,6 +40,171 @@ const MYSQL_CONFIG = {
 
 const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
+
+// Our own TURN for calls. Minimal setup on a VPS or public server:
+//   TURN_PUBLIC_IP=YOUR_PUBLIC_IP node server.js
+// Hacko starts ./hacko-turn itself and makes a shared secret for this
+// run when HACKO_TURN_SECRET is not set. Open 3478 udp/tcp and
+// 49152-49451 udp. No outside STUN or TURN service is used.
+// TURN on another server: set TURN_PUBLIC_IP, the same
+// HACKO_TURN_SECRET there and here, and HACKO_TURN_AUTOSTART=0 here.
+// HACKO_TURN_URL=turn:your-domain:3478 is optional, for a domain name.
+const turnPublicIp = process.env.TURN_PUBLIC_IP ||
+  process.env.HACKO_TURN_EXTERNAL_IP || '';
+const turnUrlRaw = process.env.HACKO_TURN_URL || '';
+let turnHost = '';
+let turnPort = Number(process.env.HACKO_TURN_PORT || 3478);
+if (turnUrlRaw) {
+  const m = /^turn:(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::(\d+))?$/
+    .exec(turnUrlRaw.trim());
+  if (m) {
+    turnHost = m[1];
+    if (m[2]) turnPort = Number(m[2]);
+  } else {
+    console.error('Hacko TURN: HACKO_TURN_URL must look like ' +
+      'turn:your-domain:3478. TURN is off.');
+  }
+}
+if (!turnHost && turnPublicIp) {
+  if (net.isIPv4(turnPublicIp)) turnHost = turnPublicIp;
+  else console.error('Hacko TURN: TURN_PUBLIC_IP must be an IPv4 ' +
+    'address, not a domain name. TURN is off.');
+}
+if (!(turnPort >= 1 && turnPort <= 65535)) turnPort = 3478;
+let turnSecret = process.env.HACKO_TURN_SECRET || '';
+let turnSecretGenerated = false;
+let turnChild = null;
+let turnReady = false;
+let turnStopping = false;
+let turnRestarts = 0;
+function turnBinPath() {
+  if (process.env.HACKO_TURN_BIN) return process.env.HACKO_TURN_BIN;
+  const plain = path.join(__dirname, 'hacko-turn');
+  if (fs.existsSync(plain)) return plain;
+  const exe = plain + '.exe';
+  return fs.existsSync(exe) ? exe : plain;
+}
+function startHackoTurn(done) {
+  const finish = () => { if (done) done(); };
+  if (!turnHost) {
+    console.error('Hacko TURN: off. Set TURN_PUBLIC_IP to this ' +
+      'server public IPv4 address to turn it on.');
+    return finish();
+  }
+  const autostart = process.env.HACKO_TURN_AUTOSTART !== '0' &&
+    net.isIPv4(turnPublicIp);
+  if (!autostart) {
+    if (turnSecret) {
+      turnReady = true;
+      console.error('Hacko TURN: using hacko-turn at ' + turnHost +
+        ':' + turnPort + ' (not auto started here).');
+    } else {
+      console.error('Hacko TURN: off. Set HACKO_TURN_SECRET to the ' +
+        'same secret as hacko-turn, or run TURN on this server.');
+    }
+    return finish();
+  }
+  const bin = turnBinPath();
+  if (!fs.existsSync(bin)) {
+    if (turnSecret) {
+      turnReady = true;
+      console.error('Hacko TURN: hacko-turn binary not found here, ' +
+        'using the one at ' + turnHost + ':' + turnPort + '.');
+    } else {
+      console.error('Hacko TURN: off. Build it with make hacko-turn, ' +
+        'then restart Hacko.');
+    }
+    return finish();
+  }
+  if (!turnSecret) {
+    turnSecret = crypto.randomBytes(32).toString('hex');
+    turnSecretGenerated = true;
+  }
+  let settled = false;
+  const settle = () => {
+    if (!settled) { settled = true; finish(); }
+  };
+  const launch = () => {
+    if (turnStopping) return;
+    try {
+      turnChild = spawn(bin, [], {
+        cwd: __dirname,
+        env: Object.assign({}, process.env, {
+          HACKO_TURN_SECRET: turnSecret,
+          TURN_PUBLIC_IP: turnPublicIp,
+          HACKO_TURN_EXTERNAL_IP: turnPublicIp,
+          HACKO_TURN_PORT: String(turnPort)
+        }),
+        stdio: ['ignore', 'inherit', 'inherit']
+      });
+    } catch (e) {
+      turnReady = false;
+      console.error('Hacko TURN: could not start hacko-turn.');
+      settle();
+      return;
+    }
+    turnChild.on('error', () => {
+      turnReady = false;
+      console.error('Hacko TURN: could not start hacko-turn.');
+      settle();
+    });
+    turnChild.on('exit', (code) => {
+      const wasReady = turnReady;
+      turnChild = null;
+      turnReady = false;
+      if (turnStopping) return;
+      if (!wasReady && turnSecretGenerated) {
+        console.error('Hacko TURN: hacko-turn did not start, so ' +
+          'call config will not include TURN. Check port ' + turnPort +
+          ' udp/tcp is free.');
+        settle();
+        return;
+      }
+      if (turnRestarts < 10) {
+        turnRestarts++;
+        console.error('Hacko TURN: hacko-turn stopped, restarting it.');
+        setTimeout(launch, 2000).unref();
+      } else {
+        console.error('Hacko TURN: hacko-turn keeps stopping. ' +
+          'Calls that need TURN will not connect.');
+      }
+      settle();
+    });
+    setTimeout(() => {
+      if (turnChild && !turnChild.killed) {
+        turnReady = true;
+        console.error('Hacko TURN: on at ' + turnHost + ':' + turnPort +
+          '. Open ' + turnPort + ' udp/tcp and 49152-49451 udp.');
+      }
+      settle();
+    }, 250);
+  };
+  launch();
+}
+function stopHackoTurn() {
+  turnStopping = true;
+  if (turnChild) {
+    try { turnChild.kill('SIGTERM'); } catch (e) {}
+    turnChild = null;
+  }
+}
+function turnIceServers(user) {
+  if (!turnHost || !turnSecret || !turnReady) return [];
+  let ttl = 3600;
+  const want = Number(process.env.HACKO_TURN_TTL);
+  if (want >= 60 && want <= 86400) ttl = Math.floor(want);
+  const username = Math.floor(Date.now() / 1000) + ttl + ':' +
+    String(user.id).replace(/[: ]/g, '-');
+  const credential = crypto.createHmac('sha1', turnSecret)
+    .update(username).digest('base64');
+  const base = turnHost + ':' + turnPort;
+  return [
+    { urls: ['stun:' + base] },
+    { urls: ['turn:' + base + '?transport=udp',
+             'turn:' + base + '?transport=tcp'],
+      username, credential }
+  ];
+}
 const RAW_DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.db');
 // DATA_FILE points at the .db file. A .json path is the old format: its
 // contents are imported once into the sibling .db file.
@@ -12938,37 +13104,11 @@ async function handleApi(req, res, url) {
   if (route === '/api/call/config' && method === 'GET') {
     if (isGuest(user))
       return sendError(res, 403, 'Guests cannot use call relay.');
-    const iceServers = [{ urls: [process.env.STUN_URL ||
-      'stun:stun.l.google.com:19302'] }];
-    const turnUrl = process.env.HACKO_TURN_URL || process.env.TURN_URL;
-    if (turnUrl) {
-      const secret = process.env.HACKO_TURN_SECRET ||
-        process.env.TURN_SECRET;
-      if (secret) {
-        // Time limited credentials for hacko-turn or coturn
-        // use-auth-secret. The secret itself never leaves the server.
-        let ttl = 3600;
-        const want = Number(process.env.HACKO_TURN_TTL);
-        if (want >= 60 && want <= 86400) ttl = Math.floor(want);
-        const username = Math.floor(Date.now() / 1000) + ttl + ':' +
-          String(user.id).replace(/[: ]/g, '-');
-        const credential = crypto.createHmac('sha1', secret)
-          .update(username).digest('base64');
-        const base = String(turnUrl).split('?')[0];
-        const urls = base.startsWith('turn:')
-          ? [base + '?transport=udp', base + '?transport=tcp']
-          : [turnUrl];
-        iceServers.push({ urls, username, credential });
-      } else {
-        const turn = { urls: [turnUrl] };
-        if (process.env.TURN_USERNAME)
-          turn.username = process.env.TURN_USERNAME;
-        if (process.env.TURN_CREDENTIAL)
-          turn.credential = process.env.TURN_CREDENTIAL;
-        iceServers.push(turn);
-      }
-    }
-    return sendJson(res, 200, { iceServers });
+    if (!rateAllow('call-config:' + user.id, 60, 60))
+      return sendError(res, 429, 'Slow down a bit.');
+    // Own STUN and TURN only. Empty when TURN is not set up, so the
+    // browser uses host candidates and no outside service.
+    return sendJson(res, 200, { iceServers: turnIceServers(user) });
   }
   if ((route === '/api/call/signal' || route === '/api/calls/signal' ||
        route === '/api/call-signal') && method === 'POST') {
@@ -13193,11 +13333,14 @@ const server = http.createServer(async (req, res) => {
 if (require.main === module) {
   oauthEnsureProvider();
   saveDb();
-  server.listen(PORT, HOST, () => {
-    console.log('Hacko running at http://localhost:' + PORT);
+  startHackoTurn(() => {
+    server.listen(PORT, HOST, () => {
+      console.log('Hacko running at http://localhost:' + PORT);
+    });
   });
   for (const signal of ['SIGTERM', 'SIGINT']) {
     process.on(signal, () => {
+      stopHackoTurn();
       try {
         saveDb();
         if (sql) {

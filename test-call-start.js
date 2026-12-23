@@ -247,7 +247,7 @@ function makeTab(me, users, routeSignal, opts) {
       if (route === '/api/call/config') {
         if (opts.configFails) throw new Error('config unavailable');
         return { iceServers: [
-          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:turn.example.com:3478' },
           { urls: 'turn:turn.example.com:3478',
             username: 'turn-user-do-not-show', credential: TURN_SECRET }
         ] };

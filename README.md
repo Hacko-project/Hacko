@@ -77,6 +77,11 @@ microphone on plain HTTP except localhost.
 Node version also works: `node server.js`. Same idea, SQLite and
 encryption included. C++ is the main one.
 
+Calls TURN is built in, no outside STUN or TURN service. On a VPS
+set `TURN_PUBLIC_IP=YOUR_PUBLIC_IP`, open 3478 udp/tcp and
+49152-49451 udp, and Hacko starts its own `hacko-turn`. See
+SERVER.md, Calls and TURN.
+
 ## Test
 
 ```
@@ -93,6 +98,7 @@ node test-mysql.js
 node test-mysql-node.js
 node test-sql.js
 node test-password-reset.js
+node test-turn.js
 ```
 
 sami9889

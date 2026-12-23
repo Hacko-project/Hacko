@@ -1370,8 +1370,10 @@ async function main() {
       toUserId: bobId, kind: 'explode', data: {} });
     check('bad call kind rejected', badCall.status === 400);
     const callConfig = await alice.call('GET', '/api/call/config');
-    check('call config has STUN', callConfig.status === 200 &&
-      JSON.stringify(callConfig.data.iceServers).includes('stun:'));
+    check('call config empty with no TURN set, no outside STUN',
+      callConfig.status === 200 &&
+      Array.isArray(callConfig.data.iceServers) &&
+      callConfig.data.iceServers.length === 0);
     for (const kind of ['accept', 'decline', 'join', 'leave', 'end',
                         'screen-start', 'screen-stop', 'offer', 'answer',
                         'ice', 'hangup']) {

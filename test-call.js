@@ -237,7 +237,7 @@ function makeTab(me, users, routeSignal) {
     api: async (route, opts) => {
       opts = opts || {};
       if (route === '/api/call/config')
-        return { iceServers: [{ urls: ['stun:stun.l.google.com:19302'] }] };
+        return { iceServers: [{ urls: ['stun:127.0.0.1:3478'] }] };
       if (route === '/api/call/signal') {
         tab.signalsSent.push(opts.body);
         // Deliver to the other tab like the server SSE relay does.
@@ -468,11 +468,8 @@ async function main() {
     // ICE config shape RTCPeerConnection expects.
     const config = await alice.client.call('GET', '/api/call/config');
     const ice = config.data.iceServers;
-    check('call config iceServers shape', config.status === 200 &&
-      Array.isArray(ice) && ice.length >= 1 &&
-      (typeof ice[0].urls === 'string' || Array.isArray(ice[0].urls)) &&
-      String(Array.isArray(ice[0].urls) ? ice[0].urls[0] : ice[0].urls)
-        .startsWith('stun:'));
+    check('call config empty with no TURN set, no outside STUN',
+      config.status === 200 && Array.isArray(ice) && ice.length === 0);
 
     const sseA = sseCollect(base, alice.client);
     const sseB = sseCollect(base, bob.client);
