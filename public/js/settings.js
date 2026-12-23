@@ -606,7 +606,8 @@
       '<div class="panel-section"><div class="field-label">Health and metrics</div>' +
       '<div id="admin-metrics"><p class="panel-note">Loading...</p></div></div>' +
       '<div class="panel-section"><div class="field-label">People</div>' +
-      '<div id="admin-users"></div></div>' +
+      '<div id="admin-users"></div>' +
+      '<div id="admin-reset-result"></div></div>' +
       '<div class="panel-section"><div class="field-label">Word filter</div>' +
       '<div id="admin-wordfilter"></div></div>' +
       '<div class="panel-section"><div class="field-label">Custom commands</div>' +
@@ -651,7 +652,11 @@
         esc(user.id) + '">Timeout 10m</button>' +
         '<button type="button" class="btn-secondary small-btn" data-admin-ban="' +
         esc(user.id) + '" data-banned="' + (user.banned ? '1' : '0') + '">' +
-        (user.banned ? 'Unban' : 'Ban') + '</button></div>';
+        (user.banned ? 'Unban' : 'Ban') + '</button>' +
+        (user.bot ? '' :
+          '<button type="button" class="btn-secondary small-btn" ' +
+          'data-admin-reset="' + esc(user.id) + '">Reset password</button>') +
+        '</div>';
     }).join('');
     usersBox.querySelectorAll('[data-admin-role]').forEach(function (select) {
       select.onchange = async function () {
@@ -683,6 +688,36 @@
           if (user) user.banned = next;
           H.toast(next ? 'Banned' : 'Unbanned');
           renderAdmin(body);
+        } catch (err) { H.toast(err.message); }
+      };
+    });
+
+    usersBox.querySelectorAll('[data-admin-reset]').forEach(function (btn) {
+      btn.onclick = async function () {
+        var user = H.userById(btn.dataset.adminReset);
+        var name = user ? user.username : 'that user';
+        if (!window.confirm('Make a one time password reset code for @' +
+            name + '? It lasts one hour.')) return;
+        try {
+          var data = await H.api('/api/admin/password-reset', {
+            method: 'POST', body: { userId: btn.dataset.adminReset } });
+          var box = body.querySelector('#admin-reset-result');
+          box.innerHTML = '';
+          var note = document.createElement('p');
+          note.className = 'panel-note';
+          note.textContent = 'Reset code for @' + name +
+            ' (one hour, one use). Give them this code or link. ' +
+            'They pick their own new password.';
+          var codeLine = document.createElement('p');
+          codeLine.textContent = data.code;
+          var linkLine = document.createElement('p');
+          var link = document.createElement('a');
+          link.href = data.url;
+          link.textContent = window.location.origin + data.url;
+          linkLine.appendChild(link);
+          box.appendChild(note);
+          box.appendChild(codeLine);
+          box.appendChild(linkLine);
         } catch (err) { H.toast(err.message); }
       };
     });

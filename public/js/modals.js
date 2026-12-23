@@ -3,119 +3,6 @@
   var state = H.state;
   var $ = H.$;
   var esc = H.esc;
-  var profilePublicItem = null;
-  var profileFields = [];
-  var profileFieldValues = {};
-  var profileFieldsLoaded = false;
-
-  function itemData(item) {
-    return item && item.data && typeof item.data === 'object' ? item.data : {};
-  }
-  async function loadProfileFields(userId, includePrivateFallback) {
-    var requests = [
-      H.api('/api/extras?kind=custom_profile_field'),
-      H.api('/api/extras?kind=profile_public&targetId=' + encodeURIComponent(userId))
-    ];
-    if (includePrivateFallback) requests.push(H.api('/api/extras?kind=profile_extra'));
-    var results = await Promise.all(requests);
-    var publicItems = Array.isArray(results[1].items) ? results[1].items : [];
-    var publicItem = publicItems.find(function (item) {
-      return item.ownerId === userId && item.targetId === userId;
-    }) || null;
-    var legacyItems = includePrivateFallback && Array.isArray(results[2].items)
-      ? results[2].items : [];
-    var legacyItem = legacyItems.find(function (item) {
-      return item.ownerId === userId;
-    });
-    return {
-      fields: Array.isArray(results[0].items) ? results[0].items : [],
-      item: publicItem,
-      values: Object.assign({}, itemData(legacyItem), itemData(publicItem))
-    };
-  }
-  function customFieldHtml(fields, values) {
-    return fields.map(function (field) {
-      var definition = itemData(field);
-      var key = 'field_' + field.id;
-      return '<label>' + esc(definition.label || 'Profile field') +
-        ' <input data-profile-field="' + esc(key) + '" maxlength="120" value="' +
-        esc(values[key] || '') + '" placeholder="' + esc(definition.hint || '') + '"></label>';
-    }).join('');
-  }
-  async function refreshProfileFieldEditor() {
-    var loaded = await loadProfileFields(state.me.id, true);
-    profileFields = loaded.fields;
-    profilePublicItem = loaded.item;
-    profileFieldValues = loaded.values;
-    profileFieldsLoaded = true;
-    $('profile-title').value = profileFieldValues.title || '';
-    $('profile-custom-fields').innerHTML = customFieldHtml(profileFields, profileFieldValues);
-    renderCustomFieldAdmin();
-  }
-  function renderCustomFieldAdmin() {
-    var box = $('profile-custom-management');
-    if (!H.isAdmin()) { box.innerHTML = ''; return; }
-    box.innerHTML = '<section class="profile-field-admin"><h3>Custom profile fields</h3>' +
-      '<p class="modal-sub">Add optional fields for everyone, such as “Cat or dog”.</p>' +
-      (profileFields.length ? '<ul class="profile-field-admin-list">' +
-        profileFields.map(function (field) {
-          var definition = itemData(field);
-          return '<li><span><strong>' + esc(definition.label || 'Profile field') +
-            '</strong>' + (definition.hint ? '<small>' + esc(definition.hint) + '</small>' : '') +
-            '</span><button type="button" class="btn-secondary small-btn" data-profile-field-delete="' +
-            esc(field.id) + '">Remove</button></li>';
-        }).join('') + '</ul>' : '<p class="panel-note">No custom fields yet.</p>') +
-      '<div class="profile-field-admin-form"><label>Field name <input id="profile-field-label" maxlength="40" placeholder="Cat or dog"></label>' +
-      '<label>Hint (optional) <input id="profile-field-hint" maxlength="100" placeholder="e.g. Cat, dog, both"></label>' +
-      '<button type="button" class="btn-secondary" id="profile-field-add">Add field</button></div></section>';
-    var add = box.querySelector('#profile-field-add');
-    add.onclick = async function () {
-      var label = box.querySelector('#profile-field-label').value.trim();
-      if (!label) { H.toast('Enter a field name first.'); return; }
-      try {
-        await H.api('/api/extras', {
-          method: 'POST',
-          body: { kind: 'custom_profile_field', data: {
-            label: label, hint: box.querySelector('#profile-field-hint').value.trim()
-          } }
-        });
-        await refreshProfileFieldEditor();
-      } catch (err) { showProfileError(err); }
-    };
-    box.querySelectorAll('[data-profile-field-delete]').forEach(function (button) {
-      button.onclick = async function () {
-        try {
-          await H.api('/api/extras/' + encodeURIComponent(button.dataset.profileFieldDelete),
-            { method: 'DELETE' });
-          await refreshProfileFieldEditor();
-        } catch (err) { showProfileError(err); }
-      };
-    });
-  }
-  function showProfileError(err) {
-    var error = $('profile-error');
-    error.textContent = err && err.message ? err.message : String(err);
-    error.classList.remove('hidden');
-  }
-  async function saveProfileFields() {
-    var values = Object.assign({}, profileFieldValues, {
-      title: $('profile-title').value.trim()
-    });
-    $('profile-custom-fields').querySelectorAll('[data-profile-field]').forEach(function (input) {
-      values[input.dataset.profileField] = input.value.trim();
-    });
-    if (profilePublicItem) {
-      await H.api('/api/extras/' + encodeURIComponent(profilePublicItem.id),
-        { method: 'PATCH', body: { data: values } });
-    } else {
-      var result = await H.api('/api/extras', {
-        method: 'POST',
-        body: { kind: 'profile_public', targetId: state.me.id, data: values }
-      });
-      profilePublicItem = result.item || null;
-    }
-    profileFieldValues = values;
-  }
   H.OVERLAYS = ['search-overlay', 'modal', 'dm-modal', 'members-modal',
     'channel-settings-modal', 'forward-modal', 'remind-modal', 'poll-modal',
     'help-modal', 'user-modal', 'profile-modal', 'confirm-modal',
@@ -386,7 +273,7 @@
     setTimeout(function () { $('poll-question').focus(); }, 30);
   };
 
-  H.openUserProfile = async function (userId) {
+  H.openUserProfile = function (userId) {
     var user = H.userById(userId);
     if (!user) return;
     state.profileUserId = userId;
@@ -410,19 +297,14 @@
     if (user.timezone) rows.push(['Timezone', user.timezone + (localTime ? ' - ' + localTime + ' there' : '')]);
     rows.push(['Presence', H.presenceLabel(user)]);
     $('user-profile-body').innerHTML =
-    /*avatar*/
-      '<div class="user-profile-head"><div class="user-profile-avatar">' +
-      H.avatarHtml(user.displayName, false, user) + '</div>' +
-      '<div class="user-profile-heading"><div class="user-profile-name">' + esc(user.displayName) + '</div>' +
-      '<div class="user-profile-title" id="user-profile-title"></div>' +
+      '<div class="user-profile-head">' + H.avatarHtml(user.displayName, false, user) +
+      '<div><div class="user-profile-name">' + esc(user.displayName) + '</div>' +
       '<div class="people-status">@' + esc(user.username) +
       (user.bot ? ' (bot)' : '') + (user.admin ? ' (admin)' : '') + '</div></div></div>' +
       rows.map(function (row) {
         return '<div class="profile-row"><span>' + esc(row[0]) + '</span><span>' +
           esc(row[1]) + '</span></div>';
       }).join('') +
-      /*loadin*/
-      '<div id="user-custom-profile-fields"><p class="panel-note">Loading profile fields...</p></div>' +
       H.linkList(user.links).map(function (link) {
         return '<div class="profile-row"><span>Link</span><span><a href="' +
           esc(link.url) + '" target="_blank" rel="noopener noreferrer">' +
@@ -473,30 +355,6 @@
         H.openUserProfile(user.id);
       } catch (err) { H.toast(err.message); }
     };
-    /*can't load pfp fields*/
-    try {
-      var loaded = await loadProfileFields(user.id, user.id === state.me.id);
-      if (state.profileUserId !== userId) return;
-      var values = loaded.values;
-      $('user-profile-title').textContent = values.title || '';
-      var detailRows = [];
-      if (values.fullName) detailRows.push(['Full name', values.fullName]);
-      if (values.location) detailRows.push(['Location', values.location]);
-      if (values.pronunciation) detailRows.push(['Pronunciation', values.pronunciation]);
-      loaded.fields.forEach(function (field) {
-        var key = 'field_' + field.id;
-        if (values[key]) detailRows.push([itemData(field).label || 'Profile field', values[key]]);
-      });
-      $('user-custom-profile-fields').innerHTML = detailRows.map(function (row) {
-        return '<div class="profile-row"><span>' + esc(row[0]) + '</span><span>' +
-          esc(row[1]) + '</span></div>';
-      }).join('');
-    } catch (err) {
-      if (state.profileUserId === userId) {
-        $('user-custom-profile-fields').innerHTML =
-          '<p class="panel-error">Could not load profile fields: ' + esc(err.message) + '</p>';
-      }
-    }
   };
 
   function renderChoiceRows() {
@@ -525,9 +383,8 @@
   }
   H.renderChoiceRows = renderChoiceRows;
 
-  H.openProfile = async function () {
+  H.openProfile = function () {
     $('profile-display').value = state.me.displayName;
-    $('profile-title').value = '';
     $('profile-status-input').value = state.me.status || '';
     $('profile-bio').value = state.me.bio || '';
     $('profile-email').value = state.me.email || '';
@@ -547,20 +404,8 @@
     }).join('');
     $('profile-timezone').value = state.me.timezone || '';
     renderChoiceRows();
-    profilePublicItem = null;
-    profileFields = [];
-    profileFieldValues = {};
-    profileFieldsLoaded = false;
-    $('profile-custom-fields').innerHTML = '<p class="panel-note">Loading profile fields...</p>';
-    $('profile-custom-management').innerHTML = '';
     $('profile-error').classList.add('hidden');
     H.openOverlay('profile-modal');
-    try { await refreshProfileFieldEditor(); }
-    catch (err) {
-      $('profile-custom-fields').innerHTML =
-        '<p class="panel-error">Could not load profile fields: ' + esc(err.message) + '</p>';
-      showProfileError(err);
-    }
   };
 
   H.wireModals = function () {
@@ -764,7 +609,6 @@
     $('profile-form').addEventListener('submit', async function (e) {
       e.preventDefault();
       try {
-        if (profileFieldsLoaded) await saveProfileFields();
         var data = await H.api('/api/profile', {
           method: 'PATCH',
           body: {

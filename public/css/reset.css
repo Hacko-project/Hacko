@@ -1,0 +1,22 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: #ffffff; color: #111111;
+  font: 14px/1.45 Arial, Helvetica, sans-serif;
+}
+.reset-main { max-width: 420px; margin: 0 auto; padding: 32px 16px; }
+.reset-back { color: #111111; font-weight: bold; text-decoration: none; }
+.reset-main h1 { font-size: 22px; margin: 16px 0 8px; }
+.reset-note { color: #555555; margin: 0 0 16px; }
+#reset-form { display: flex; flex-direction: column; gap: 12px; }
+#reset-form label { display: flex; flex-direction: column; gap: 4px; }
+#reset-form input {
+  background: #ffffff; color: #111111; font: inherit;
+  border: 1px solid #cccccc; border-radius: 6px; padding: 8px 10px;
+}
+#reset-form button {
+  background: #111111; color: #ffffff; font: inherit; cursor: pointer;
+  border: 1px solid #111111; border-radius: 6px; padding: 9px 14px;
+}
+#reset-form button:disabled { background: #666666; border-color: #666666; }
+.reset-status { margin: 14px 0 0; }
+.reset-status a { color: #111111; }

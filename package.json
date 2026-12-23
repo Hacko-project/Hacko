@@ -17,7 +17,8 @@
     "test:turn": "node test-turn.js",
     "test:mysql": "node test-mysql.js",
     "test:mysql-node": "node test-mysql-node.js",
-    "test:sql": "node test-sql.js"
+    "test:sql": "node test-sql.js",
+    "test:password-reset": "node test-password-reset.js"
   },
   "version": "0.3.0"
 }

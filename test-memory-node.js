@@ -644,25 +644,32 @@ async function main() {
       bobExpired.data.passwordExpired === true);
     const bulkReset = await call(jar, 'POST', '/api/admin/bulk',
       { action: 'reset_password', ids: [bobId] });
-    check('bulk reset password', bulkReset.status === 200 &&
-      !!bulkReset.data.results[0].temporaryPassword);
+    check('bulk reset gives one time code, no temporary password',
+      bulkReset.status === 200 &&
+      !!bulkReset.data.results[0].code &&
+      !bulkReset.data.results[0].temporaryPassword);
     await call(jar, 'PATCH', '/api/admin/auth-policy',
       { passwordExpiryDays: 0 });
+    const bobResetJar = new Jar();
+    await call(bobResetJar, 'GET', '/');
+    const bobReset = await call(bobResetJar, 'POST',
+      '/api/auth/password-reset', {
+        code: bulkReset.data.results[0].code,
+        password: 'bobnewpass'
+      });
+    check('bob sets own password with reset code',
+      bobReset.status === 200);
     const bobResetLogin = await call(new Jar(), 'POST', '/api/login', {
-      username: 'bob',
-      password: bulkReset.data.results[0].temporaryPassword
+      username: 'bob', password: 'bobnewpass'
     });
-    check('bob logs in with temporary password',
-      bobResetLogin.status === 200);
+    check('bob logs in with new password', bobResetLogin.status === 200);
     // Restore bob password for the checks below.
     const bobRestoreJar = new Jar();
     await call(bobRestoreJar, 'POST', '/api/login', {
-      username: 'bob',
-      password: bulkReset.data.results[0].temporaryPassword
+      username: 'bob', password: 'bobnewpass'
     });
     await call(bobRestoreJar, 'POST', '/api/password', {
-      currentPassword: bulkReset.data.results[0].temporaryPassword,
-      newPassword: 'bobpass'
+      currentPassword: 'bobnewpass', newPassword: 'bobpass'
     });
 
     // Audit stream over SSE and a schedule workflow run.

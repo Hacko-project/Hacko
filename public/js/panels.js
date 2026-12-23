@@ -72,9 +72,7 @@
 
   H.openPanel = function (title, html) {
     $('panel-title').textContent = title;
-    panelEl.querySelector('.panel-card').classList.toggle('canvas-panel', title === 'Canvas');
     var body = $('panel-body');
-    body.classList.toggle('canvas-body', title === 'Canvas');
     body.innerHTML = html || '<p class="panel-note">Loading...</p>';
     H.openOverlay('panel-modal');
     return body;
@@ -404,16 +402,9 @@
     try {
       var data = await H.api('/api/channels/' + encodeURIComponent(channelId) + '/canvas');
       var text = data.text || (data.canvas && data.canvas.text) || '';
-      body.innerHTML =
-        '<div class="canvas-intro"><div class="canvas-mark" aria-hidden="true">&#9998;</div>' +
-        '<div class="canvas-intro-copy"><div class="canvas-kicker">Shared channel canvas</div>' +
-        '<p class="canvas-description">Keep plans, notes, and decisions together for everyone in this channel.</p></div></div>' +
-        '<label class="canvas-doc-label" for="canvas-text">Document</label>' +
-        '<textarea class="canvas-editor" id="canvas-text" rows="16" maxlength="20000" ' +
-        'placeholder="# Add a title&#10;&#10;Write your channel notes here..." ' +
-        'aria-label="Shared channel canvas document">' + esc(text) + '</textarea>' +
-        '<div class="canvas-footer"><span class="canvas-hint">Use Markdown-style headings and lists. Changes are shared with this channel.</span>' +
-        '<button type="button" class="btn-primary canvas-save" id="canvas-save">Save changes</button></div>';
+      body.innerHTML = '<label>Shared note<textarea id="canvas-text" rows="12" maxlength="20000">' +
+        esc(text) + '</textarea></label>' +
+        '<div class="modal-actions"><button type="button" class="btn-primary" id="canvas-save">Save</button></div>';
       body.querySelector('#canvas-save').onclick = async function () {
         try {
           await H.api('/api/channels/' + encodeURIComponent(channelId) + '/canvas', {

@@ -1876,6 +1876,10 @@ const STATIC_FILES = {
   '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
   '/js/memory.js': ['js/memory.js', 'text/javascript; charset=utf-8'],
   '/css/memory.css': ['css/memory.css', 'text/css; charset=utf-8'],
+  '/reset-password': ['reset.html', 'text/html; charset=utf-8'],
+  '/reset-password.html': ['reset.html', 'text/html; charset=utf-8'],
+  '/js/reset.js': ['js/reset.js', 'text/javascript; charset=utf-8'],
+  '/css/reset.css': ['css/reset.css', 'text/css; charset=utf-8'],
   '/sql': ['sql.html', 'text/html; charset=utf-8'],
   '/sql.html': ['sql.html', 'text/html; charset=utf-8'],
   '/js/sql.js': ['js/sql.js', 'text/javascript; charset=utf-8'],
@@ -2272,7 +2276,7 @@ const EXTRA_CHANNEL_KINDS = [
 const EXTRA_WORKSPACE_KINDS = [
   'user_group', 'bot_app', 'outgoing_webhook', 'canvas_template',
   'list_template', 'workflow_template', 'channel_template',
-  'custom_profile_field', 'profile_public', 'org_chart', 'guest_access',
+  'custom_profile_field', 'org_chart', 'guest_access',
   'external_directory', 'slash_directory', 'import_record'
 ];
 const EXTRA_ADMIN_KINDS = [
@@ -2429,10 +2433,6 @@ function extraCreateBlock(user, kind, room) {
 function extraWriteBlock(user, item, isDelete, patchData) {
   const scope = EXTRA_SCOPE[item.kind];
   if (user.banned) return [403, 'Your account is banned.'];
-  //edit pfp fields
-  if (item.kind === 'profile_public')
-    return item.ownerId === user.id ? null
-      : [403, 'You can only edit your own profile fields.'];
   if (scope === 'private')
     return item.ownerId === user.id ? null
       : [403, 'Only the owner can do that.'];
@@ -3195,10 +3195,6 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
       sendError(res, 400, 'Target is not valid.');
       return true;
     }
-    if (kind === 'profile_public' && targetId !== user.id) {
-      sendError(res, 403, 'You can only edit your own profile fields.');
-      return true;
-    }
     let data;
     if (body.data && typeof body.data === 'object' &&
         !Array.isArray(body.data)) {
@@ -3297,11 +3293,6 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
       created: Date.now(), updated: Date.now()
     };
     if (!Array.isArray(db.slackExtras)) db.slackExtras = [];
-    if (kind === 'profile_public' && db.slackExtras.some(e =>
-      e.kind === kind && e.ownerId === user.id && e.targetId === user.id)) {
-      sendError(res, 409, 'Profile fields already exist.');
-      return true;
-    }
     db.slackExtras.push(item);
     saveDb();
     audit('extra_created', 'user=' + user.username + ' kind=' + kind +
@@ -3352,11 +3343,6 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
         (body.targetId !== undefined &&
          typeof body.targetId !== 'string')) {
       sendError(res, 400, 'Item is not valid.');
-      return true;
-    }
-    if (item.kind === 'profile_public' && body.targetId !== undefined &&
-        body.targetId !== user.id) {
-      sendError(res, 403, 'You can only edit your own profile fields.');
       return true;
     }
     let patch = null;
@@ -5797,12 +5783,31 @@ function userMeta(userId) {
   return meta && typeof meta === 'object' ? meta : {};
 }
 function setPasswordChanged(user) {
+  const now = Date.now();
   const meta = userMeta(user.id);
-  meta.passwordChangedAt = Date.now();
+  meta.passwordChangedAt = now;
   setExtra('user_meta:' + user.id, meta);
+  if (!Array.isArray(db.slackExtras)) db.slackExtras = [];
+  const existing = db.slackExtras.find(e =>
+    e.kind === 'password_state' && e.ownerId === user.id);
+  if (existing) {
+    existing.data = { changedAt: now };
+    existing.updated = now;
+  } else {
+    db.slackExtras.push({
+      id: makeId('x'), kind: 'password_state', ownerId: user.id,
+      room: '', targetId: null, data: { changedAt: now },
+      created: now, updated: now
+    });
+  }
 }
 function passwordChangedAt(user) {
-  return Number(userMeta(user.id).passwordChangedAt || user.created || 0);
+  let changed = Number(userMeta(user.id).passwordChangedAt || 0);
+  for (const e of db.slackExtras || []) {
+    if (e.kind === 'password_state' && e.ownerId === user.id)
+      changed = Math.max(changed, Number((e.data || {}).changedAt || 0));
+  }
+  return changed || user.created || 0;
 }
 function emailDomain(email) {
   const parts = String(email || '').trim().toLowerCase().split('@');
@@ -6126,6 +6131,71 @@ function saveMagicLinks(list) {
   const now = Date.now();
   setExtra('magic_links', list
     .filter(l => l && l.expires > now - 86400000).slice(-200));
+}
+// Admin password reset for support. The code is shown to the admin
+// once, to pass to the person. Only its SHA-256 hash is stored, in
+// an encrypted extras row in SQL, so curl or the SQL viewer cannot
+// read a usable code, the old password, or its hash. Codes last
+// one hour, work once, and a new code kills the old ones.
+const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000;
+function normalizeResetCode(value) {
+  return String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+function queueAuditEvent(event, actorId, detail) {
+  if (!Array.isArray(db.slackExtras)) db.slackExtras = [];
+  const now = Date.now();
+  db.slackExtras.push({
+    id: makeId('x'), kind: 'audit_event', ownerId: actorId || '',
+    room: '', targetId: String(event).slice(0, 80),
+    data: { event, actorId: actorId || '',
+      detail: String(detail || '').slice(0, 500), ts: now },
+    created: now, updated: now
+  });
+  const events = db.slackExtras.filter(e => e.kind === 'audit_event');
+  if (events.length > 500) {
+    const drop = new Set(events.slice(0, events.length - 500)
+      .map(e => e.id));
+    db.slackExtras = db.slackExtras.filter(e => !drop.has(e.id));
+  }
+}
+function prunePasswordResets() {
+  if (!Array.isArray(db.slackExtras)) db.slackExtras = [];
+  const cutoff = Date.now() - 7 * 86400000;
+  db.slackExtras = db.slackExtras.filter(e => {
+    if (e.kind !== 'password_reset') return true;
+    const data = e.data || {};
+    return (Number(data.expiresAt || 0) > cutoff &&
+      Number(data.usedAt || 0) > cutoff) ||
+      Number(data.expiresAt || 0) > Date.now();
+  });
+}
+// Caller saves. Returns the plain code once; only its hash is kept.
+function createPasswordReset(admin, target) {
+  prunePasswordResets();
+  // A fresh code kills any older unused code for this person.
+  db.slackExtras = db.slackExtras.filter(e =>
+    !(e.kind === 'password_reset' && e.ownerId === target.id &&
+      !(e.data || {}).usedAt));
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let raw = '';
+  const bytes = crypto.randomBytes(16);
+  for (const byte of bytes) raw += alphabet[byte % alphabet.length];
+  const code = raw.match(/.{4}/g).join('-');
+  const now = Date.now();
+  const expiresAt = now + PASSWORD_RESET_TTL_MS;
+  db.slackExtras.push({
+    id: makeId('x'), kind: 'password_reset', ownerId: target.id,
+    room: '', targetId: null,
+    data: {
+      codeHash: sha256Hex(raw), userId: target.id,
+      createdBy: admin.id, createdAt: now, expiresAt, usedAt: 0
+    },
+    created: now, updated: now
+  });
+  queueAuditEvent('password_reset_created', admin.id,
+    'admin=' + admin.username + ' user=' + target.username);
+  return { code, expiresAt,
+    url: '/reset-password?code=' + encodeURIComponent(code) };
 }
 function qrLogins() {
   const store = getExtra('qr_logins', {});
@@ -7042,6 +7112,69 @@ async function handlePublicAuth(req, res, url, method, route, parts) {
     sendJson(res, 200, { ok: true, revoked }, { 'Set-Cookie': cookies });
     return true;
   }
+  if ((route === '/api/auth/password-reset' ||
+      route === '/api/auth/reset-password') && method === 'POST') {
+    if (!csrfGuard()) return true;
+    if (!rateAllow('password-reset-ip:' + ip, 20, 600)) {
+      sendError(res, 429, 'Too many attempts. Try again later.');
+      return true;
+    }
+    const body = await readBody(req);
+    const code = normalizeResetCode(body.code || body.token || '');
+    const password = String(body.password || body.newPassword || '');
+    if (password.length < 8 || password.length > 128 ||
+        /[\x00-\x1f\x7f]/.test(password)) {
+      sendError(res, 400, 'Password must be at least 8 characters.');
+      return true;
+    }
+    if (!rateAllow('password-reset-code:' +
+        sha256Hex(code).slice(0, 16), 10, 600)) {
+      sendError(res, 429, 'Too many attempts. Try again later.');
+      return true;
+    }
+    prunePasswordResets();
+    const codeHash = sha256Hex(code);
+    const item = code.length === 16 ? (db.slackExtras || []).find(e =>
+      e.kind === 'password_reset' && e.data &&
+      typeof e.data.codeHash === 'string' &&
+      e.data.codeHash.length === codeHash.length &&
+      crypto.timingSafeEqual(Buffer.from(e.data.codeHash),
+        Buffer.from(codeHash))) : null;
+    const data = item ? item.data : null;
+    const target = item ? findUser(item.ownerId) : null;
+    if (!item || !data || data.usedAt ||
+        Number(data.expiresAt || 0) <= Date.now() ||
+        !target || target.bot || target.banned) {
+      audit('password_reset_failed', 'ip=' + ip);
+      sendError(res, 401, 'That reset code is not valid any more.');
+      return true;
+    }
+    target.salt = crypto.randomBytes(16).toString('hex');
+    target.passHash = hashPassword(password, target.salt);
+    setPasswordChanged(target);
+    data.usedAt = Date.now();
+    item.updated = data.usedAt;
+    // Kill any other unused codes and every old session.
+    db.slackExtras = db.slackExtras.filter(e =>
+      e === item || !(e.kind === 'password_reset' &&
+        e.ownerId === target.id && !(e.data || {}).usedAt));
+    for (const [hash, session] of Object.entries(db.sessions)) {
+      if (session.userId === target.id) delete db.sessions[hash];
+    }
+    pruneSessionMeta();
+    queueAuditEvent('password_reset_used', target.id,
+      'user=' + target.username);
+    saveDb();
+    audit('password_reset_used', 'ip=' + ip + ' user=' + target.username);
+    sendJson(res, 200, { ok: true,
+      message: 'Password changed. Log in with your new password.' }, {
+      'Set-Cookie': [
+        'hacko_session=; HttpOnly; Path=/; Max-Age=0',
+        'hacko_csrf=; Path=/; Max-Age=0'
+      ]
+    });
+    return true;
+  }
   if ((route === '/api/auth/magic/request' ||
       route === '/api/auth/magic-link/request' ||
       route === '/api/auth/magic') && method === 'POST') {
@@ -7551,6 +7684,46 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     savePasskeys(user.id, after);
     saveDb();
     sendJson(res, 200, { ok: true, passkeys: after.map(passkeyJson) });
+    return true;
+  }
+  if (route === '/api/admin/password-reset' && method === 'POST') {
+    if (!isAdmin(user)) {
+      sendError(res, 403, 'Admins only.');
+      return true;
+    }
+    if (!rateAllow('password-reset-admin:' + user.id, 20, 3600)) {
+      sendError(res, 429, 'Too many reset codes. Try again later.');
+      return true;
+    }
+    const body = await readBody(req);
+    const wantedId = String(body.userId || body.id || '');
+    const wantedName = String(body.username || '').trim().toLowerCase();
+    const target = wantedId ? findUser(wantedId)
+      : db.users.find(u => u.username === wantedName);
+    if (!target || target.bot) {
+      sendError(res, 404, 'User not found.');
+      return true;
+    }
+    // A non-owner admin must not reset another admin or the owner
+    // and take that account over.
+    if (isAdmin(target) && target.id !== user.id && !isOwnerUser(user)) {
+      sendError(res, 403, 'Only the owner can reset an admin password.');
+      return true;
+    }
+    if (!rateAllow('password-reset-target:' + target.id, 10, 3600)) {
+      sendError(res, 429, 'Too many reset codes for that user.');
+      return true;
+    }
+    const made = createPasswordReset(user, target);
+    saveDb();
+    audit('password_reset_created',
+      'ip=' + ip + ' admin=' + user.username +
+      ' user=' + target.username);
+    sendJson(res, 201, {
+      ok: true, code: made.code, url: made.url,
+      expiresAt: made.expiresAt, expires: made.expiresAt,
+      user: { id: target.id, username: target.username }
+    });
     return true;
   }
   if (route === '/api/admin/magic-links' && method === 'GET') {
@@ -8067,14 +8240,12 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
         } else if (action === 'reset_password') {
           const target = findUser(id);
           if (!target || target.bot) throw new Error('User not found.');
-          const temporary = b64url(crypto.randomBytes(9));
-          target.salt = crypto.randomBytes(16).toString('hex');
-          target.passHash = hashPassword(temporary, target.salt);
-          setPasswordChanged(target);
-          for (const [hash, session] of Object.entries(db.sessions)) {
-            if (session.userId === target.id) delete db.sessions[hash];
-          }
-          results.push({ id, ok: true, temporaryPassword: temporary });
+          if (isAdmin(target) && target.id !== user.id &&
+              !isOwnerUser(user))
+            throw new Error('Only the owner can reset an admin password.');
+          const made = createPasswordReset(user, target);
+          results.push({ id, ok: true, code: made.code, url: made.url,
+            expiresAt: made.expiresAt });
         } else {
           throw new Error('Unknown bulk action.');
         }

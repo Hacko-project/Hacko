@@ -471,6 +471,17 @@ Web Push keys are made on first use and stored encrypted. Push needs
 HTTPS and browser permission. The PWA caches only the app shell,
 never API replies, and queues messages sent while offline.
 
+Admin password reset for support: Settings, Admin, People, Reset
+password, or POST /api/admin/password-reset with a userId or
+username. It returns a one time code and a /reset-password link,
+shown once. Only the SHA-256 hash of the code is stored, in an
+encrypted extras row in SQL (SQLite or MySQL, Node and C++ read
+the same row). Codes last one hour, work once, a new code kills
+older unused codes, and creating and using codes is rate limited
+and audit logged without the code. The person sets their own new
+password; every old session for that account is revoked. A
+non-owner admin cannot reset another admin or the owner.
+
 Admin sign in policy can require 2FA, cap session days, set password
 expiry, approved signup email domains and allowed upload file types.
 The owner is exempt from some lockout rules so the workspace cannot

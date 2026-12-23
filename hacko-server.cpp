@@ -436,7 +436,7 @@ static int extraScope(const std::string& kind) {
   static const char* workspaceKinds[] = {
       "user_group", "bot_app", "outgoing_webhook", "canvas_template",
       "list_template", "workflow_template", "channel_template",
-      "custom_profile_field", "profile_public", "org_chart", "guest_access",
+      "custom_profile_field", "org_chart", "guest_access",
       "external_directory", "slash_directory", "import_record"};
   static const char* adminKinds[] = {
       "role_permission", "sso_config", "scim_config", "ekm_config",
@@ -656,7 +656,6 @@ static bool canModifyExtraLocked(const User& user, const Extra& extra) {
   if (scope == 1) return extra.ownerId == user.id;
   if (scope == 4) return isAdminOrAbove(user);
   if (scope == 3) {
-    if (extra.kind == "profile_public") return extra.ownerId == user.id;
     int level = extraWorkspaceWriteLevel(extra.kind);
     if (level == 3) return isAdminOrAbove(user);
     if (level == 2) return isModOrAbove(user);
@@ -2042,6 +2041,82 @@ static void pruneAuthExtrasLocked() {
       g_db.extras.end());
 }
 
+// Admin password reset for support. The code is shown to the admin
+// once, to pass to the person. Only its SHA-256 hash is stored, in
+// an encrypted extras row in SQL, so curl or the SQL viewer cannot
+// read a usable code, the old password, or its hash. Codes last
+// one hour, work once, and a new code kills the old ones. The row
+// format matches the Node server so either backend can consume a
+// code the other created on the same database.
+static std::string normalizeResetCode(const std::string& raw) {
+  std::string out;
+  for (char c : raw) {
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) out += c;
+  }
+  return out;
+}
+// Caller holds g_dbMutex. Does not save.
+static void prunePasswordResetsLocked() {
+  long long now = nowMs();
+  long long cutoff = now - 7LL * 86400000;
+  g_db.extras.erase(
+      std::remove_if(g_db.extras.begin(), g_db.extras.end(),
+          [&](const Extra& extra) {
+            if (extra.kind != "password_reset") return false;
+            Json data;
+            if (!extraData(extra, data)) return true;
+            long long expires = data.getInt("expiresAt");
+            long long used = data.getInt("usedAt");
+            return !((expires > cutoff && used > cutoff) ||
+                     expires > now);
+          }),
+      g_db.extras.end());
+}
+// Caller holds g_dbMutex. Does not save. Returns the plain code
+// once; only its hash is kept.
+static std::string createPasswordResetLocked(const User& admin,
+                                             const User& target,
+                                             long long& expiresAt) {
+  prunePasswordResetsLocked();
+  g_db.extras.erase(
+      std::remove_if(g_db.extras.begin(), g_db.extras.end(),
+          [&](const Extra& extra) {
+            if (extra.kind != "password_reset" ||
+                extra.ownerId != target.id)
+              return false;
+            Json data;
+            return !extraData(extra, data) || data.getInt("usedAt") == 0;
+          }),
+      g_db.extras.end());
+  static const char* alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  std::string raw;
+  std::string bytes = randomBytes(16);
+  for (int i = 0; i < 16; i++)
+    raw += alphabet[static_cast<unsigned char>(bytes[i]) % 31];
+  long long now = nowMs();
+  expiresAt = now + 60LL * 60 * 1000;
+  Json data = Json::object();
+  data.set("codeHash", Json::string(toHex(sha256(raw))));
+  data.set("userId", Json::string(target.id));
+  data.set("createdBy", Json::string(admin.id));
+  data.set("createdAt", Json::number(static_cast<double>(now)));
+  data.set("expiresAt", Json::number(static_cast<double>(expiresAt)));
+  data.set("usedAt", Json::number(0));
+  Extra extra;
+  extra.id = makeId("x");
+  extra.kind = "password_reset";
+  extra.ownerId = target.id;
+  extra.dataJson = jsonStringify(data);
+  extra.created = extra.updated = now;
+  g_db.extras.push_back(extra);
+  queueAuditEventLocked("password_reset_created", admin.id,
+                        "admin=" + admin.username +
+                            " user=" + target.username);
+  return raw.substr(0, 4) + "-" + raw.substr(4, 4) + "-" +
+         raw.substr(8, 4) + "-" + raw.substr(12, 4);
+}
+
 // ---- EC P-256 helpers for passkeys and Web Push ----
 static EVP_PKEY* ecPublicKeyFromXY(const std::string& x, const std::string& y) {
   if (x.size() != 32 || y.size() != 32) return nullptr;
@@ -2557,7 +2632,8 @@ static bool handleAuthPublic(const Request& req, Response& out) {
   const std::string& method = req.method;
   static const char* routes[] = {
       "/api/auth/accounts", "/api/auth/accounts/switch",
-      "/api/auth/accounts/remove", "/api/auth/magic/request",
+      "/api/auth/accounts/remove", "/api/auth/password-reset",
+      "/api/auth/reset-password", "/api/auth/magic/request",
       "/api/auth/magic/consume", "/api/auth/qr/start",
       "/api/auth/qr/status", "/api/auth/qr/claim",
       "/api/auth/passkey/login/options", "/api/auth/passkey/login/verify",
@@ -2730,6 +2806,108 @@ static bool handleAuthPublic(const Request& req, Response& out) {
           {"Set-Cookie", "hacko_csrf=" + cookieFlags(false, 0)});
     }
     audit("account_removed", req.ip, accountId);
+    return true;
+  }
+
+  if ((route == "/api/auth/password-reset" ||
+       route == "/api/auth/reset-password") && method == "POST") {
+    if (!rateAllow("password-reset-ip:" + req.ip, 20, 600)) {
+      out = errorResponse(429, "Too many attempts. Try again later.");
+      return true;
+    }
+    std::string code = normalizeResetCode(
+        body.getStr("code", body.getStr("token")));
+    std::string password =
+        body.getStr("password", body.getStr("newPassword"));
+    if (!validPassword(password)) {
+      out = errorResponse(400,
+                          "Password must be at least 8 characters.");
+      return true;
+    }
+    if (!rateAllow("password-reset-code:" +
+                       toHex(sha256(code)).substr(0, 16),
+                   10, 600)) {
+      out = errorResponse(429, "Too many attempts. Try again later.");
+      return true;
+    }
+    std::string salt = randomBytes(16);
+    std::string hash =
+        pbkdf2Sha256(password, salt, PBKDF2_ITERATIONS, 32);
+    std::string username;
+    bool done = false;
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      prunePasswordResetsLocked();
+      std::string codeHash = toHex(sha256(code));
+      Extra* found = nullptr;
+      Json foundData;
+      if (code.size() == 16) {
+        for (auto& extra : g_db.extras) {
+          if (extra.kind != "password_reset") continue;
+          Json data;
+          if (!extraData(extra, data)) continue;
+          if (constantTimeEqual(data.getStr("codeHash"), codeHash)) {
+            found = &extra;
+            foundData = data;
+            break;
+          }
+        }
+      }
+      User* target = found ? findUserMutLocked(found->ownerId) : nullptr;
+      if (found && target && !target->bot && !target->banned &&
+          foundData.getInt("usedAt") == 0 &&
+          foundData.getInt("expiresAt") > nowMs()) {
+        target->saltHex = toHex(salt);
+        target->hashHex = toHex(hash);
+        target->iterations = PBKDF2_ITERATIONS;
+        username = target->username;
+        std::string targetId = target->id;
+        notePasswordChangedLocked(targetId);
+        foundData.set("usedAt",
+                      Json::number(static_cast<double>(nowMs())));
+        found->dataJson = jsonStringify(foundData);
+        found->updated = nowMs();
+        g_db.extras.erase(
+            std::remove_if(g_db.extras.begin(), g_db.extras.end(),
+                [&](const Extra& extra) {
+                  if (extra.kind != "password_reset" ||
+                      extra.ownerId != targetId ||
+                      extra.id == found->id)
+                    return false;
+                  Json data;
+                  return !extraData(extra, data) ||
+                         data.getInt("usedAt") == 0;
+                }),
+            g_db.extras.end());
+        for (auto it = g_db.sessions.begin();
+             it != g_db.sessions.end();) {
+          if (it->second.userId == targetId)
+            it = g_db.sessions.erase(it);
+          else
+            ++it;
+        }
+        queueAuditEventLocked("password_reset_used", targetId,
+                              "user=" + username);
+        saveDbLocked();
+        done = true;
+      } else {
+        saveDbLocked();
+      }
+    }
+    if (!done) {
+      audit("password_reset_failed", req.ip, "");
+      out = errorResponse(401,
+                          "That reset code is not valid any more.");
+      return true;
+    }
+    audit("password_reset_used", req.ip, username);
+    Json root = Json::object();
+    root.set("ok", Json::boolean(true));
+    root.set("message", Json::string(
+        "Password changed. Log in with your new password."));
+    out = jsonResponse(200, root);
+    out.headers = {{"Set-Cookie", "hacko_session=" + cookieFlags(true, 0)},
+                   {"Set-Cookie", "hacko_csrf=" + cookieFlags(false, 0)}};
     return true;
   }
 
@@ -9422,6 +9600,65 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
     return true;
   }
 
+  // ---- Password reset code, admin creates for support ----
+  if (route == "/api/admin/password-reset" && method == "POST") {
+    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!rateAllow("password-reset-admin:" + user.id, 20, 3600))
+      return featErr(out, 429, "Too many reset codes. Try again later.");
+    std::string wantedId = trim(body.getStr("userId", body.getStr("id")));
+    std::string wantedName = toLower(trim(body.getStr("username")));
+    std::string code;
+    std::string targetId;
+    std::string targetName;
+    long long expiresAt = 0;
+    int status = 201;
+    std::string error;
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      const User* target = nullptr;
+      if (!wantedId.empty()) target = findUserLocked(wantedId);
+      else if (!wantedName.empty()) {
+        std::string id = userIdByUsernameIndexLocked(wantedName);
+        if (!id.empty()) target = findUserLocked(id);
+      }
+      if (!target || target->bot) {
+        status = 404;
+        error = "User not found.";
+      } else if (isAdminOrAbove(*target) && target->id != user.id &&
+                 user.role != "owner") {
+        // A non-owner admin must not reset another admin or the
+        // owner and take that account over.
+        status = 403;
+        error = "Only the owner can reset an admin password.";
+      } else if (!rateAllow("password-reset-target:" + target->id,
+                            10, 3600)) {
+        status = 429;
+        error = "Too many reset codes for that user.";
+      } else {
+        targetId = target->id;
+        targetName = target->username;
+        code = createPasswordResetLocked(user, *target, expiresAt);
+        saveDbLocked();
+      }
+    }
+    if (!error.empty()) return featErr(out, status, error);
+    auditDetail("password_reset_created",
+                "ip=" + req.ip + " admin=" + user.username +
+                    " user=" + targetName);
+    Json root = Json::object();
+    root.set("ok", Json::boolean(true));
+    root.set("code", Json::string(code));
+    root.set("url", Json::string("/reset-password?code=" + code));
+    root.set("expiresAt", Json::number(static_cast<double>(expiresAt)));
+    root.set("expires", Json::number(static_cast<double>(expiresAt)));
+    Json who = Json::object();
+    who.set("id", Json::string(targetId));
+    who.set("username", Json::string(targetName));
+    root.set("user", who);
+    out = jsonResponse(201, root);
+    return true;
+  }
+
   // ---- Magic links, admin view ----
   if (route == "/api/admin/magic-links" && method == "GET") {
     if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
@@ -10499,7 +10736,8 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
       return featErr(out, 400, "Ids are not valid.");
     static const char* actions[] = {"deactivate_users", "activate_users",
                                     "archive_channels",
-                                    "unarchive_channels"};
+                                    "unarchive_channels",
+                                    "reset_password"};
     bool actionOk = false;
     for (auto* a : actions) if (action == a) actionOk = true;
     if (!actionOk) return featErr(out, 400, "Action is not valid.");
@@ -10513,7 +10751,25 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
         entry.set("id", Json::string(id));
         bool ok = false;
         std::string error;
-        if (action == "deactivate_users" || action == "activate_users") {
+        if (action == "reset_password") {
+          const User* target = findUserLocked(id);
+          if (!target || target->bot) error = "User not found.";
+          else if (isAdminOrAbove(*target) && target->id != user.id &&
+                   user.role != "owner")
+            error = "Only the owner can reset an admin password.";
+          else {
+            long long expiresAt = 0;
+            std::string code =
+                createPasswordResetLocked(user, *target, expiresAt);
+            entry.set("code", Json::string(code));
+            entry.set("url",
+                      Json::string("/reset-password?code=" + code));
+            entry.set("expiresAt",
+                      Json::number(static_cast<double>(expiresAt)));
+            ok = true;
+          }
+        } else if (action == "deactivate_users" ||
+                   action == "activate_users") {
           User* target = findUserMutLocked(id);
           if (!target || target->bot) error = "User not found.";
           else if (action == "deactivate_users" &&
@@ -13077,8 +13333,6 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       return featErr(out, 400, "Room is not valid.");
     if (!validExtraTargetId(targetId))
       return featErr(out, 400, "Target is not valid.");
-    if (kind == "profile_public" && targetId != user.id)
-      return featErr(out, 403, "You can only edit your own profile fields.");
     Json data = Json::object();
     const Json* dataField = body.find("data");
     if (dataField) {
@@ -13101,13 +13355,6 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       std::string error;
       if (!canCreateExtraLocked(user, kind, room, status, error))
         return featErr(out, status, error);
-      if (kind == "profile_public") {
-        for (const auto& item : g_db.extras) {
-          if (item.kind == kind && item.ownerId == user.id &&
-              item.targetId == user.id)
-            return featErr(out, 409, "Profile fields already exist.");
-        }
-      }
       long long owned = 0, ownedKind = 0;
       for (auto& extra : g_db.extras) {
         if (extra.ownerId != user.id) continue;
@@ -13177,8 +13424,6 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
         return featErr(out, 400, "Room is not valid.");
       if (!validExtraTargetId(newTarget))
         return featErr(out, 400, "Target is not valid.");
-      if (extra->kind == "profile_public" && newTarget != user.id)
-        return featErr(out, 403, "You can only edit your own profile fields.");
       if (newRoom != extra->room && extraScope(extra->kind) == 2 &&
           !isModOrAbove(user)) {
         int status = 403;
@@ -15357,6 +15602,11 @@ static Response handleStatic(const Request& req) {
       {"/icon.svg", {"icon.svg", "image/svg+xml"}},
       {"/js/memory.js", {"js/memory.js", "text/javascript; charset=utf-8"}},
       {"/css/memory.css", {"css/memory.css", "text/css; charset=utf-8"}},
+      {"/reset-password", {"reset.html", "text/html; charset=utf-8"}},
+      {"/reset-password.html",
+       {"reset.html", "text/html; charset=utf-8"}},
+      {"/js/reset.js", {"js/reset.js", "text/javascript; charset=utf-8"}},
+      {"/css/reset.css", {"css/reset.css", "text/css; charset=utf-8"}},
       {"/sql", {"sql.html", "text/html; charset=utf-8"}},
       {"/sql.html", {"sql.html", "text/html; charset=utf-8"}},
       {"/js/sql.js", {"js/sql.js", "text/javascript; charset=utf-8"}},

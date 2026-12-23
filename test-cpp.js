@@ -323,40 +323,6 @@ async function main() {
 
     const aliceId = signup.data.me.id;
     const bobId = bobSignup.data.me.id;
-    const petField = await alice.call('POST', '/api/extras', {
-      kind: 'custom_profile_field',
-      data: { label: 'Cat or dog', hint: 'Your favorite pet' }
-    });
-    const bobProfileFields = await bob.call('POST', '/api/extras', {
-      kind: 'profile_public', targetId: bobId,
-      data: { title: 'Engineer', ['field_' + petField.data.item.id]: 'Cat' }
-    });
-    const visibleBobFields = await alice.call('GET',
-      '/api/extras?kind=profile_public&targetId=' + encodeURIComponent(bobId));
-    const unauthorizedProfileEdit = await alice.call('PATCH',
-      '/api/extras/' + bobProfileFields.data.item.id,
-      { data: { title: 'Changed by admin' } });
-    const profileTransfer = await bob.call('PATCH',
-      '/api/extras/' + bobProfileFields.data.item.id, { targetId: aliceId });
-    const profileSpoof = await bob.call('POST', '/api/extras', {
-      kind: 'profile_public', targetId: aliceId, data: { title: 'Nope' }
-    });
-    const privateProfile = await bob.call('POST', '/api/extras', {
-      kind: 'profile_extra', data: { title: 'Private legacy title' }
-    });
-    const alicePrivateFields = await alice.call('GET',
-      '/api/extras?kind=profile_extra');
-    check('public profile fields are readable and owner-scoped',
-      petField.status === 201 && bobProfileFields.status === 201 &&
-      visibleBobFields.data.items.some(item =>
-        item.data.title === 'Engineer' &&
-        item.data['field_' + petField.data.item.id] === 'Cat'));
-    check('only profile owners can change their public fields',
-      unauthorizedProfileEdit.status === 403 && profileTransfer.status === 403 &&
-      profileSpoof.status === 403);
-    check('legacy profile extras remain private',
-      privateProfile.status === 201 &&
-      !alicePrivateFields.data.items.some(item => item.ownerId === bobId));
     const dmRoom = 'dm.' + [aliceId, bobId].sort().join('.');
     const dm = await alice.call('POST', '/api/messages',
       { room: dmRoom, text: 'private dm secret' });
