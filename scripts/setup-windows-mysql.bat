@@ -87,6 +87,12 @@ if not defined REPO_DIR (
     if not errorlevel 1 (
       echo Updating Hacko in !REPO_DIR!
       git -C "!REPO_DIR!" pull
+      if errorlevel 1 (
+        echo Update failed. Hacko was not updated, so it was not started.
+        echo Check your internet, then run this file again.
+        pause
+        exit /b 1
+      )
     )
   )
 )
@@ -173,6 +179,20 @@ rem ---- Write .env ----
 >> "!ENV_FILE!" echo HOST=127.0.0.1
 echo Wrote !ENV_FILE!
 echo.
+
+rem ---- Refuse to start over an already running Hacko ----
+rem A second server cannot use port 3000, and the browser would
+rem quietly talk to the old one, so updates and new signups would
+rem look like they never reached SQL.
+powershell -NoProfile -Command "if (Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"
+if errorlevel 1 (
+  echo.
+  echo Hacko is already running on port 3000.
+  echo Close the old Hacko window first ^(Ctrl+C in that window^),
+  echo then run this file again. Nothing was started.
+  pause
+  exit /b 1
+)
 
 rem ---- Start Hacko and open it ----
 echo Starting Hacko. Keep this window open while you use it.

@@ -904,7 +904,13 @@ function saveMysql() {
   const msgIds = new Set(db.messages.map(m => m.id));
   const chanIds = new Set(db.channels.map(c => c.id));
   const fileIds = new Set(db.files.map(f => f.id));
+  const seenUserIds = new Set();
+  const seenUserIndex = new Set();
   for (const u of db.users) {
+    if (!u || !u.id || seenUserIds.has(u.id) ||
+        seenUserIndex.has(blindIndex(u.username))) continue;
+    seenUserIds.add(u.id);
+    seenUserIndex.add(blindIndex(u.username));
     add('INSERT INTO users VALUES (' +
       Array(26).fill('?').join(', ') + ')', [
       u.id, blindIndex(u.username), enc('user.username', u.username),
@@ -930,7 +936,13 @@ function saveMysql() {
       [hash, s.userId, s.csrfHash || '',
        Math.floor((s.expires || 0) / 1000)]);
   }
+  const seenChanIds = new Set();
+  const seenChanNames = new Set();
   for (const c of db.channels) {
+    if (!c || !c.id || seenChanIds.has(c.id) ||
+        seenChanNames.has(c.name)) continue;
+    seenChanIds.add(c.id);
+    seenChanNames.add(c.name);
     add('INSERT INTO channels VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [
       c.id, c.name, c.topic || '', c.description || '', c.category || '',
       c.slowModeSec || 0, c.readOnly ? 1 : 0, c.createdBy, c.created,
@@ -940,12 +952,18 @@ function saveMysql() {
         add('INSERT IGNORE INTO channel_members VALUES (?, ?)', [c.id, id]);
     }
   }
+  const seenFileIds = new Set();
   for (const f of db.files) {
+    if (!f || !f.id || seenFileIds.has(f.id)) continue;
+    seenFileIds.add(f.id);
     add('INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?)',
       [f.id, f.name, f.size, f.type, f.storedName, f.uploaderId,
        f.created || 0]);
   }
+  const seenMsgIds = new Set();
   for (const m of db.messages) {
+    if (!m || !m.id || seenMsgIds.has(m.id)) continue;
+    seenMsgIds.add(m.id);
     add('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ' +
       '?, ?, ?)', [
       m.id, m.room, m.authorId, enc('message.text', m.deleted ? '' : m.text),
@@ -1014,17 +1032,24 @@ function saveMysql() {
     add('INSERT INTO webhooks VALUES (?, ?, ?, ?, ?, ?)',
       [w.id, w.channelId, w.name, w.tokenHash, w.createdBy, w.created || 0]);
   }
+  // Dedupe by id, last wins. One duplicate extras id used to fail
+  // the whole batch, roll back every save, and leave SQL stale
+  // while signups looked fine in memory.
+  const extraRows = new Map();
   for (const e of db.slackExtras || []) {
-    add('INSERT INTO extras VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [e.id, e.kind, e.ownerId, e.room || '', e.targetId || '',
-       encJson('extras.data', e.data || {}), e.created || Date.now(),
-       e.updated || e.created || Date.now()]);
+    if (!e || !e.id) continue;
+    extraRows.set(String(e.id), [e.id, e.kind, e.ownerId || '',
+      e.room || '', e.targetId || '',
+      encJson('extras.data', e.data || {}), e.created || Date.now(),
+      e.updated || e.created || Date.now()]);
   }
   for (const [k, v] of Object.entries(db.extras || {})) {
     if (v === undefined || k.startsWith('seen:')) continue;
-    add('INSERT INTO extras VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    extraRows.set(String(k),
       [k, '__kv', '', '', '', encJson('extras.value', v), 0, 0]);
   }
+  for (const row of extraRows.values())
+    add('INSERT INTO extras VALUES (?, ?, ?, ?, ?, ?, ?, ?)', row);
   mysql.batch(statements, true);
   return true;
 }
@@ -1793,7 +1818,7 @@ function startSession(req, user, opts) {
     pruneSessionMeta();
   }
   user.lastSeen = Date.now();
-  saveDb();
+  const saved = saveDb();
   const secure = secureCookieSuffix(req);
   const cookies = [
     'hacko_session=' + token + '; HttpOnly; Path=/; SameSite=Lax; Max-Age=' +
@@ -1812,7 +1837,19 @@ function startSession(req, user, opts) {
   cookies.deviceId = deviceId;
   cookies.deviceName = deviceName;
   cookies.userId = user.id;
+  cookies.saved = saved !== false;
   return cookies;
+}
+function rollbackSignup(user) {
+  db.users = db.users.filter(u => u.id !== user.id);
+  for (const [hash, sess] of Object.entries(db.sessions || {}))
+    if (sess && sess.userId === user.id) delete db.sessions[hash];
+  if (db.extras && db.extras.owner_id === user.id)
+    delete db.extras.owner_id;
+  if (db.extras) delete db.extras['user_meta:' + user.id];
+  db.slackExtras = (db.slackExtras || []).filter(e =>
+    !(e && e.ownerId === user.id && e.kind === 'password_state'));
+  saveDb();
 }
 function authState(user, cookies) {
   const out = stateFor(user);
@@ -4900,6 +4937,11 @@ function oauthFormAuthenticate(req, form) {
     db.users.push(user);
     if (invite) consumeInvite(invite, user.id);
     const cookies = startSession(req, user);
+    if (!cookies.saved && !saveDb()) {
+      rollbackSignup(user);
+      return { error: 'Could not save your account. Try again.',
+        status: 500 };
+    }
     audit('signup', 'ip=' + ip + ' user=' + username + ' via=oauth');
     broadcast('user_joined', { user: publicUser(user) });
     return { user, cookies };
@@ -6185,7 +6227,10 @@ async function handleScim(req, res, url, scimPath) {
       db.users = db.users.filter(u => u.id !== user.id);
       return scimError(res, 400, 'User fields are not valid.', 'invalidValue');
     }
-    saveDb();
+    if (!saveDb()) {
+      rollbackSignup(user);
+      return scimError(res, 500, 'Could not save the user.');
+    }
     audit('scim_user_created', 'user=' + username);
     broadcast('user_joined', { user: publicUser(user) });
     return scimSend(res, 201, scimUserJson(user));
@@ -9663,6 +9708,13 @@ function sqlViewTables(dbName) {
     return { name, rows };
   });
 }
+function sqlViewOrderBy(columns) {
+  // Newest first so a fresh signup is on the first page, not
+  // hidden past the row limit in insertion order.
+  for (const wanted of ['ts', 'created', 'updated', 'id'])
+    if (columns.some(c => c.name === wanted)) return wanted;
+  return '';
+}
 function sqlViewTable(dbName, table) {
   if (USE_MYSQL) {
     const columns = mysql.query(
@@ -9673,8 +9725,11 @@ function sqlViewTable(dbName, table) {
     const from = sqlQuoteMysql(dbName) + '.' + sqlQuoteMysql(table);
     const total = Number(mysql.query(
       'SELECT COUNT(*) FROM ' + from)[0][0]);
+    const orderBy = sqlViewOrderBy(columns);
     const rows = mysql.query(
-      'SELECT * FROM ' + from + ' LIMIT ' + SQL_VIEW_ROWS)
+      'SELECT * FROM ' + from +
+      (orderBy ? ' ORDER BY ' + sqlQuoteMysql(orderBy) + ' DESC' : '') +
+      ' LIMIT ' + SQL_VIEW_ROWS)
       .map(row => sqlViewRow(columns, row, table));
     return { columns, rows, total };
   }
@@ -9683,7 +9738,9 @@ function sqlViewTable(dbName, table) {
     .map(r => ({ name: String(r.name), type: String(r.type || '') }));
   const total = Number(sql.prepare('SELECT COUNT(*) AS n FROM ' +
     sqlQuoteSqlite(table)).get().n);
+  const orderBy = sqlViewOrderBy(columns);
   const rows = sql.prepare('SELECT * FROM ' + sqlQuoteSqlite(table) +
+    (orderBy ? ' ORDER BY ' + sqlQuoteSqlite(orderBy) + ' DESC' : '') +
     ' LIMIT ' + SQL_VIEW_ROWS).all()
     .map(row => sqlViewRow(columns,
       columns.map(c => row[c.name]), table));
@@ -9823,6 +9880,11 @@ async function handleApi(req, res, url) {
       remember: body.remember, deviceId: body.deviceId,
       deviceName: body.deviceName
     });
+    if (!cookies.saved && !saveDb()) {
+      rollbackSignup(user);
+      return sendError(res, 500,
+        'Could not save your account to the database. Try again.');
+    }
     audit('signup', 'ip=' + ip + ' user=' + username);
     broadcast('user_joined', { user: publicUser(user) });
     return sendJson(res, 201, authState(user, cookies),

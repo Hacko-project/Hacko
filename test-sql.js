@@ -114,6 +114,44 @@ async function exercise(label, base, engine) {
   check(label + ': users row count covers signups',
     !!usersEntry && usersEntry.rows >= 2);
 
+  // Regression: a new person signing up must show in SQL straight
+  // away, count and row, with no restart and no manual refresh.
+  const countBefore = usersEntry ? usersEntry.rows : 0;
+  const newPerson = makeClient(base);
+  await newPerson.call('GET', '/');
+  const newSignup = await newPerson.call('POST', '/api/signup', {
+    username: 'sqlnewperson', password: 'sqlnewpersonpass',
+    displayName: 'SQL New Person'
+  });
+  check(label + ': new person signs up', newSignup.status === 201);
+  const listAfter = await admin.call('GET', '/api/admin/sql');
+  const usersAfter = (listAfter.data.tables || [])
+    .find(t => t.name === 'users');
+  check(label + ': users count increments immediately after signup',
+    !!usersAfter && usersAfter.rows === countBefore + 1);
+  const usersTableAfter = await admin.call(
+    'GET', '/api/admin/sql/table?name=users');
+  check(label + ': users total increments immediately after signup',
+    usersTableAfter.status === 200 &&
+    usersTableAfter.data.total === countBefore + 1 &&
+    usersTableAfter.data.rows.length ===
+      Math.min(50, countBefore + 1));
+  const afterCols = (usersTableAfter.data.columns || [])
+    .map(c => c.name);
+  const createdIdx = afterCols.indexOf('created');
+  const encIdx = afterCols.indexOf('username_enc');
+  const createdVals = (usersTableAfter.data.rows || [])
+    .map(row => Number(row[createdIdx] || 0));
+  check(label + ': newest user row is first in viewer',
+    createdVals.length > 0 &&
+    createdVals[0] === Math.max(...createdVals));
+  check(label + ': new user row present with encrypted username',
+    encIdx >= 0 && usersTableAfter.data.rows.length > 0 &&
+    typeof usersTableAfter.data.rows[0][encIdx] === 'string' &&
+    usersTableAfter.data.rows[0][encIdx] !== '[hidden]' &&
+    !JSON.stringify(usersTableAfter.data.rows)
+      .includes('sqlnewperson'));
+
   const users = await admin.call('GET', '/api/admin/sql/table?name=users');
   const colNames = (users.data.columns || []).map(c => c.name);
   check(label + ': users columns shown', users.status === 200 &&

@@ -3787,6 +3787,25 @@ static Response handleSignup(const Request& req) {
     }
     notePasswordChangedLocked(user.id);
     res = sessionStateResponseLocked(user, body, 201);
+    if (!saveDbLocked()) {
+      // Never report a signup that SQL did not store: it would
+      // look fine in memory, stay missing from SQL, and vanish
+      // on restart.
+      g_db.users.erase(std::remove_if(g_db.users.begin(),
+          g_db.users.end(),
+          [&](const User& u) { return u.id == user.id; }),
+          g_db.users.end());
+      for (auto it = g_db.sessions.begin();
+           it != g_db.sessions.end();) {
+        if (it->second.userId == user.id)
+          it = g_db.sessions.erase(it);
+        else
+          ++it;
+      }
+      saveDbLocked();
+      return errorResponse(500,
+          "Could not save your account to the database. Try again.");
+    }
     joined.set("user", publicUserLocked(user, onlineUsers()));
   }
   audit("signup", req.ip, username);
