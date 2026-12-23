@@ -143,15 +143,23 @@ static std::string totpCodeAt(const std::string& secretBytes, long long counter)
   std::snprintf(buf, sizeof(buf), "%06u", binary % 1000000);
   return buf;
 }
-static bool totpVerify(const std::string& base32Secret, const std::string& code,
-                       long long atSec) {
+// Returns the matched time-step counter, or -1. Callers that record
+// the counter can reject replay of the same code in its window.
+static long long totpVerifyCounter(const std::string& base32Secret,
+                                   const std::string& code,
+                                   long long atSec) {
   std::string clean;
   for (char c : code) if (c >= '0' && c <= '9') clean += c;
-  if (clean.size() != 6) return false;
+  if (clean.size() != 6) return -1;
   std::string secret;
-  if (!base32Decode(base32Secret, secret)) return false;
+  if (!base32Decode(base32Secret, secret)) return -1;
   long long counter = atSec / 30;
   for (long long d = -1; d <= 1; d++)
-    if (constantTimeEqual(totpCodeAt(secret, counter + d), clean)) return true;
-  return false;
+    if (constantTimeEqual(totpCodeAt(secret, counter + d), clean))
+      return counter + d;
+  return -1;
+}
+static bool totpVerify(const std::string& base32Secret, const std::string& code,
+                       long long atSec) {
+  return totpVerifyCounter(base32Secret, code, atSec) >= 0;
 }

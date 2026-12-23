@@ -510,6 +510,17 @@ function audit(event, detail) {
     (detail ? ' ' + detail : ''));
   for (const fn of auditListeners) { try { fn(entry); } catch (e) {} }
 }
+function rateExceeded(key, limit, windowSec) {
+  const now = Date.now();
+  const hits = (rateMap.get(key) || [])
+    .filter(t => t > now - windowSec * 1000);
+  rateMap.set(key, hits);
+  return hits.length >= limit;
+}
+// Recent call rings, keyed by sorted user pair. Roomless targeted
+// signals other than ring need a recent ring (or a shared room), so a
+// stranger cannot spray offer/ice/hangup signals at any user.
+const recentCallRings = new Map();
 function rateAllow(key, limit, windowSec) {
   const now = Date.now();
   const hits = (rateMap.get(key) || []).filter(t => t > now - windowSec * 1000);
@@ -1344,6 +1355,7 @@ function saveDb() {
   }
 }
 saveDb();
+try { if (migrateMagicLinks()) saveDb(); } catch (e) {}
 function makeId(prefix) {
   return prefix + '_' + crypto.randomBytes(8).toString('hex');
 }
@@ -1359,20 +1371,22 @@ function hashPassword(password, salt) {
 }
 function publicUser(user, viewer) {
   const self = viewer && (viewer.id === user.id || viewer.admin ||
-    viewer.role === 'admin');
+    viewer.role === 'admin' || viewer.role === 'owner');
+  const owner = !user.bot && isOwnerUser(user);
   return {
     id: user.id, username: user.username,
     displayName: user.displayName || user.username,
     status: user.status || '', bot: !!user.bot,
     online: user.bot ? true
       : (sseClients.has(user.id) && user.presence !== 'offline'),
-    admin: !!user.admin, bio: user.bio || '', timezone: user.timezone || '',
+    admin: owner || !!user.admin || user.role === 'admin',
+    owner: !!owner, bio: user.bio || '', timezone: user.timezone || '',
     dnd: !!user.dnd, statusEmoji: user.statusEmoji || '',
     avatarColor: user.avatarColor || '', lastSeen: user.lastSeen || 0,
     email: self ? (user.email || '') : '',
     pronouns: user.pronouns || '', links: user.links || [],
     presence: user.presence || 'online',
-    role: user.role || (user.admin ? 'admin' : 'member'),
+    role: owner ? 'owner' : (user.role || (user.admin ? 'admin' : 'member')),
     banned: !!user.banned, timeoutUntil: user.timeoutUntil || 0,
     totpEnabled: self ? !!user.totpEnabled : false
   };
@@ -1496,8 +1510,16 @@ function decorateMessage(msg, viewer) {
   }
   return out;
 }
+let sseSeq = 0;
+const sseRing = [];
 function broadcast(event, data, onlyUsers) {
-  const payload = 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n';
+  const id = ++sseSeq;
+  const payload = 'id: ' + id + '\nevent: ' + event +
+    '\ndata: ' + JSON.stringify(data) + '\n\n';
+  if (Array.isArray(onlyUsers)) {
+    sseRing.push({ id, payload, onlyUsers: onlyUsers.slice() });
+    while (sseRing.length > 500) sseRing.shift();
+  }
   for (const [userId, clients] of sseClients) {
     if (onlyUsers && !onlyUsers.includes(userId)) continue;
     for (const res of clients) {
@@ -1505,12 +1527,38 @@ function broadcast(event, data, onlyUsers) {
     }
   }
 }
+function channelRemovedIds(channelId) {
+  const value = getExtra('channel_removed:' + channelId, []);
+  return Array.isArray(value) ? value : [];
+}
+function markChannelRemoved(channelId, userId, removed) {
+  let list = channelRemovedIds(channelId).filter(id => id !== userId);
+  if (removed) list.push(userId);
+  setExtra('channel_removed:' + channelId, list.length ? list : null);
+}
 function roomAudience(room) {
   const parts = dmParts(room);
-  if (parts) return parts;
+  if (parts)
+    return parts.filter(id => {
+      const member = findUser(id);
+      return member && !member.bot && !member.banned;
+    });
   const channel = findChannel(room);
-  if (channel && channel.private) return effectiveMembers(channel);
-  return null;
+  if (!channel) return [];
+  if (channel.private) {
+    return effectiveMembers(channel).filter(id => {
+      const member = findUser(id);
+      return member && !member.bot && !member.banned;
+    });
+  }
+  // Public channel: explicit effective audience. Regular members who
+  // can see the channel get live messages (unread badges), but guests
+  // who were not added, members who left/were removed, and banned
+  // users do not.
+  const removed = channelRemovedIds(channel.id);
+  return db.users.filter(member =>
+    !member.bot && !member.banned && !removed.includes(member.id) &&
+    canSeeChannel(member, channel)).map(member => member.id);
 }
 function broadcastToRoom(event, data, room) {
   broadcast(event, data, roomAudience(room));
@@ -1549,6 +1597,12 @@ function currentSession(req) {
   }
   const user = findUser(session.userId);
   if (!user || user.bot) return null;
+  if (user.banned) {
+    delete db.sessions[hash];
+    pruneSessionMeta();
+    saveDb();
+    return null;
+  }
   const meta = sessionMetaMap()[hash];
   if (meta && session.remember === undefined) Object.assign(session, meta);
   return { user, hash, session };
@@ -1657,7 +1711,9 @@ const SECURITY_HEADERS = {
 };
 function sendJson(res, status, obj, extraHeaders) {
   res.writeHead(status, Object.assign(
-    { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+    { 'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      Pragma: 'no-cache', Expires: '0' },
     SECURITY_HEADERS, extraHeaders || {}));
   res.end(JSON.stringify(obj));
 }
@@ -2067,8 +2123,108 @@ function wordFilter() {
   const words = getExtra('wordfilter', []);
   return Array.isArray(words) ? words : [];
 }
-function isAdmin(user) { return !!user.admin || user.role === 'admin'; }
+function isAdmin(user) {
+  return !!user && (!!user.admin || user.role === 'admin' ||
+    user.role === 'owner');
+}
 function isMod(user) { return isAdmin(user) || user.role === 'mod'; }
+function isGuestUser(user) { return !!user && user.role === 'guest'; }
+// Revoke every credential that can sign in or act as the user, except an
+// optionally kept current session. Passkeys stay: they are a separate
+// factor the user manages, not a copy of the password.
+function revokeUserCredentials(userId, opts) {
+  const keep = (opts && opts.keepSessionHash) || '';
+  let removed = 0;
+  for (const hash of Object.keys(db.sessions)) {
+    if (db.sessions[hash].userId === userId && hash !== keep) {
+      delete db.sessions[hash]; removed++;
+    }
+  }
+  if (removed) pruneSessionMeta();
+  if (Array.isArray(db.slackExtras))
+    db.slackExtras = db.slackExtras.filter(e =>
+      !(e.kind === 'api_token' && e.ownerId === userId));
+  for (const { key, value } of listExtras('oauth')) {
+    if (/^oauth(code|access|refresh):/.test(key) && value &&
+        value.userId === userId) setExtra(key, null);
+  }
+  const magic = getExtra('magic_links', []);
+  if (Array.isArray(magic))
+    setExtra('magic_links', magic.filter(m => m && m.userId !== userId));
+  setExtra('totppending:' + userId, null);
+  if (opts && opts.clearTotp) {
+    const target = findUser(userId);
+    if (target) { target.totpEnabled = false; target.totpSecret = ''; }
+    setExtra('totpstate:' + userId, null);
+  }
+}
+function sanitizeApiTokenScopes(raw) {
+  const list = Array.isArray(raw) ? raw
+    : String(raw || '').split(/[\s,]+/);
+  const out = [];
+  for (const item of list) {
+    const scope = String(item || '').trim().toLowerCase();
+    if (['read', 'write'].includes(scope) && !out.includes(scope))
+      out.push(scope);
+  }
+  return out.length ? out : ['read'];
+}
+function capFutureTime(value, fallbackMs, maxMs) {
+  const now = Date.now();
+  let when = Number(value || 0);
+  if (!Number.isFinite(when) || when <= 0) when = now + fallbackMs;
+  if (when > now + maxMs) when = now + maxMs;
+  return Math.floor(when);
+}
+function revokeUserSessions(userId) {
+  let removed = 0;
+  for (const hash of Object.keys(db.sessions)) {
+    if (db.sessions[hash].userId === userId) {
+      delete db.sessions[hash];
+      removed++;
+    }
+  }
+  if (removed) pruneSessionMeta();
+  return removed;
+}
+function passwordOk(user, password) {
+  if (!user || !password) return false;
+  const attempt = Buffer.from(hashPassword(String(password), user.salt), 'hex');
+  const expected = Buffer.from(user.passHash || '', 'hex');
+  return attempt.length === expected.length && expected.length > 0 &&
+    crypto.timingSafeEqual(attempt, expected);
+}
+function inviteOnlyEnabled() {
+  return ['1', 'true', 'yes', 'on'].includes(
+    String(process.env.HACKO_INVITE_ONLY || '').trim().toLowerCase());
+}
+function findUsableInvite(code) {
+  const clean = String(code || '').trim();
+  if (!clean || clean.length > 128) return null;
+  const invite = getExtra('invite:' + clean, null);
+  if (!invite) return null;
+  if (invite.expiresAt && invite.expiresAt < Date.now()) return null;
+  if (invite.maxUses && (invite.uses || 0) >= invite.maxUses) return null;
+  return invite;
+}
+function consumeInvite(invite, userId) {
+  if (!invite) return;
+  invite.uses = (invite.uses || 0) + 1;
+  invite.usedBy = Array.isArray(invite.usedBy) ? invite.usedBy : [];
+  if (userId && !invite.usedBy.includes(userId)) invite.usedBy.push(userId);
+  setExtra('invite:' + invite.code, invite);
+}
+// Owner is untouchable; a non-owner admin or mod cannot act on another
+// admin (or the owner). Unban / clear timeout stay allowed so a mistake
+// can be undone.
+function moderateBlock(actor, target, action) {
+  if (isOwnerUser(target) &&
+      !['unban', 'clear_timeout'].includes(action))
+    return 'The workspace owner cannot be changed that way.';
+  if (!isOwnerUser(actor) && isAdmin(target) && actor.id !== target.id)
+    return 'Only the owner can do that to an admin.';
+  return null;
+}
 function channelPref(userId, channelId) {
   return Object.assign({ starred: false, muted: false, notifyLevel: 'all' },
     getExtra('chanpref:' + userId + ':' + channelId, {}),
@@ -2194,26 +2350,62 @@ function totpCode(secret, counter) {
     (hash[offset + 2] << 8) | hash[offset + 3];
   return String(code % 1000000).padStart(6, '0');
 }
-function totpOk(secret, code) {
+function totpMatchCounter(secret, code) {
   const given = String(code || '').trim();
-  if (!/^\d{6}$/.test(given) || !secret) return false;
+  if (!/^\d{6}$/.test(given) || !secret) return -1;
   const counter = Math.floor(Date.now() / 30000);
   for (const step of [-1, 0, 1]) {
     const expected = totpCode(secret, counter + step);
     if (expected.length === given.length &&
         crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(given)))
-      return true;
+      return counter + step;
   }
-  return false;
+  return -1;
+}
+function totpOk(secret, code) { return totpMatchCounter(secret, code) >= 0; }
+// Replay and lockout aware check. A code at or before the last accepted
+// counter never works again; five wrong codes lock TOTP for five
+// minutes. Setup verify passes record=false and resets state itself.
+function verifyTotp(user, code, opts) {
+  const options = opts || {};
+  const secret = options.secret || user.totpSecret;
+  const key = 'totpstate:' + user.id;
+  const state = getExtra(key, {}) || {};
+  const now = Date.now();
+  if (state.lockUntil && state.lockUntil > now) return false;
+  const matched = totpMatchCounter(secret, code);
+  const record = options.record !== false;
+  if (matched < 0 || (record && state.lastCounter !== undefined &&
+      matched <= state.lastCounter)) {
+    if (String(code || '').trim()) {
+      state.fails = (state.fails || 0) + 1;
+      if (state.fails >= 5) {
+        state.lockUntil = now + 5 * 60 * 1000;
+        state.fails = 0;
+      }
+      setExtra(key, state);
+    }
+    return false;
+  }
+  if (record) {
+    state.lastCounter = matched;
+    state.fails = 0;
+    state.lockUntil = 0;
+    setExtra(key, state);
+  }
+  return true;
 }
 // Bot behaviour for commands, autoreplies and keyword alerts. Returns a
 // bot message to save and broadcast, or null.
 function botOnMessage(msg) {
   const author = findUser(msg.authorId);
-  if (!author || author.bot || msg.deleted) return null;
+  if (!author || author.bot || author.banned || msg.deleted) return null;
   const lower = msg.text.toLowerCase();
   for (const { value } of listExtras('kwalert:')) {
     if (!value || value.userId === msg.authorId || !value.keyword) continue;
+    const alertOwner = findUser(value.userId);
+    if (!alertOwner || alertOwner.bot || alertOwner.banned ||
+        !canAccessRoom(alertOwner, msg.room)) continue;
     if (!lower.includes(String(value.keyword).toLowerCase())) continue;
     const key = 'kwalerts:' + value.userId;
     const alerts = getExtra(key, []);
@@ -2224,6 +2416,8 @@ function botOnMessage(msg) {
       { keyword: value.keyword, messageId: msg.id, room: msg.room },
       [value.userId]);
   }
+  // Commands and autoreplies never fire in DMs.
+  if (dmParts(msg.room)) return null;
   let reply = '';
   const commandMatch = msg.text.match(/^\/([a-z0-9_-]{1,32})\b/i);
   if (commandMatch) {
@@ -2259,18 +2453,19 @@ const EXTRA_PRIVATE_KINDS = [
   'notification_inbox', 'focus_block', 'profile_photo', 'profile_cover',
   'working_hours', 'calendar_busy', 'pronunciation', 'app_install',
   'app_shortcut', 'push_subscription', 'daily_recap_pref', 'clip_playlist',
-  'huddle_pref', 'account_memory_pref', 'remembered_server', 'search_answer'
+  'huddle_pref', 'account_memory_pref', 'remembered_server', 'search_answer',
+  'call_device', 'sidebar_pref'
 ];
 const EXTRA_CHANNEL_KINDS = [
   'canvas_doc', 'list_board', 'list_item', 'huddle_note', 'workflow',
   'clip', 'file_comment', 'file_version', 'file_share', 'message_report',
   'join_request', 'external_invite', 'channel_manager', 'shared_channel',
   'channel_permission', 'posting_permission', 'retention_policy',
-  'file_retention', 'moderation_rule', 'dlp_rule',
+  'moderation_rule', 'dlp_rule',
   'connect_dm', 'shared_invite', 'canvas_comment', 'canvas_version',
   'canvas_share', 'canvas_embed', 'list_field', 'list_view',
   'list_automation', 'clip_comment', 'clip_transcript', 'clip_caption',
-  'huddle_thread', 'huddle_recording', 'workflow_run',
+  'huddle_thread', 'huddle_recording', 'workflow_run', 'huddle_chat',
   'workflow_permission', 'app_home', 'bot_button', 'bot_modal'
 ];
 const EXTRA_WORKSPACE_KINDS = [
@@ -2285,7 +2480,8 @@ const EXTRA_ADMIN_KINDS = [
   'password_policy', 'ip_allowlist', 'audit_saved_filter',
   'data_retention', 'invite_approval',
   'analytics_export', 'bulk_action', 'channel_retention',
-  'file_restriction', 'approved_domain', 'auth_policy', 'audit_stream'
+  'file_restriction', 'approved_domain', 'auth_policy', 'audit_stream',
+  'file_retention'
 ];
 const EXTRA_SCOPE = {};
 for (const kind of EXTRA_PRIVATE_KINDS) EXTRA_SCOPE[kind] = 'private';
@@ -2294,6 +2490,7 @@ for (const kind of EXTRA_WORKSPACE_KINDS) EXTRA_SCOPE[kind] = 'workspace';
 for (const kind of EXTRA_ADMIN_KINDS) EXTRA_SCOPE[kind] = 'admin';
 // Channel kinds only a mod, admin or the channel creator may write.
 const EXTRA_CHANNEL_RESTRICTED = new Set([
+  'workflow', 'file_retention',
   'external_invite', 'channel_manager', 'shared_channel',
   'channel_permission', 'posting_permission', 'retention_policy',
   'file_retention', 'moderation_rule', 'dlp_rule',
@@ -2306,8 +2503,22 @@ const EXTRA_WORKSPACE_ADMIN = new Set([
   'guest_access', 'external_directory', 'slash_directory', 'import_record'
 ]);
 // Workspace kinds whose data may hold secrets, so reads stay with admins.
-const EXTRA_WORKSPACE_SECRET = new Set(['bot_app', 'outgoing_webhook']);
-EXTRA_WORKSPACE_SECRET.add('external_directory');
+const EXTRA_WORKSPACE_SECRET = new Set([
+  'external_directory', 'guest_access', 'org_chart',
+  'custom_profile_field', 'import_record', 'bot_app', 'outgoing_webhook'
+]);
+// Kinds only the server (internal inserts) or a mod/admin may create or
+// change through the generic extras API. Members forging these could
+// fake file shares, workflow runs, recordings or bot interactions.
+const EXTRA_FORGED_KINDS = new Set([
+  'file_share', 'file_version', 'workflow_run', 'huddle_recording',
+  'app_home', 'bot_button', 'bot_modal'
+]);
+// Admin-scope kinds only the workspace owner may write or delete.
+const EXTRA_OWNER_ONLY_KINDS = new Set([
+  'sso_config', 'scim_config', 'ekm_config', 'compliance_export',
+  'auth_policy', 'audit_stream', 'file_retention'
+]);
 const EXTRA_TOKEN_KINDS = new Set(['api_token', 'external_invite']);
 const EXTRA_MAX_DATA = 20000;
 
@@ -2322,6 +2533,32 @@ function channelCreator(user, room) {
 function channelPrivileged(user, room) {
   return isMod(user) || channelCreator(user, room);
 }
+// Who may approve a join request into a room: the owner or an admin, or
+// a mod / the channel creator who is actually joined to that room. A
+// mod of some other room cannot approve people into a private room
+// they cannot see.
+function joinApprover(user, room) {
+  if (!user || user.banned || isGuestUser(user)) return false;
+  if (isAdmin(user)) return true;
+  return (user.role === 'mod' || channelCreator(user, room)) &&
+    isJoined(user, room);
+}
+function secretExtraKey(key) {
+  const norm = String(key || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (['__proto__', 'constructor', 'prototype'].includes(key)) return true;
+  const exact = ['token', 'tokenhash', 'tokenplain', 'plaintexttoken',
+    'secret', 'secrethash', 'codehash', 'password', 'passwd', 'passhash',
+    'salt', 'apikey', 'privatekey', 'privatejwk', 'vapidprivatekey',
+    'clientsecret', 'signingkey', 'credential', 'credentials',
+    'authorization', 'cookie', 'sessiontoken', 'accesstoken',
+    'refreshtoken', 'idtoken', 'totpsecret', 'otpsecret', 'auth',
+    'p256dh', 'webhooktoken', 'scimtoken', 'invitecode', 'resetcode',
+    'magiclink', 'passkey', 'publickeycredential'];
+  if (exact.includes(norm)) return true;
+  return /(token|secret|password|passwd|apikey|privatekey|credential)$/
+    .test(norm) ||
+    /(tokenhash|secrethash|codehash|passhash|clientsecret)/.test(norm);
+}
 function cleanExtraData(value, depth) {
   if (depth > 8) return null;
   if (Array.isArray(value))
@@ -2329,10 +2566,7 @@ function cleanExtraData(value, depth) {
   if (value && typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      if (['__proto__', 'constructor', 'prototype', 'tokenHash',
-        'secretHash', 'codeHash', 'tokenPlain', 'plaintextToken',
-        'privateKey', 'privateJwk', 'vapidPrivateKey'].includes(k))
-        continue;
+      if (secretExtraKey(k)) continue;
       out[k] = cleanExtraData(v, depth + 1);
     }
     return out;
@@ -2354,15 +2588,9 @@ function validExtraData(value, depth) {
   return true;
 }
 function extraJson(item) {
-  const data = Object.assign({}, item.data);
-  delete data.tokenHash;
-  delete data.secretHash;
-  delete data.codeHash;
-  delete data.tokenPlain;
-  delete data.plaintextToken;
-  delete data.privateKey;
-  delete data.privateJwk;
-  delete data.vapidPrivateKey;
+  // Recursive: nested secret-bearing keys are stripped too, not just
+  // the top level.
+  const data = cleanExtraData(item.data || {}, 0) || {};
   return {
     id: item.id, kind: item.kind, scope: EXTRA_SCOPE[item.kind] || '',
     ownerId: item.ownerId, room: item.room || '',
@@ -2378,8 +2606,7 @@ function extraVisible(user, item) {
     return EXTRA_WORKSPACE_SECRET.has(item.kind) ? isAdmin(user) : true;
   if (scope === 'channel') {
     if (item.kind === 'join_request')
-      return item.ownerId === user.id ||
-        channelPrivileged(user, item.room);
+      return item.ownerId === user.id || joinApprover(user, item.room);
     if (item.kind === 'message_report')
       return item.ownerId === user.id || isMod(user);
     return canAccessRoom(user, item.room);
@@ -2390,15 +2617,24 @@ function extraVisible(user, item) {
 function extraCreateBlock(user, kind, room) {
   const scope = EXTRA_SCOPE[kind];
   if (user.banned) return [403, 'Your account is banned.'];
-  if (scope === 'private') return null;
-  if (scope === 'admin')
+  if (scope === 'private') {
+    if (kind === 'api_token' && isGuestUser(user))
+      return [403, 'Guests cannot create API tokens.'];
+    return null;
+  }
+  if (scope === 'admin') {
+    if (EXTRA_OWNER_ONLY_KINDS.has(kind) && !isOwnerUser(user))
+      return [403, 'Workspace owner only.'];
     return isAdmin(user) ? null : [403, 'Admins only.'];
+  }
   if (scope === 'workspace') {
     if (isGuest(user)) return [403, 'Guests cannot do that.'];
     if (kind === 'user_group')
       return isMod(user) ? null : [403, 'Mods and admins only.'];
     if (EXTRA_WORKSPACE_ADMIN.has(kind))
       return isAdmin(user) ? null : [403, 'Admins only.'];
+    if (kind === 'workflow_template' || kind === 'channel_template')
+      return isMod(user) ? null : [403, 'Mods and admins only.'];
     return null;
   }
   // Channel scope.
@@ -2412,17 +2648,25 @@ function extraCreateBlock(user, kind, room) {
       'huddle_note', 'clip', 'workflow', 'file_comment',
       'canvas_comment', 'canvas_version', 'canvas_embed', 'list_field',
       'list_view', 'clip_comment', 'clip_transcript', 'clip_caption',
-      'huddle_thread', 'huddle_recording', 'workflow_run', 'app_home',
+      'huddle_thread', 'huddle_recording', 'workflow_run', 'huddle_chat',
+      'app_home',
       'bot_button', 'bot_modal'];
     if (!dmKinds.includes(kind))
       return [400, 'That kind needs a channel.'];
     if (!canAccessRoom(user, room))
       return [403, 'No access to that channel.'];
+    if (EXTRA_FORGED_KINDS.has(kind) && !isMod(user))
+      return [403, 'Only a mod or admin can do that.'];
     return null;
   }
   if (!channel) return [404, 'Channel not found.'];
+  if (EXTRA_FORGED_KINDS.has(kind)) {
+    return (isMod(user) || channelCreator(user, room)) &&
+      !isGuestUser(user) ? null
+      : [403, 'Only a mod, admin or the channel creator can do that.'];
+  }
   if (EXTRA_CHANNEL_RESTRICTED.has(kind)) {
-    return channelPrivileged(user, room) ? null
+    return channelPrivileged(user, room) && !isGuestUser(user) ? null
       : [403, 'Only a mod, admin or the channel creator can do that.'];
   }
   if (!canAccessRoom(user, room) || !isJoined(user, room))
@@ -2436,30 +2680,57 @@ function extraWriteBlock(user, item, isDelete, patchData) {
   if (scope === 'private')
     return item.ownerId === user.id ? null
       : [403, 'Only the owner can do that.'];
-  if (scope === 'admin')
+  if (scope === 'admin') {
+    if (EXTRA_OWNER_ONLY_KINDS.has(item.kind) && !isOwnerUser(user))
+      return [403, 'Workspace owner only.'];
     return isAdmin(user) ? null : [403, 'Admins only.'];
+  }
   if (scope === 'workspace') {
     if (item.kind === 'user_group')
       return isMod(user) ? null : [403, 'Mods and admins only.'];
     if (EXTRA_WORKSPACE_ADMIN.has(item.kind))
       return isAdmin(user) ? null : [403, 'Admins only.'];
+    if (item.kind === 'workflow_template' ||
+        item.kind === 'channel_template')
+      return isMod(user) ? null : [403, 'Mods and admins only.'];
     return (item.ownerId === user.id || isMod(user)) ? null
       : [403, 'Only the owner or a mod can do that.'];
   }
   // Channel scope.
   if (item.kind === 'join_request') {
-    if (channelPrivileged(user, item.room)) return null;
+    const nextStatus = patchData && patchData.status;
     if (item.ownerId === user.id) {
       if (isDelete) return null;
-      if (patchData && patchData.status === 'approved')
-        return [403, 'Only mods can approve join requests.'];
+      // The requester may edit the note or withdraw, never decide.
+      // Status is immutable for them: pending stays pending, and a
+      // decided request cannot be flipped back or approved by them.
+      const current = (item.data && item.data.status) || 'pending';
+      if (nextStatus && nextStatus !== current &&
+          !(current === 'pending' &&
+            ['cancelled', 'withdrawn'].includes(nextStatus)))
+        return [403, 'Only a mod, admin or the channel creator ' +
+          'of that channel can decide join requests.'];
+      return null;
+    }
+    if (joinApprover(user, item.room)) {
+      if (!isDelete && nextStatus &&
+          !['pending', 'approved', 'rejected', 'cancelled',
+            'withdrawn'].includes(nextStatus))
+        return [400, 'That status is not valid.'];
       return null;
     }
     return [403, 'No access to that request.'];
   }
+  if (EXTRA_FORGED_KINDS.has(item.kind))
+    return (isMod(user) || channelCreator(user, item.room)) &&
+      !isGuestUser(user) ? null
+      : [403, 'Only a mod, admin or the channel creator can do that.'];
   if (item.kind === 'message_report')
     return (item.ownerId === user.id || isMod(user)) ? null
       : [403, 'Only the reporter or a mod can do that.'];
+  if (item.kind === 'workflow')
+    return (item.ownerId === user.id || isMod(user)) ? null
+      : [403, 'Only the workflow owner or a mod can do that.'];
   if (EXTRA_CHANNEL_RESTRICTED.has(item.kind))
     return channelPrivileged(user, item.room) ? null
       : [403, 'Only a mod, admin or the channel creator can do that.'];
@@ -2481,7 +2752,9 @@ function broadcastExtra(event, item) {
     return broadcast(event, payload, admins);
   }
   if (item.kind === 'join_request' || item.kind === 'message_report') {
-    const mods = db.users.filter(u => !u.bot && isMod(u)).map(u => u.id);
+    const mods = db.users.filter(u => !u.bot && isMod(u) &&
+      (item.kind !== 'join_request' || joinApprover(u, item.room)))
+      .map(u => u.id);
     const channel = findChannel(item.room);
     if (channel && !mods.includes(channel.createdBy))
       mods.push(channel.createdBy);
@@ -2508,11 +2781,10 @@ function bearerAuth(req) {
     .find(e => e.data && e.data.tokenHash === hash);
   if (!item) return null;
   const user = findUser(item.ownerId);
-  if (!user || user.bot || user.banned) return null;
-  let scopes = item.data.scopes || item.data.scope || ['read'];
-  if (typeof scopes === 'string') scopes = scopes.split(/[\s,]+/);
-  if (!Array.isArray(scopes)) scopes = [];
-  return { user, item, scopes: scopes.map(s => String(s).toLowerCase()) };
+  if (!user || user.bot || user.banned || isGuestUser(user)) return null;
+  if (item.data.expiresAt && item.data.expiresAt < Date.now()) return null;
+  return { user, item,
+    scopes: sanitizeApiTokenScopes(item.data.scopes || item.data.scope) };
 }
 
 // Channel tasks, events and bookmarks live in the extras_kv store under
@@ -2995,6 +3267,9 @@ function runWorkflow(item, actor, ctx) {
         const title = fillTemplate(step.title, context).trim();
         if (!title || title.length > 200)
           throw new Error('Task title is not valid.');
+        const taskRoom = String(step.room || item.room || '');
+        if (taskRoom && !canPost(actor, taskRoom))
+          throw new Error('No access to that channel.');
         const task = {
           id: makeId('x'), ownerId: actor.id,
           created: Date.now(), updated: Date.now(), title,
@@ -3042,7 +3317,9 @@ function workflowKeywordTrigger(msg) {
     if (!keyword || typeof keyword !== 'string') continue;
     if (!msg.text.toLowerCase().includes(keyword.toLowerCase())) continue;
     const owner = findUser(item.ownerId);
-    const actor = owner && !owner.bot ? owner : author;
+    if (!owner || owner.bot || owner.banned ||
+        !canAccessRoom(owner, msg.room)) continue;
+    const actor = owner;
     runWorkflow(item, actor, {
       username: author.username, text: msg.text, keyword
     });
@@ -3264,7 +3541,9 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
         sendError(res, 409, 'You already asked to join that channel.');
         return true;
       }
-      data.status = data.status || 'pending';
+      // Status is decided by an approver, never by the requester.
+      data.status = 'pending';
+      delete data.approvedBy; delete data.decidedBy;
     }
     let token = null;
     if (EXTRA_TOKEN_KINDS.has(kind)) {
@@ -3272,19 +3551,27 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
         crypto.randomBytes(24).toString('hex');
       data.tokenHash = sha256Hex(token);
       if (kind === 'api_token') {
-        let scopes = data.scopes || data.scope || ['read'];
-        if (typeof scopes === 'string') scopes = scopes.split(/[\s,]+/);
-        data.scopes = (Array.isArray(scopes) ? scopes : ['read'])
-          .map(s => String(s).toLowerCase()).filter(Boolean).slice(0, 10);
+        data.scopes = sanitizeApiTokenScopes(data.scopes || data.scope);
         delete data.scope;
+        data.expiresAt = capFutureTime(data.expiresAt,
+          90 * 24 * 3600 * 1000, 365 * 24 * 3600 * 1000);
       } else {
-        data.status = data.status || 'pending';
+        data.status = 'pending';
         if (!data.expiresAt && data.expires) {
           const parsed = Date.parse(String(data.expires));
           if (Number.isFinite(parsed)) data.expiresAt = parsed;
         }
-        if (!data.expiresAt)
-          data.expiresAt = Date.now() + 7 * 24 * 3600 * 1000;
+        if (!data.expiresAt && Number(data.expiresHours) > 0)
+          data.expiresAt = Date.now() +
+            Number(data.expiresHours) * 3600 * 1000;
+        data.expiresAt = capFutureTime(data.expiresAt,
+          7 * 24 * 3600 * 1000, 30 * 24 * 3600 * 1000);
+        let maxUses = Math.floor(Number(data.maxUses || 0));
+        if (!Number.isFinite(maxUses) || maxUses <= 0) maxUses = 1;
+        data.maxUses = Math.min(maxUses, 25);
+        data.uses = 0;
+        data.usedByIds = [];
+        delete data.usedAt; delete data.usedBy; delete data.acceptedBy;
       }
     }
     const item = {
@@ -3355,7 +3642,17 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
       patch = cleanExtraData(body.data, 0);
       delete patch.token;
     }
-    const nextData = patch === null ? item.data : patch;
+    if (item.kind === 'join_request' &&
+        typeof body.room === 'string' && body.room !== item.room) {
+      sendError(res, 403, 'A join request cannot be moved to ' +
+        'another channel.');
+      return true;
+    }
+    // Join requests merge so a note edit cannot erase the decision,
+    // and token records keep their server-side fields.
+    const nextData = patch === null ? item.data
+      : (item.kind === 'join_request' || EXTRA_TOKEN_KINDS.has(item.kind)
+        ? Object.assign({}, item.data, patch) : patch);
     const blocked = extraWriteBlock(user, item, false, nextData);
     if (blocked) {
       sendError(res, blocked[0], blocked[1]);
@@ -3363,6 +3660,30 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
     }
     const merged = Object.assign({}, nextData);
     if (item.data.tokenHash) merged.tokenHash = item.data.tokenHash;
+    if (item.kind === 'api_token') {
+      if (isGuestUser(user)) {
+        sendError(res, 403, 'Guests cannot create API tokens.');
+        return true;
+      }
+      merged.scopes = sanitizeApiTokenScopes(merged.scopes);
+      merged.expiresAt = capFutureTime(merged.expiresAt,
+        90 * 24 * 3600 * 1000, 365 * 24 * 3600 * 1000);
+    }
+    if (item.kind === 'external_invite') {
+      // Use state is server-owned; a creator may only revoke.
+      merged.uses = item.data.uses || 0;
+      merged.usedByIds = item.data.usedByIds || [];
+      if (item.data.usedAt) merged.usedAt = item.data.usedAt;
+      if (item.data.usedBy) merged.usedBy = item.data.usedBy;
+      if (merged.status !== item.data.status &&
+          merged.status !== 'revoked')
+        merged.status = item.data.status || 'pending';
+      let maxUses = Math.floor(Number(merged.maxUses || 0));
+      if (!Number.isFinite(maxUses) || maxUses <= 0) maxUses = 1;
+      merged.maxUses = Math.min(maxUses, 25);
+      merged.expiresAt = capFutureTime(merged.expiresAt,
+        7 * 24 * 3600 * 1000, 30 * 24 * 3600 * 1000);
+    }
     if (!validExtraData(merged, 1) ||
         JSON.stringify(merged).length > EXTRA_MAX_DATA) {
       sendError(res, 400, 'Data is not valid or is too large.');
@@ -3373,7 +3694,7 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
         sendError(res, 400, 'Room is not valid.');
         return true;
       }
-      if (EXTRA_SCOPE[item.kind] === 'channel' && !isMod(user)) {
+      if (EXTRA_SCOPE[item.kind] === 'channel') {
         const moveBlock = extraCreateBlock(user, item.kind, body.room);
         if (moveBlock) {
           sendError(res, moveBlock[0], moveBlock[1]);
@@ -3396,7 +3717,7 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
     if (item.kind === 'join_request' && merged.status === 'approved') {
       const channel = findChannel(item.room);
       const requester = findUser(item.ownerId);
-      if (channel && requester) {
+      if (channel && requester && !requester.banned) {
         materialize(channel);
         if (!channel.members.includes(requester.id))
           channel.members.push(requester.id);
@@ -3416,6 +3737,11 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
     return true;
   }
   if (route === '/api/external/accept' && method === 'POST') {
+    if (!rateAllow('external-accept:' + user.id, 20, 600) ||
+        !rateAllow('external-accept-ip:' + clientIp(req), 40, 600)) {
+      sendError(res, 429, 'Slow down a bit.');
+      return true;
+    }
     const body = await readBody(req);
     const token = String(body.token || '');
     if (!token) {
@@ -3429,27 +3755,42 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
       sendError(res, 404, 'Invite not found.');
       return true;
     }
-    if (item.data.usedAt || item.data.usedBy ||
-        item.data.status === 'accepted') {
-      sendError(res, 404, 'Invite not found.');
-      return true;
-    }
-    if (item.data.expiresAt && item.data.expiresAt < Date.now()) {
-      sendError(res, 404, 'Invite not found.');
-      return true;
-    }
     const channel = findChannel(item.room);
     if (!channel) {
       sendError(res, 404, 'Channel not found.');
       return true;
     }
+    const usedByIds = Array.isArray(item.data.usedByIds)
+      ? item.data.usedByIds : [];
+    const alreadyUsed = usedByIds.includes(user.id) ||
+      item.data.usedBy === user.id;
+    const maxUses = Math.min(Math.max(
+      Math.floor(Number(item.data.maxUses || 1)) || 1, 1), 25);
+    const uses = Number(item.data.uses ||
+      (item.data.usedAt || item.data.usedBy ? 1 : 0));
+    if (item.data.status === 'revoked' ||
+        (!alreadyUsed && uses >= maxUses)) {
+      sendError(res, 404, 'Invite not found.');
+      return true;
+    }
+    if (!alreadyUsed && item.data.expiresAt &&
+        item.data.expiresAt < Date.now()) {
+      sendError(res, 404, 'Invite not found.');
+      return true;
+    }
     materialize(channel);
     if (!channel.members.includes(user.id)) channel.members.push(user.id);
-    if (item.data.guest && !isMod(user)) user.role = 'guest';
-    item.data.usedAt = Date.now();
-    item.data.usedBy = user.id;
-    item.data.acceptedBy = user.id;
-    item.data.status = 'accepted';
+    // Accepting an invite never downgrades an existing account to
+    // guest. Guest access is set by an admin, not by an invite link.
+    if (!alreadyUsed) {
+      item.data.uses = uses + 1;
+      item.data.usedByIds = usedByIds.concat([user.id]);
+      item.data.usedAt = Date.now();
+      item.data.usedBy = user.id;
+      item.data.acceptedBy = user.id;
+      item.data.status = item.data.uses >= maxUses
+        ? 'accepted' : 'pending';
+    }
     item.updated = Date.now();
     saveDb();
     audit('external_invite_accepted', 'user=' + user.username +
@@ -3567,7 +3908,8 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
       sendError(res, 403, 'Admins only.');
       return true;
     }
-    const live = db.messages.filter(m => !m.deleted);
+    // Analytics never count DM rooms.
+    const live = db.messages.filter(m => !m.deleted && !dmParts(m.room));
     const byDay = {};
     for (const m of live) {
       const day = new Date(m.ts).toISOString().slice(0, 10);
@@ -3592,7 +3934,9 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
     for (const e of db.slackExtras || [])
       extrasByKind[e.kind] = (extrasByKind[e.kind] || 0) + 1;
     const searchCounts = {};
-    for (const e of extraItems('search_history')) {
+    // Only the requesting admin's own search terms, never other users'.
+    for (const e of extraItems('search_history')
+      .filter(item => item.ownerId === user.id)) {
       const q = String((e.data || {}).q || (e.data || {}).query || '');
       if (q) searchCounts[q] = (searchCounts[q] || 0) + 1;
     }
@@ -3730,25 +4074,65 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
 }
 
 function isPrivateIp(ip) {
-  if (net.isIPv4(ip)) {
-    const p = ip.split('.').map(Number);
-    return p[0] === 0 || p[0] === 10 || p[0] === 127 ||
-      (p[0] === 169 && p[1] === 254) || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
-      (p[0] === 192 && p[1] === 168) || (p[0] === 192 && p[1] === 0) ||
-      (p[0] === 198 && (p[1] === 18 || p[1] === 19)) || p[0] >= 224;
+  let host = String(ip || '').trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  const v4Private = (p) =>
+    p[0] === 0 || p[0] === 10 || p[0] === 127 ||
+    (p[0] === 100 && p[1] >= 64 && p[1] <= 127) ||
+    (p[0] === 169 && p[1] === 254) ||
+    (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
+    (p[0] === 192 && p[1] === 168) ||
+    (p[0] === 192 && p[1] === 0) ||
+    (p[0] === 198 && (p[1] === 18 || p[1] === 19)) ||
+    (p[0] === 198 && p[1] === 51 && p[2] === 100) ||
+    (p[0] === 203 && p[1] === 0 && p[2] === 113) ||
+    p[0] >= 224;
+  if (net.isIPv4(host)) return v4Private(host.split('.').map(Number));
+  if (!net.isIPv6(host)) return true;
+  // Expand to 8 groups, handling an embedded IPv4 tail (mapped forms
+  // like ::ffff:127.0.0.1) as well as hex mapped forms (::ffff:7f00:1).
+  let text = host.split('%')[0];
+  const v4Tail = text.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4Tail) {
+    const p = v4Tail[1].split('.').map(Number);
+    const hi = ((p[0] << 8) | p[1]).toString(16);
+    const lo = ((p[2] << 8) | p[3]).toString(16);
+    text = text.slice(0, text.length - v4Tail[1].length) + hi + ':' + lo;
   }
-  const lower = String(ip).toLowerCase();
-  return lower === '::1' || lower === '::' || lower.startsWith('fe8') ||
-    lower.startsWith('fe9') || lower.startsWith('fea') ||
-    lower.startsWith('feb') || lower.startsWith('fc') ||
-    lower.startsWith('fd') || lower.startsWith('ff') ||
-    lower.startsWith('::ffff:127.') || lower.startsWith('::ffff:10.') ||
-    lower.startsWith('::ffff:192.168.');
+  const halves = text.split('::');
+  let groups;
+  if (halves.length === 2) {
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves[1] ? halves[1].split(':') : [];
+    const missing = 8 - left.length - right.length;
+    if (missing < 0) return true;
+    groups = left.concat(Array(missing).fill('0'), right);
+  } else {
+    groups = text.split(':');
+  }
+  if (groups.length !== 8) return true;
+  const g = groups.map(x => parseInt(x || '0', 16));
+  if (g.some(n => !Number.isFinite(n) || n < 0 || n > 0xffff)) return true;
+  if (g.every(n => n === 0)) return true; // ::
+  if (g.slice(0, 7).every(n => n === 0) && g[7] === 1) return true; // ::1
+  // IPv4-mapped ::ffff:a.b.c.d and IPv4-compatible ::a.b.c.d
+  if (g.slice(0, 5).every(n => n === 0) && (g[5] === 0xffff || g[5] === 0)) {
+    return v4Private([g[6] >> 8, g[6] & 255, g[7] >> 8, g[7] & 255]);
+  }
+  if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link local
+  if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+  if ((g[0] & 0xff00) === 0xff00) return true; // multicast
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // documentation
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0)
+    return true; // 100::/64 discard
+  return false;
 }
 async function checkPublicHost(hostname) {
-  const host = hostname.toLowerCase().replace(/\.$/, '');
+  let host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
   if (!host || host === 'localhost' || host.endsWith('.local') ||
-      host.endsWith('.internal')) return false;
+      host.endsWith('.internal') || host.endsWith('.home.arpa'))
+    return false;
   if (net.isIP(host)) return !isPrivateIp(host);
   let records;
   try { records = await dns.lookup(host, { all: true }); }
@@ -3758,10 +4142,12 @@ async function checkPublicHost(hostname) {
 async function unfurlUrl(raw) {
   let url;
   try { url = new URL(String(raw || '')); } catch (e) { return null; }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-  if (url.username || url.password) return null;
-  if (url.port && url.port !== '80' && url.port !== '443') return null;
   for (let hop = 0; hop <= 3; hop++) {
+    // Revalidate every hop, redirects included: scheme, credentials
+    // and port are checked again on the redirect target.
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (url.username || url.password) return null;
+    if (url.port && url.port !== '80' && url.port !== '443') return null;
     if (!(await checkPublicHost(url.hostname))) return null;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
@@ -3840,12 +4226,23 @@ async function handleWebhookPost(req, res, webhookId) {
   const channel = findChannel(hook.channelId);
   if (!channel) return sendError(res, 404, 'Channel not found.');
   if (channel.archived) return sendError(res, 403, 'Channel is archived.');
+  const creator = findUser(hook.createdBy);
+  if (!creator || creator.bot || creator.banned || isGuest(creator) ||
+      !isJoined(creator, hook.channelId))
+    return sendError(res, 403, 'This webhook is disabled.');
   const lowerText = text.toLowerCase();
   if (wordFilter().some(w => w && lowerText.includes(String(w).toLowerCase())))
     return sendError(res, 400, 'That message was blocked by the word filter.');
+  let webhookName = username || hook.name || 'Webhook';
+  const impersonates = db.users.some(u =>
+    webhookName.toLowerCase() === u.username.toLowerCase() ||
+    webhookName.toLowerCase() ===
+      String(u.displayName || '').trim().toLowerCase());
+  if (impersonates && !/\(bot\)$/i.test(webhookName))
+    webhookName = (webhookName + ' (bot)').slice(0, 48);
   const msg = newMessage({
     room: hook.channelId, authorId: 'u_hacko', text,
-    webhookName: username || hook.name
+    webhookName
   });
   db.messages.push(msg);
   saveDb();
@@ -3900,8 +4297,8 @@ function oidcEndpointOk(value, issuer) {
     if (url.protocol === 'https:') return true;
     const issuerUrl = new URL(issuer);
     return url.protocol === 'http:' &&
-      ['localhost', '127.0.0.1'].includes(issuerUrl.hostname) &&
-      ['localhost', '127.0.0.1'].includes(url.hostname);
+      ['localhost', '127.0.0.1', '[::1]'].includes(issuerUrl.hostname) &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
   } catch (e) { return false; }
 }
 async function oidcDiscover(cfg) {
@@ -3929,7 +4326,8 @@ function b64UrlJson(part) {
 // and tokens live in the encrypted extras store. Codes and tokens are
 // stored only as SHA-256 hashes. PKCE S256 is required for every client.
 const OAUTH_BUILTIN_CLIENT = 'hacko-web';
-const OAUTH_SCOPES = ['openid', 'profile', 'email', 'offline_access'];
+const OAUTH_SCOPES = ['openid', 'profile', 'email', 'offline_access',
+  'groups'];
 
 function oidcMode(cfg) {
   if (!cfg) return 'builtin';
@@ -4039,18 +4437,71 @@ function oauthClientJson(client, issuer) {
     created: client.created || 0, updated: client.updated || 0
   };
 }
+function userGroupNames(userId) {
+  const out = [];
+  for (const item of extraItems('user_group')) {
+    const data = item.data || {};
+    const members = data.members || data.memberIds || data.userIds || [];
+    if (Array.isArray(members) && members.includes(userId)) {
+      const name = String(data.handle || data.name || item.id);
+      if (name && !out.includes(name)) out.push(name);
+    }
+  }
+  return out;
+}
 function oauthClaims(user, scopes) {
   const claims = { sub: user.id };
   if (scopes.includes('profile')) {
     claims.preferred_username = user.username;
     claims.name = user.displayName || user.username;
     claims.picture = null;
+    claims.role = isOwnerUser(user) ? 'owner'
+      : (user.role || (isAdmin(user) ? 'admin' : 'member'));
+    claims.admin = isAdmin(user);
+    claims.owner = isOwnerUser(user);
+    claims.groups = userGroupNames(user.id);
+  } else if (scopes.includes('groups')) {
+    claims.groups = userGroupNames(user.id);
   }
   if (scopes.includes('email')) {
     claims.email = user.email || '';
-    claims.email_verified = !!user.email;
+    // Hacko has no email verification flow, so this is honestly false
+    // in both backends until one exists.
+    claims.email_verified = false;
   }
   return claims;
+}
+// Validate an id_token_hint we issued: signature, issuer, audience,
+// expiry. Returns claims or null. An invalid hint must never skip the
+// end-session confirmation or CSRF check.
+function verifyOwnIdTokenHint(hint, issuer, clientId) {
+  const parts = String(hint || '').split('.');
+  if (parts.length !== 3) return null;
+  let header, payload;
+  try {
+    header = JSON.parse(Buffer.from(parts[0], 'base64url').toString());
+    payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
+  } catch (e) { return null; }
+  if (header.alg !== 'RS256' || !header.kid) return null;
+  const key = (oauthKeys().keys || []).find(k => k.kid === header.kid);
+  if (!key || !key.publicJwk) return null;
+  let verified = false;
+  try {
+    const publicKey = crypto.createPublicKey(
+      { key: key.publicJwk, format: 'jwk' });
+    verified = crypto.verify('sha256',
+      Buffer.from(parts[0] + '.' + parts[1]),
+      { key: publicKey, padding: crypto.constants.RSA_PKCS1_PADDING },
+      Buffer.from(parts[2], 'base64url'));
+  } catch (e) { return null; }
+  if (!verified) return null;
+  const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  const expectedAud = clientId || aud[0];
+  if (payload.iss !== issuer || !expectedAud ||
+      !aud.includes(expectedAud)) return null;
+  if (!payload.sub || !payload.exp ||
+      payload.exp < Math.floor(Date.now() / 1000)) return null;
+  return payload;
 }
 function oauthCleanup() {
   const now = Date.now();
@@ -4084,27 +4535,32 @@ function oauthIssueTokens(issuer, client, user, scopes, nonce, authTime,
   });
   if (nonce) idClaims.nonce = nonce;
   const idToken = oauthSignJwt(idClaims);
-  const refreshToken = 'hacko_rt_' +
-    crypto.randomBytes(32).toString('base64url');
+  const wantRefresh = scopes.includes('offline_access');
+  const refreshToken = wantRefresh ? 'hacko_rt_' +
+    crypto.randomBytes(32).toString('base64url') : '';
   const familyId = family || crypto.randomBytes(16).toString('hex');
   setExtra('oauthaccess:' + sha256Hex(accessToken), {
     clientId: client.clientId, userId: user.id, scopes, issuer,
     expires: Date.now() + 3600 * 1000, family: familyId,
     revoked: false, created: Date.now()
   });
-  setExtra('oauthrefresh:' + sha256Hex(refreshToken), {
-    clientId: client.clientId, userId: user.id, scopes, issuer,
-    nonce: nonce || '',
-    authTime: authTime || nowSec, family: familyId,
-    expires: Date.now() + 30 * 24 * 3600 * 1000,
-    used: false, revoked: false, created: Date.now()
-  });
+  if (wantRefresh) {
+    setExtra('oauthrefresh:' + sha256Hex(refreshToken), {
+      clientId: client.clientId, userId: user.id, scopes, issuer,
+      nonce: nonce || '',
+      authTime: authTime || nowSec, family: familyId,
+      expires: Date.now() + 30 * 24 * 3600 * 1000,
+      used: false, revoked: false, created: Date.now()
+    });
+  }
   saveDb();
-  return {
+  const tokens = {
     access_token: accessToken, token_type: 'Bearer', expires_in: 3600,
-    refresh_token: refreshToken, id_token: idToken,
+    id_token: idToken,
     scope: scopes.join(' ')
   };
+  if (wantRefresh) tokens.refresh_token = refreshToken;
+  return tokens;
 }
 function oauthRevokeFamily(family) {
   if (!family) return;
@@ -4415,27 +4871,34 @@ function oauthFormAuthenticate(req, form) {
       return { error: 'Too many attempts. Try again later.', status: 429 };
     if (!validUsernameValue(username))
       return { error: 'Username is not valid.', status: 400 };
-    if (password.length < 4)
-      return { error: 'Password must be at least 4 characters.', status: 400 };
+    if (password.length < 8)
+      return { error: 'Password must be at least 8 characters.', status: 400 };
     const email = String(form.email || '').trim();
     if (!validEmail(email))
       return { error: 'Email is not valid.', status: 400 };
     if (db.users.some(u => u.username === username))
       return { error: 'That username is taken.', status: 409 };
-    const salt = crypto.randomBytes(16).toString('hex');
     const isFirst = !db.users.some(u => !u.bot);
+    let invite = null;
+    if (inviteOnlyEnabled() && !isFirst) {
+      invite = findUsableInvite(form.inviteCode || form.invite || form.code);
+      if (!invite)
+        return { error: 'Sign up is invite only. A valid invite code is required.', status: 403 };
+    }
+    const salt = crypto.randomBytes(16).toString('hex');
     const user = {
       id: makeId('u'), username,
       displayName: String(form.displayName || '').trim().slice(0, 40) ||
         username,
       status: '', salt, passHash: hashPassword(password, salt),
-      bot: false, admin: isFirst, role: isFirst ? 'admin' : 'member',
+      bot: false, admin: isFirst, role: isFirst ? 'owner' : 'member',
       bio: '', timezone: '', dnd: false, statusEmoji: '', avatarColor: '',
       lastSeen: Date.now(), savedMessageIds: [], created: Date.now(),
       email, pronouns: '', links: [], presence: 'online',
       banned: false, timeoutUntil: 0, totpSecret: '', totpEnabled: false
     };
     db.users.push(user);
+    if (invite) consumeInvite(invite, user.id);
     const cookies = startSession(req, user);
     audit('signup', 'ip=' + ip + ' user=' + username + ' via=oauth');
     broadcast('user_joined', { user: publicUser(user) });
@@ -4459,7 +4922,7 @@ function oauthFormAuthenticate(req, form) {
   }
   if (user.banned)
     return { error: 'This account is deactivated.', status: 403 };
-  if (user.totpEnabled && !totpOk(user.totpSecret, form.totp || ''))
+  if (user.totpEnabled && !verifyTotp(user, form.totp || ''))
     return { error: 'Enter your authenticator code.', status: 401 };
   recordLogin(user, ip, true, req.headers['user-agent']);
   const cookies = startSession(req, user);
@@ -4490,7 +4953,8 @@ async function handleOAuthProvider(req, res, url) {
       id_token_signing_alg_values_supported: ['RS256'],
       scopes_supported: OAUTH_SCOPES,
       claims_supported: ['sub', 'preferred_username', 'name', 'email',
-        'email_verified', 'picture', 'auth_time', 'nonce', 'at_hash'],
+        'email_verified', 'picture', 'role', 'admin', 'owner', 'groups',
+        'auth_time', 'nonce', 'at_hash'],
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported:
         ['client_secret_basic', 'client_secret_post', 'none'],
@@ -4665,7 +5129,8 @@ async function handleOAuthProvider(req, res, url) {
           'Refresh token was already used.');
       }
       if (record.clientId !== client.clientId ||
-          record.expires <= Date.now()) {
+          record.expires <= Date.now() ||
+          !(record.scopes || []).includes('offline_access')) {
         record.revoked = true;
         setExtra(key, record);
         saveDb();
@@ -4766,6 +5231,14 @@ async function handleOAuthProvider(req, res, url) {
       ? await readForm(req)
       : Object.fromEntries(url.searchParams.entries());
     const auth = currentSession(req);
+    let hintClaims = null;
+    if (params.id_token_hint) {
+      hintClaims = verifyOwnIdTokenHint(params.id_token_hint, issuer,
+        params.client_id || '');
+      if (!hintClaims || (auth && hintClaims.sub !== auth.user.id))
+        return oauthErrorPage(res, 400, 'Sign out failed',
+          'The id_token_hint is not valid.');
+    }
     let redirect = String(params.post_logout_redirect_uri || '');
     if (redirect) {
       const origin = requestOrigin(req);
@@ -4790,7 +5263,7 @@ async function handleOAuthProvider(req, res, url) {
         redirect = target.toString();
       }
     }
-    if (req.method === 'GET' && auth && !params.id_token_hint) {
+    if (req.method === 'GET' && auth && !hintClaims) {
       const headers = {};
       const csrf = oauthCsrfCookie(req, headers);
       return oauthHtml(res, 200, 'Sign out',
@@ -4805,7 +5278,7 @@ async function handleOAuthProvider(req, res, url) {
         '<div class="row"><button class="primary" type="submit">' +
         'Sign out</button></div></form>', headers);
     }
-    if (req.method === 'POST' && !params.id_token_hint &&
+    if (req.method === 'POST' && !hintClaims &&
         !oauthCheckFormCsrf(req, params)) {
       audit('oauth_csrf_rejected', 'ip=' + ip);
       return oauthErrorPage(res, 403, 'Sign out failed',
@@ -4814,7 +5287,9 @@ async function handleOAuthProvider(req, res, url) {
     if (params.refresh_token) {
       const record = getExtra(
         'oauthrefresh:' + sha256Hex(params.refresh_token), null);
-      if (record) oauthRevokeFamily(record.family);
+      if (record && ((auth && record.userId === auth.user.id) ||
+          (hintClaims && record.userId === hintClaims.sub)))
+        oauthRevokeFamily(record.family);
     }
     if (auth) {
       delete db.sessions[auth.hash];
@@ -4853,8 +5328,8 @@ async function handleOAuthAdmin(req, res, url, user, method, route, parts) {
     route === '/api/admin/oauth/keys/rotate';
   if (!clientsRoute && !clientRoute && !rotateRoute && !keysRoute)
     return false;
-  if (!isAdmin(user)) {
-    sendError(res, 403, 'Admins only.');
+  if (!isOwnerUser(user)) {
+    sendError(res, 403, 'Workspace owner only.');
     return true;
   }
   oauthEnsureProvider();
@@ -5097,7 +5572,28 @@ async function handleOidcPublic(req, res, url) {
     return oidcFail(res, 'Sign in failed at the provider.');
   }
   if (route === '/api/auth/oidc/start') {
+    const linkIntent = ['1', 'true', 'yes'].includes(String(
+      url.searchParams.get('link') || url.searchParams.get('intent') || '')
+      .toLowerCase()) ||
+      url.searchParams.get('intent') === 'link';
+    const authForLink = linkIntent ? currentSession(req) : null;
+    if (linkIntent && (!authForLink || authForLink.user.banned ||
+        authForLink.user.bot))
+      return sendError(res, 401,
+        'Sign in with your password first, then link SSO.');
     const state = crypto.randomBytes(24).toString('hex');
+    if (linkIntent) {
+      // Link intent lives server-side, bound to this session and to
+      // the one state value. A forged link cookie cannot create it.
+      setExtra('oidclink:' + sha256Hex(state), {
+        userId: authForLink.user.id, sessionHash: authForLink.hash,
+        expires: Date.now() + 10 * 60 * 1000
+      });
+      authForLink.session.oidcLink = {
+        stateHash: sha256Hex(state), userId: authForLink.user.id
+      };
+      saveDb();
+    }
     const nonce = crypto.randomBytes(24).toString('hex');
     const verifier = crypto.randomBytes(32).toString('base64url');
     const challenge = crypto.createHash('sha256')
@@ -5105,7 +5601,8 @@ async function handleOidcPublic(req, res, url) {
     const redirectUri = oidcRedirectUri(req, cfg);
     const scope = builtin
       ? 'openid email profile offline_access'
-      : String(cfg.scopes || 'openid email profile');
+      : (Array.isArray(cfg.scopes) ? cfg.scopes.join(' ')
+        : String(cfg.scopes || 'openid email profile'));
     const params = new URLSearchParams({
       response_type: 'code',
       client_id: builtin ? OAUTH_BUILTIN_CLIENT : cfg.clientId,
@@ -5241,7 +5738,7 @@ async function handleOidcPublic(req, res, url) {
   }
   const email = validEmail(String(claims.email || '').trim())
     ? String(claims.email || '').trim() : '';
-  const emailUnverified = claims.email_verified === false;
+  const emailVerified = claims.email_verified === true;
   let displayName = String(claims.name || '').trim();
   if (displayName.length > 40 || !validText(displayName, 40))
     displayName = '';
@@ -5250,16 +5747,53 @@ async function handleOidcPublic(req, res, url) {
   let user = null;
   const identity = getExtra(identityKey, null);
   if (identity && identity.userId) user = findUser(identity.userId);
-  if (!user && email && !emailUnverified)
-    user = db.users.find(u => !u.bot && u.email &&
+  // Signed-in link flow: intent was stored server-side at start and is
+  // bound to that session. It links this identity to that account and
+  // to no other.
+  const linkRecord = getExtra('oidclink:' + sha256Hex(state), null);
+  if (linkRecord) {
+    setExtra('oidclink:' + sha256Hex(state), null);
+    const auth = currentSession(req);
+    if (!auth || auth.hash !== linkRecord.sessionHash ||
+        auth.user.id !== linkRecord.userId ||
+        !linkRecord.expires || linkRecord.expires < Date.now())
+      return sendError(res, 403,
+        'Sign in with your password first, then link SSO.');
+    if (user && user.id !== auth.user.id)
+      return oidcFailStatus(req, res, 403,
+        'That SSO account is already linked to another user.');
+    if (email && emailVerified) {
+      const match = db.users.find(u => !u.bot && u.email &&
+        u.email.toLowerCase() === email.toLowerCase());
+      if (match && match.id !== auth.user.id &&
+          (isAdmin(match) || isOwnerUser(match)))
+        return oidcFailStatus(req, res, 403,
+          'Sign in with your password first, then link SSO.');
+    }
+    user = auth.user;
+  }
+  // Built-in provider: sub is the Hacko user id itself, already
+  // authenticated by password in the authorize step.
+  if (!user && builtin) user = findUser(String(claims.sub));
+  if (!user && email && emailVerified) {
+    const match = db.users.find(u => !u.bot && u.email &&
       u.email.toLowerCase() === email.toLowerCase());
+    // Never auto-link an admin or the owner by email claim alone, and
+    // never create a duplicate member for their email either.
+    if (match && (isAdmin(match) || isOwnerUser(match)))
+      return sendError(res, 403,
+        'Sign in with your password first, then link SSO.');
+    if (match) user = match;
+  }
   if (user && user.bot) user = null;
   if (user && user.banned)
     return oidcFail(res, 'This account is deactivated.');
   let createdUser = false;
   if (!user) {
+    if (inviteOnlyEnabled() && db.users.some(u => !u.bot))
+      return oidcFail(res, 'Sign up is invite only.');
     let base = sanitizeSsoUsername(claims.preferred_username);
-    if (!validUsernameValue(base) && email)
+    if (!validUsernameValue(base) && email && emailVerified)
       base = sanitizeSsoUsername(email.slice(0, email.indexOf('@')));
     if (!validUsernameValue(base)) base = sanitizeSsoUsername(displayName);
     if (!validUsernameValue(base)) base = 'user';
@@ -5279,16 +5813,17 @@ async function handleOidcPublic(req, res, url) {
       status: '', salt,
       passHash: hashPassword(
         crypto.randomBytes(32).toString('hex'), salt),
-      bot: false, admin: isFirst, role: isFirst ? 'admin' : 'member',
+      bot: false, admin: isFirst, role: isFirst ? 'owner' : 'member',
       bio: '', timezone: '', dnd: false, statusEmoji: '', avatarColor: '',
       lastSeen: Date.now(), savedMessageIds: [], created: Date.now(),
-      email, pronouns: '', links: [], presence: 'online',
+      email: emailVerified ? email : '', pronouns: '', links: [],
+      presence: 'online',
       banned: false, timeoutUntil: 0, totpSecret: '', totpEnabled: false
     };
     db.users.push(user);
     createdUser = true;
   }
-  if (!user.email && email) user.email = email;
+  if (!user.email && email && emailVerified) user.email = email;
   if (displayName && user.displayName === user.username)
     user.displayName = displayName;
   user.lastSeen = Date.now();
@@ -5512,12 +6047,30 @@ async function handleScim(req, res, url, scimPath) {
     return scimError(res, 404, 'Not found.');
   const setActive = (target, active) => {
     target.banned = !active;
-    if (!active) {
-      for (const hash of Object.keys(db.sessions)) {
-        if (db.sessions[hash].userId === target.id)
-          delete db.sessions[hash];
-      }
+    if (!active) revokeUserCredentials(target.id);
+  };
+  // SCIM must never take over an admin or the owner: no password,
+  // email or userName change, and no deactivation. Same-value fields
+  // in a replace are fine.
+  const scimProtectedBlock = (target, fields) => {
+    if (!isAdmin(target) && !isOwnerUser(target)) return false;
+    if (fields.password !== undefined &&
+        String(fields.password || '')) return true;
+    const email = fields.email !== undefined ? fields.email
+      : (Array.isArray(fields.emails) && fields.emails[0]
+        ? fields.emails[0].value : undefined);
+    if (email !== undefined &&
+        String(email || '').trim().toLowerCase() !==
+          String(target.email || '').toLowerCase()) return true;
+    if (fields.userName !== undefined) {
+      const raw = String(fields.userName || '').trim();
+      const candidate = sanitizeSsoUsername(raw.includes('@')
+        ? raw.slice(0, raw.indexOf('@')) : raw);
+      const stored = scimUserData(target.id).userName || '';
+      if (candidate !== target.username && raw !== stored) return true;
     }
+    if (fields.active !== undefined && !fields.active) return true;
+    return false;
   };
   const applyFields = (target, fields) => {
     const nameField = fields.name && typeof fields.name === 'object'
@@ -5538,14 +6091,23 @@ async function handleScim(req, res, url, scimPath) {
     if (email !== undefined) {
       const clean = String(email || '').trim();
       if (!validEmail(clean)) return false;
+      if (db.users.some(u => u.id !== target.id && u.email &&
+          u.email.toLowerCase() === clean.toLowerCase())) return false;
       target.email = clean;
     }
-    if (fields.active !== undefined) setActive(target, !!fields.active);
+    if (fields.active !== undefined) {
+      if (!fields.active && (isOwnerUser(target) || isAdmin(target)))
+        return false;
+      setActive(target, !!fields.active);
+    }
     if (fields.password !== undefined) {
       const password = String(fields.password || '');
-      if (password.length < 4) return false;
+      if (password.length < 8) return false;
       target.salt = crypto.randomBytes(16).toString('hex');
       target.passHash = hashPassword(password, target.salt);
+      // A provisioned password reset kills every existing credential
+      // and the old authenticator, so neither can be used after it.
+      revokeUserCredentials(target.id, { clearTotp: true });
     }
     if (fields.externalId !== undefined) {
       const data = scimUserData(target.id);
@@ -5599,7 +6161,7 @@ async function handleScim(req, res, url, scimPath) {
     const password = body.password !== undefined
       ? String(body.password || '')
       : crypto.randomBytes(32).toString('hex');
-    if (password.length < 4)
+    if (password.length < 8)
       return scimError(res, 400, 'password is too short.', 'invalidValue');
     const salt = crypto.randomBytes(16).toString('hex');
     const user = {
@@ -5632,6 +6194,9 @@ async function handleScim(req, res, url, scimPath) {
   if (!target) return scimError(res, 404, 'User not found.');
   if (method === 'GET') return scimSend(res, 200, scimUserJson(target));
   if (method === 'DELETE') {
+    if (isOwnerUser(target) || isAdmin(target))
+      return scimError(res, 403,
+        'Admins and the workspace owner cannot be deactivated by SCIM.');
     setActive(target, false);
     saveDb();
     audit('scim_user_deactivated', 'user=' + target.username);
@@ -5654,6 +6219,10 @@ async function handleScim(req, res, url, scimPath) {
     } else {
       Object.assign(fields, body);
     }
+    if (scimProtectedBlock(target, fields))
+      return scimError(res, 403,
+        'SCIM cannot change an admin or owner password, email, ' +
+        'userName or active state.');
     if (fields.userName !== undefined) {
       const rawUserName = String(fields.userName || '').trim();
       if (!rawUserName || rawUserName.length > 120 ||
@@ -6053,7 +6622,7 @@ function passkeyJson(key) {
 function rpIdFor(req) {
   return String(req.headers.host || 'localhost').split(':')[0].toLowerCase();
 }
-function createPasskeyChallenge(userId, purpose, username) {
+function createPasskeyChallenge(userId, purpose, username, reauthAt) {
   const challenge = b64url(crypto.randomBytes(32));
   const store = getExtra('passkey_challenges', {});
   const now = Date.now();
@@ -6062,6 +6631,7 @@ function createPasskeyChallenge(userId, purpose, username) {
   }
   store[sha256Hex(challenge)] = {
     userId: userId || '', purpose, username: username || '',
+    reauthAt: reauthAt || 0,
     expires: now + 5 * 60 * 1000
   };
   setExtra('passkey_challenges', store);
@@ -6130,7 +6700,24 @@ function magicLinks() {
 function saveMagicLinks(list) {
   const now = Date.now();
   setExtra('magic_links', list
-    .filter(l => l && l.expires > now - 86400000).slice(-200));
+    .filter(l => l && l.expires > now - 86400000).slice(-200)
+    .map(l => {
+      const clean = Object.assign({}, l);
+      delete clean.tokenPlain;
+      delete clean.token;
+      delete clean.url;
+      return clean;
+    }));
+}
+// Old rows stored the plain token. Strip it everywhere; consume only
+// ever needed the hash, so live links keep working for whoever was
+// already given the token, but it can no longer be read back out.
+function migrateMagicLinks() {
+  const list = magicLinks();
+  if (!list.some(l => l && ('tokenPlain' in l || 'token' in l || 'url' in l)))
+    return false;
+  saveMagicLinks(list);
+  return true;
 }
 // Admin password reset for support. The code is shown to the admin
 // once, to pass to the person. Only its SHA-256 hash is stored, in
@@ -6221,7 +6808,7 @@ function accountCookies(req) {
     if (!session || session.userId !== userId) continue;
     if (session.expires && session.expires <= Date.now()) continue;
     const user = findUser(userId);
-    if (!user || user.bot) continue;
+    if (!user || user.bot || user.banned) continue;
     const meta = sessionMetaMap()[hash] || {};
     accounts.push({
       user, userId, token, hash, session,
@@ -6331,7 +6918,7 @@ function makeZip(entries) {
   return Buffer.concat([...locals, ...centrals, end]);
 }
 function analyticsData() {
-  const live = db.messages.filter(m => !m.deleted);
+  const live = db.messages.filter(m => !m.deleted && !dmParts(m.room));
   const byDay = {};
   const byRoom = {};
   const byAuthor = {};
@@ -6655,11 +7242,17 @@ async function webPushSend(subscription, payload) {
   try { url = new URL(endpoint); } catch (e) {
     return { endpoint, ok: false, status: 0, error: 'Endpoint is not valid.' };
   }
-  const local = ['localhost', '127.0.0.1', '::1'].includes(url.hostname);
-  if (url.protocol !== 'https:' && !(local && url.protocol === 'http:'))
+  const devPush = process.env.HACKO_ALLOW_PRIVATE_PUSH === '1';
+  const local = ['localhost', '127.0.0.1', '::1', '[::1]']
+    .includes(url.hostname);
+  if (url.username || url.password)
+    return { endpoint, ok: false, status: 0,
+      error: 'Push endpoint is not valid.' };
+  if (url.protocol !== 'https:' &&
+      !(devPush && local && url.protocol === 'http:'))
     return { endpoint, ok: false, status: 0,
       error: 'Push endpoint must use https.' };
-  if (!local && !(await checkPublicHost(url.hostname)))
+  if (!(devPush && local) && !(await checkPublicHost(url.hostname)))
     return { endpoint, ok: false, status: 0,
       error: 'Push endpoint host is not public.' };
   const keys = (subscription && subscription.keys) || {};
@@ -6969,8 +7562,9 @@ function workflowReactionTrigger(user, msg, emoji) {
     const wanted = data.emoji || trigger.emoji || data.reactionEmoji || '';
     if (wanted && wanted !== emoji) continue;
     const owner = findUser(item.ownerId);
-    const actor = owner && !owner.bot && !owner.banned ? owner : user;
-    runs.push(runWorkflowV2(item, actor, {
+    if (!owner || owner.bot || owner.banned ||
+        !canAccessRoom(owner, msg.room)) continue;
+    runs.push(runWorkflowV2(item, owner, {
       triggerType: 'reaction', emoji, messageId: msg.id,
       room: msg.room, text: msg.text
     }));
@@ -7158,10 +7752,7 @@ async function handlePublicAuth(req, res, url, method, route, parts) {
     db.slackExtras = db.slackExtras.filter(e =>
       e === item || !(e.kind === 'password_reset' &&
         e.ownerId === target.id && !(e.data || {}).usedAt));
-    for (const [hash, session] of Object.entries(db.sessions)) {
-      if (session.userId === target.id) delete db.sessions[hash];
-    }
-    pruneSessionMeta();
+    revokeUserCredentials(target.id);
     queueAuditEvent('password_reset_used', target.id,
       'user=' + target.username);
     saveDb();
@@ -7194,7 +7785,7 @@ async function handlePublicAuth(req, res, url, method, route, parts) {
       const links = magicLinks();
       links.push({
         id: makeId('magic'), userId: user.id,
-        tokenHash: sha256Hex(token), tokenPlain: token,
+        tokenHash: sha256Hex(token),
         created: Date.now(), expires: Date.now() + 15 * 60 * 1000,
         usedAt: 0, remember: !!body.remember,
         deviceId: cleanDeviceId(body.deviceId),
@@ -7233,7 +7824,8 @@ async function handlePublicAuth(req, res, url, method, route, parts) {
       return true;
     }
     if (user.totpEnabled &&
-        !totpOk(user.totpSecret, body.totp || body.code || body.totpCode)) {
+        !verifyTotp(user, body.totp || body.code || body.totpCode)) {
+      saveDb();
       sendJson(res, 401, {
         error: 'Enter your authenticator code.', totpRequired: true
       });
@@ -7246,7 +7838,7 @@ async function handlePublicAuth(req, res, url, method, route, parts) {
       return true;
     }
     link.usedAt = Date.now();
-    link.tokenPlain = '';
+    delete link.tokenPlain;
     saveMagicLinks(links);
     recordLogin(user, ip, true, req.headers['user-agent']);
     const cookies = startSession(req, user, {
@@ -7575,9 +8167,15 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     route === '/api/auth/passkey/register/verify' ||
     route === '/api/auth/passkeys/register/verify';
   if (passkeyRegisterOptions && method === 'POST') {
+    if (!rateAllow('passkey-reauth:' + user.id, 10, 600))
+      return sendError(res, 429, 'Slow down a bit.'), true;
     const body = await readBody(req).catch(() => ({}));
+    if (!passwordOk(user,
+        body.password || body.currentPassword || ''))
+      return sendError(res, 401,
+        'Enter your password to add a passkey.'), true;
     const challenge = createPasskeyChallenge(user.id, 'register',
-      user.username);
+      user.username, Date.now());
     sendJson(res, 200, {
       challenge,
       rp: { id: rpIdFor(req), name: workspaceSettings().name || 'Hacko' },
@@ -7609,9 +8207,14 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
       sendError(res, 400, 'That passkey response was not valid.');
       return true;
     }
-    if (!verifyClientData(req, clientData, 'webauthn.create', 'register',
-        user.id)) {
-      sendError(res, 400, 'That passkey response was not valid.');
+    const verifiedData = verifyClientData(req, clientData,
+      'webauthn.create', 'register', user.id);
+    if (!verifiedData ||
+        !(verifiedData.entry.reauthAt &&
+          verifiedData.entry.reauthAt > Date.now() - 5 * 60 * 1000) &&
+        !passwordOk(user, body.password || body.currentPassword || '')) {
+      sendError(res, 401,
+        'Enter your password to add a passkey.');
       return true;
     }
     let attested;
@@ -7670,8 +8273,14 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
       (parts.length === 4 && parts[1] === 'auth' &&
         (parts[2] === 'passkeys' || parts[2] === 'passkey') &&
         (method === 'DELETE' || method === 'POST'))) {
+    if (!rateAllow('passkey-reauth:' + user.id, 10, 600))
+      return sendError(res, 429, 'Slow down a bit.'), true;
     const body = req.headers['content-length']
       ? await readBody(req).catch(() => ({})) : {};
+    if (!passwordOk(user,
+        body.password || body.currentPassword || ''))
+      return sendError(res, 401,
+        'Enter your password to remove a passkey.'), true;
     const id = String(body.id || body.credentialId ||
       url.searchParams.get('id') ||
       (parts.length === 4 ? decodeURIComponent(parts[3]) : ''));
@@ -7727,21 +8336,19 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     return true;
   }
   if (route === '/api/admin/magic-links' && method === 'GET') {
-    if (!isAdmin(user)) {
-      sendError(res, 403, 'Admins only.');
+    if (!isOwnerUser(user)) {
+      sendError(res, 403, 'Workspace owner only.');
       return true;
     }
     const links = magicLinks()
       .sort((a, b) => b.created - a.created)
       .map(link => {
         const owner = findUser(link.userId);
+        // Metadata only. The live token is never returned or stored.
         return {
           id: link.id, userId: link.userId,
           username: owner ? owner.username : '',
           email: owner ? (owner.email || '') : '',
-          token: link.usedAt ? '' : (link.tokenPlain || ''),
-          url: link.usedAt || !link.tokenPlain ? ''
-            : '/login?magic=' + encodeURIComponent(link.tokenPlain),
           created: link.created, expires: link.expires,
           expiresAt: link.expires, used: !!link.usedAt,
           usedAt: link.usedAt || 0
@@ -8186,19 +8793,25 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
             'delete_user'].includes(action)) {
           const target = findUser(id);
           if (!target || target.bot) throw new Error('User not found.');
-          if (isOwnerUser(target) && action !== 'unban' &&
-              action !== 'clear_timeout')
-            throw new Error('The workspace owner cannot be changed that way.');
-          if (action === 'ban') target.banned = true;
+          const block = moderateBlock(user, target,
+            action === 'ban' ? 'ban' : action);
+          if (block) throw new Error(block);
+          if (action === 'ban') {
+            target.banned = true;
+            revokeUserSessions(target.id);
+          }
           if (action === 'unban') target.banned = false;
           if (action === 'timeout')
             target.timeoutUntil = Date.now() +
               Math.max(1, Number(body.minutes || 60)) * 60000;
           if (action === 'clear_timeout') target.timeoutUntil = 0;
           if (action === 'role') {
-            const role = String(body.role || 'member');
+            let role = String(body.role || 'member');
+            if (role === 'moderator') role = 'mod';
             if (!['admin', 'mod', 'member', 'guest'].includes(role))
               throw new Error('Role is not valid.');
+            if (role === 'admin' && !isOwnerUser(user))
+              throw new Error('Only the owner can make an admin.');
             target.role = role;
             target.admin = role === 'admin';
           }
@@ -8212,18 +8825,31 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
           }
           results.push({ id, ok: true });
         } else if (['archive_channel', 'unarchive_channel',
+            'archive_channels', 'unarchive_channels',
             'archive', 'unarchive'].includes(action)) {
           const channel = findChannel(id);
           if (!channel) throw new Error('Channel not found.');
+          if (channel.private && !isOwnerUser(user) &&
+              !channel.members.includes(user.id))
+            throw new Error('Only channel members or the owner ' +
+              'can do that to a private channel.');
           channel.archived = action.startsWith('archive');
           results.push({ id, ok: true });
         } else if (['delete_message', 'pin_message',
             'unpin_message'].includes(action)) {
           const msg = db.messages.find(m => m.id === id);
           if (!msg) throw new Error('Message not found.');
+          const msgChannel = findChannel(msg.room);
+          const privateRoom = !!dmParts(msg.room) ||
+            !!(msgChannel && msgChannel.private);
+          if (privateRoom && !isOwnerUser(user) &&
+              !isJoined(user, msg.room))
+            throw new Error('Only room members or the owner ' +
+              'can do that to a private room message.');
           if (action === 'delete_message') {
             msg.deleted = true;
             msg.text = '';
+            msg.history = [];
             msg.attachments = [];
             msg.pinned = false;
           } else {
@@ -8231,11 +8857,22 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
           }
           results.push({ id, ok: true });
         } else if (action === 'delete_extra') {
-          const before = (db.slackExtras || []).length;
+          const item = (db.slackExtras || []).find(e => e.id === id);
+          if (!item) throw new Error('Item not found.');
+          if (!isOwnerUser(user)) {
+            const protectedKind = EXTRA_OWNER_ONLY_KINDS.has(item.kind) ||
+              EXTRA_SCOPE[item.kind] === 'admin' ||
+              EXTRA_SCOPE[item.kind] === 'private' ||
+              ['api_token', 'password_reset', 'audit_stream',
+               'audit_saved_filter', 'bulk_action'].includes(item.kind) ||
+              item.kind.startsWith('audit');
+            if (protectedKind || item.ownerId === ownerId())
+              throw new Error('Only the owner can delete that item.');
+            const writeBlock = extraWriteBlock(user, item, true, null);
+            if (writeBlock) throw new Error(writeBlock[1]);
+          }
           db.slackExtras = (db.slackExtras || [])
             .filter(e => e.id !== id);
-          if (db.slackExtras.length === before)
-            throw new Error('Item not found.');
           results.push({ id, ok: true });
         } else if (action === 'reset_password') {
           const target = findUser(id);
@@ -8274,8 +8911,8 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     return true;
   }
   if (route === '/api/admin/auth-policy' && method === 'GET') {
-    if (!isAdmin(user)) {
-      sendError(res, 403, 'Admins only.');
+    if (!isOwnerUser(user)) {
+      sendError(res, 403, 'Workspace owner only.');
       return true;
     }
     const policy = authPolicy();
@@ -8284,8 +8921,8 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
   }
   if (route === '/api/admin/auth-policy' &&
       (method === 'PATCH' || method === 'POST' || method === 'PUT')) {
-    if (!isAdmin(user)) {
-      sendError(res, 403, 'Admins only.');
+    if (!isOwnerUser(user)) {
+      sendError(res, 403, 'Workspace owner only.');
       return true;
     }
     const body = await readBody(req);
@@ -8394,47 +9031,62 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     return true;
   }
   if (route === '/api/workflows/v2/trigger' && method === 'POST') {
+    if (!rateAllow('workflow-trigger:' + user.id, 30, 60) ||
+        !rateAllow('workflow-trigger-ip:' + clientIp(req), 60, 60)) {
+      sendError(res, 429, 'Slow down a bit.');
+      return true;
+    }
     const body = await readBody(req);
     const type = String(body.type || body.triggerType || 'reaction')
       .toLowerCase();
+    if (!['reaction', 'keyword'].includes(type)) {
+      sendError(res, 400, 'Trigger type is not valid.');
+      return true;
+    }
+    // The trigger always loads the real message. Fabricated ids, text
+    // or a room the message does not belong to never run a workflow.
+    const msg = db.messages.find(m => m.id === body.messageId);
+    if (!msg || msg.deleted) {
+      sendError(res, 404, 'Message not found.');
+      return true;
+    }
+    if (body.room && String(body.room) !== msg.room) {
+      sendError(res, 403, 'That message is not in that channel.');
+      return true;
+    }
+    if (!canAccessRoom(user, msg.room) || !isJoined(user, msg.room)) {
+      sendError(res, 403, 'No access to that channel.');
+      return true;
+    }
     if (type === 'reaction') {
-      const msg = db.messages.find(m => m.id === body.messageId);
-      const room = String(body.room || (msg && msg.room) || '');
-      if (!room || !canAccessRoom(user, room)) {
-        sendError(res, 403, 'No access to that channel.');
+      const emoji = String(body.emoji || body.reaction || '').slice(0, 16);
+      const reactors = msg.reactions && Array.isArray(msg.reactions[emoji])
+        ? msg.reactions[emoji] : [];
+      if (!emoji || !reactors.includes(user.id)) {
+        sendError(res, 403, 'React to the message first.');
         return true;
       }
-      const emoji = String(body.emoji || '').slice(0, 16);
-      const runs = workflowReactionTrigger(user,
-        msg || { id: body.messageId || '', room, text: '' }, emoji);
+      const runs = workflowReactionTrigger(user, msg, emoji);
       sendJson(res, 200, { ok: true, type, runs, triggered: runs.length,
         results: runs.flatMap(run => run.results) });
       return true;
     }
-    if (type === 'keyword') {
-      const room = String(body.room || '');
-      if (!canAccessRoom(user, room)) {
-        sendError(res, 403, 'No access to that channel.');
-        return true;
-      }
-      const text = String(body.text || '').slice(0, 1000);
-      const runs = [];
-      for (const item of extraItems('workflow', room)) {
-        const data = item.data || {};
-        const keyword = data.keyword ||
-          (data.trigger && data.trigger.keyword) || '';
-        if (!keyword ||
-            !text.toLowerCase().includes(String(keyword).toLowerCase()))
-          continue;
-        const owner = findUser(item.ownerId);
-        runs.push(runWorkflowV2(item,
-          owner && !owner.bot ? owner : user,
-          { triggerType: 'keyword', keyword, text, room }));
-      }
-      sendJson(res, 200, { ok: true, type, runs, triggered: runs.length });
-      return true;
+    const runs = [];
+    for (const item of extraItems('workflow', msg.room)) {
+      const data = item.data || {};
+      const keyword = data.keyword ||
+        (data.trigger && data.trigger.keyword) || '';
+      if (!keyword ||
+          !msg.text.toLowerCase().includes(String(keyword).toLowerCase()))
+        continue;
+      const owner = findUser(item.ownerId);
+      if (!owner || owner.bot || owner.banned ||
+          !canAccessRoom(owner, msg.room)) continue;
+      runs.push(runWorkflowV2(item, owner,
+        { triggerType: 'keyword', keyword, text: msg.text,
+          room: msg.room, messageId: msg.id }));
     }
-    sendError(res, 400, 'Trigger type is not valid.');
+    sendJson(res, 200, { ok: true, type, runs, triggered: runs.length });
     return true;
   }
   if (route === '/api/apps/action' && method === 'POST') {
@@ -8442,7 +9094,7 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     const appId = String(body.appId || body.botId || body.app || '');
     const actionId = String(body.actionId || body.action || body.id || '');
     const room = String(body.room || body.channelId || '');
-    if (room && !canAccessRoom(user, room)) {
+    if (room && (!canAccessRoom(user, room) || !isJoined(user, room))) {
       sendError(res, 403, 'No access to that channel.');
       return true;
     }
@@ -8450,7 +9102,9 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     if (appId) {
       app = extraItems('bot_app').find(e => e.id === appId ||
         (e.data && (e.data.appId === appId || e.data.name === appId)));
-      if (!app || !extraVisible(user, app)) {
+      // bot_app records are admin-read in the extras API, but members
+      // still invoke app actions here by id.
+      if (!app) {
         sendError(res, 404, 'App not found.');
         return true;
       }
@@ -8527,6 +9181,11 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     return true;
   }
   if (route === '/api/push/subscribe' && method === 'POST') {
+    if (!rateAllow('push-subscribe:' + user.id, 20, 3600) ||
+        !rateAllow('push-subscribe-ip:' + clientIp(req), 40, 3600)) {
+      sendError(res, 429, 'Slow down a bit.');
+      return true;
+    }
     const body = await readBody(req);
     const subscription = body.subscription && typeof body.subscription === 'object'
       ? body.subscription : body;
@@ -8536,13 +9195,30 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
       sendError(res, 400, 'Push endpoint is not valid.');
       return true;
     }
-    const local = ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname);
-    if (parsed.protocol !== 'https:' && !(local && parsed.protocol === 'http:')) {
+    const devPush = process.env.HACKO_ALLOW_PRIVATE_PUSH === '1';
+    const local = ['localhost', '127.0.0.1', '::1', '[::1]']
+      .includes(parsed.hostname);
+    if (endpoint.length > 2048 || parsed.username || parsed.password ||
+        (parsed.port && parsed.port !== '443' &&
+         !(devPush && local))) {
+      sendError(res, 400, 'Push endpoint is not valid.');
+      return true;
+    }
+    if (parsed.protocol !== 'https:' &&
+        !(devPush && local && parsed.protocol === 'http:')) {
       sendError(res, 400, 'Push endpoint must use https.');
       return true;
     }
+    if (!(devPush && local) &&
+        !(await checkPublicHost(parsed.hostname))) {
+      sendError(res, 400, 'Push endpoint host is not public.');
+      return true;
+    }
     const keys = subscription.keys || {};
-    if (!b64urlDecode(keys.p256dh || '') || !b64urlDecode(keys.auth || '')) {
+    const p256dh = b64urlDecode(keys.p256dh || '');
+    const authKey = b64urlDecode(keys.auth || '');
+    if (!p256dh || p256dh.length !== 65 || p256dh[0] !== 4 ||
+        !authKey || authKey.length < 16 || authKey.length > 64) {
       sendError(res, 400, 'Push subscription keys are not valid.');
       return true;
     }
@@ -8556,6 +9232,11 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
       deviceId: cleanDeviceId(body.deviceId),
       userAgent: String(req.headers['user-agent'] || '').slice(0, 200)
     };
+    if (!existing && extraItems('push_subscription')
+        .filter(e => e.ownerId === user.id).length >= 20) {
+      sendError(res, 400, 'Too many push subscriptions.');
+      return true;
+    }
     let item;
     if (existing) {
       existing.data = data;
@@ -8591,6 +9272,10 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     return true;
   }
   if (route === '/api/push/test' && method === 'POST') {
+    if (!rateAllow('push-test:' + user.id, 10, 3600)) {
+      sendError(res, 429, 'Slow down a bit.');
+      return true;
+    }
     const body = await readBody(req);
     const subscriptions = extraItems('push_subscription')
       .filter(e => e.ownerId === user.id && e.data && e.data.endpoint &&
@@ -8624,8 +9309,8 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     return true;
   }
   if (route === '/api/import/slack' && method === 'POST') {
-    if (!isAdmin(user)) {
-      sendError(res, 403, 'Admins only.');
+    if (!isOwnerUser(user)) {
+      sendError(res, 403, 'Workspace owner only.');
       return true;
     }
     const body = await readBody(req, 8 * 1024 * 1024);
@@ -8800,8 +9485,8 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     return true;
   }
   if (route === '/api/export/workspace' && method === 'GET') {
-    if (!isAdmin(user)) {
-      sendError(res, 403, 'Admins only.');
+    if (!isOwnerUser(user)) {
+      sendError(res, 403, 'Workspace owner only.');
       return true;
     }
     audit('workspace_export', 'user=' + user.username + ' format=json');
@@ -8809,8 +9494,8 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     return true;
   }
   if (route === '/api/export/workspace.zip' && method === 'GET') {
-    if (!isAdmin(user)) {
-      sendError(res, 403, 'Admins only.');
+    if (!isOwnerUser(user)) {
+      sendError(res, 403, 'Workspace owner only.');
       return true;
     }
     const data = exportWorkspaceData(user);
@@ -8894,7 +9579,8 @@ function sqlViewSensitiveKey(keyText) {
   const prefixes = ['wrapped_data_key', 'verifier', 'key_check',
     'oauthsigningkey', 'oauthclient', 'oauthaccess', 'oauthrefresh',
     'oauthcode', 'oidc:config', 'scim:token', 'passkeys',
-    'passkey_challenges'];
+    'passkey_challenges', 'invite', 'magic_links', 'qr_logins',
+    'totppending'];
   return prefixes.some(p => key === p || key.startsWith(p + ':') ||
     key.startsWith(p + '_')) || sqlViewSensitiveColumn(key);
 }
@@ -9010,17 +9696,19 @@ function handleSqlViewer(req, res, url, user, method, route) {
     sendError(res, 405, 'Read only.');
     return true;
   }
-  if (!isAdmin(user)) {
-    sendError(res, 403, 'Admins only.');
+  if (!isOwnerUser(user)) {
+    sendError(res, 403, 'Workspace owner only.');
     return true;
   }
   try {
-    const databases = sqlViewDatabases();
-    const wanted = url.searchParams.get('db') || '';
+    // Only the configured Hacko database, read live on every request
+    // (mysql.query / sqlite prepare, no cached snapshot or counts).
     const current = USE_MYSQL ? MYSQL_CONFIG.database
       : path.basename(DB_FILE);
+    const databases = [current];
+    const wanted = url.searchParams.get('db') || '';
     const dbName = wanted || current;
-    if (!databases.includes(dbName)) {
+    if (dbName !== current) {
       sendError(res, 404, 'No such database.');
       return true;
     }
@@ -9030,7 +9718,8 @@ function handleSqlViewer(req, res, url, user, method, route) {
         engine: USE_MYSQL ? 'MySQL' : 'SQLite',
         database: dbName, databases,
         tables: sqlViewTables(dbName)
-      });
+      }, { 'Cache-Control': 'no-store, no-cache, must-revalidate',
+        Pragma: 'no-cache', Expires: '0' });
       return true;
     }
     const table = url.searchParams.get('name') || '';
@@ -9045,7 +9734,8 @@ function handleSqlViewer(req, res, url, user, method, route) {
     sendJson(res, 200, {
       database: dbName, table,
       columns: view.columns, rows: view.rows, total: view.total
-    });
+    }, { 'Cache-Control': 'no-store, no-cache, must-revalidate',
+      Pragma: 'no-cache', Expires: '0' });
     return true;
   } catch (e) {
     sendError(res, 500, 'Could not read the database.');
@@ -9091,8 +9781,8 @@ async function handleApi(req, res, url) {
       return sendError(res, 400,
         'Username must be 2 to 24 characters: letters, numbers, dots, dashes or underscores.');
     }
-    if (password.length < 4)
-      return sendError(res, 400, 'Password must be at least 4 characters.');
+    if (password.length < 8)
+      return sendError(res, 400, 'Password must be at least 8 characters.');
     if (db.users.some(u => u.username === username))
       return sendError(res, 409, 'That username is taken.');
     const email = String(body.email || '').trim();
@@ -9105,13 +9795,20 @@ async function handleApi(req, res, url) {
       return sendError(res, 403, 'That email domain is not approved.');
     const links = normalizeLinks(body.links);
     if (!links) return sendError(res, 400, 'Links are not valid.');
-    const salt = crypto.randomBytes(16).toString('hex');
     const isFirst = !db.users.some(u => !u.bot);
+    let invite = null;
+    if (inviteOnlyEnabled() && !isFirst) {
+      invite = findUsableInvite(body.inviteCode || body.invite || body.code);
+      if (!invite)
+        return sendError(res, 403,
+          'Sign up is invite only. A valid invite code is required.');
+    }
+    const salt = crypto.randomBytes(16).toString('hex');
     const user = {
       id: makeId('u'), username,
       displayName: String(body.displayName || '').trim() || username,
       status: '', salt, passHash: hashPassword(password, salt),
-      bot: false, admin: isFirst, role: isFirst ? 'admin' : 'member',
+      bot: false, admin: isFirst, role: isFirst ? 'owner' : 'member',
       bio: '', timezone: '', dnd: false, statusEmoji: '', avatarColor: '',
       lastSeen: Date.now(), savedMessageIds: [], created: Date.now(),
       email, pronouns: String(body.pronouns || '').trim().slice(0, 40),
@@ -9119,6 +9816,7 @@ async function handleApi(req, res, url) {
       totpSecret: '', totpEnabled: false
     };
     db.users.push(user);
+    if (invite) consumeInvite(invite, user.id);
     if (isFirst) setExtra('owner_id', user.id);
     setPasswordChanged(user);
     const cookies = startSession(req, user, {
@@ -9136,16 +9834,20 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     const username = String(body.username || '').trim().toLowerCase();
     const password = String(body.password || '');
+    if (rateExceeded('login-fail:' + username + ':' + ip, 10, 600))
+      return sendError(res, 429, 'Too many attempts. Try again later.');
     const user = db.users.find(u => u.username === username && !u.bot);
     if (!user) {
       // Same work as a real check so timing does not reveal the account.
       hashPassword(password, '00000000000000000000000000000000');
+      rateAllow('login-fail:' + username + ':' + ip, 10, 600);
       return sendError(res, 401, 'Wrong username or password.');
     }
     const attempt = Buffer.from(hashPassword(password, user.salt), 'hex');
     const expected = Buffer.from(user.passHash, 'hex');
     if (attempt.length !== expected.length ||
         !crypto.timingSafeEqual(attempt, expected)) {
+      rateAllow('login-fail:' + username + ':' + ip, 10, 600);
       recordLoginFailure(user, req, 'wrong password');
       saveDb();
       audit('login_failed', 'ip=' + ip + ' user=' + username);
@@ -9157,7 +9859,7 @@ async function handleApi(req, res, url) {
       return sendError(res, 403, 'Your account is banned.');
     }
     if (user.totpEnabled &&
-        !totpOk(user.totpSecret, body.totp || body.code || body.totpCode)) {
+        !verifyTotp(user, body.totp || body.code || body.totpCode)) {
       if (body.totp || body.code || body.totpCode) {
         recordLoginFailure(user, req, 'wrong authenticator code');
         saveDb();
@@ -9190,8 +9892,7 @@ async function handleApi(req, res, url) {
       /^Bearer\s+/i.test(req.headers.authorization || '')) {
     const bearer = bearerAuth(req);
     if (!bearer) return sendError(res, 401, 'Bad token.');
-    if (!bearer.scopes.includes('read') && !bearer.scopes.includes('*') &&
-        !bearer.scopes.includes('admin'))
+    if (!bearer.scopes.includes('read'))
       return sendError(res, 403, 'That token cannot read.');
     bearer.item.data.lastUsedAt = Date.now();
     saveDb();
@@ -9642,6 +10343,18 @@ async function handleApi(req, res, url) {
         return sendError(res, 400, 'Emoji must be an image.');
       url = '/api/files/' + file.id;
     }
+    if (url && !fileId) {
+      let parsed = null;
+      try { parsed = new URL(url); } catch (e) {}
+      const host = parsed ? parsed.hostname.toLowerCase() : '';
+      if (!parsed || parsed.protocol !== 'https:' || parsed.username ||
+          parsed.password || (parsed.port && parsed.port !== '443') ||
+          host === 'localhost' || host.endsWith('.local') ||
+          host.endsWith('.internal') ||
+          (net.isIP(host.replace(/^\[|\]$/g, '')) &&
+            isPrivateIp(host)))
+        return sendError(res, 400, 'Emoji image URL is not valid.');
+    }
     const emojiChar = String(body.emoji || '').slice(0, 16);
     if (!fileId && !emojiChar && !url)
       return sendError(res, 400, 'Emoji image not found.');
@@ -9751,17 +10464,34 @@ async function handleApi(req, res, url) {
   if (route === '/api/events' && method === 'GET') {
     res.writeHead(200, Object.assign({
       'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-store',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      Pragma: 'no-cache', Expires: '0',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no'
     }, SECURITY_HEADERS));
+    if (res.flushHeaders) res.flushHeaders();
+    res.write('retry: 3000\n\n');
     res.write('event: hello\ndata: {}\n\n');
+    // Replay missed room events on reconnect (Last-Event-ID), only
+    // ones whose audience included this user.
+    const lastId = Number(req.headers['last-event-id'] ||
+      url.searchParams.get('lastEventId') || 0);
+    if (lastId > 0) {
+      for (const entry of sseRing) {
+        if (entry.id > lastId && entry.onlyUsers.includes(user.id)) {
+          try { res.write(entry.payload); } catch (e) {}
+        }
+      }
+    }
     if (!sseClients.has(user.id)) sseClients.set(user.id, new Set());
     sseClients.get(user.id).add(res);
     user.lastSeen = Date.now();
     broadcastPresence();
     const ping = setInterval(() => {
-      try { res.write(': ping\n\n'); } catch (e) {}
+      try {
+        res.write('event: ping\ndata: ' +
+          JSON.stringify({ ts: Date.now() }) + '\n\n');
+      } catch (e) {}
     }, 25000);
     req.on('close', () => {
       clearInterval(ping);
@@ -9821,6 +10551,10 @@ async function handleApi(req, res, url) {
     if ('email' in body) {
       const domainBlock = approvedDomainBlock(user, next.email);
       if (domainBlock) return sendError(res, domainBlock[0], domainBlock[1]);
+      if (next.email.toLowerCase() !== String(user.email || '').toLowerCase() &&
+          !passwordOk(user, body.currentPassword || body.password))
+        return sendError(res, 401,
+          'Enter your current password to change your email.');
     }
     if ((next.pronouns || '').length > 40)
       return sendError(res, 400, 'Pronouns are not valid.');
@@ -9892,7 +10626,7 @@ async function handleApi(req, res, url) {
       return sendError(res, 404, 'Channel not found.');
     if (!sub && method === 'PATCH') {
       const body = await readBody(req);
-      if (channel.createdBy !== user.id && !user.admin)
+      if (channel.createdBy !== user.id && !isAdmin(user))
         return sendError(res, 403, 'Only the channel creator or an admin can do that.');
       if ('name' in body) {
         const name = String(body.name || '').trim().toLowerCase()
@@ -9944,6 +10678,7 @@ async function handleApi(req, res, url) {
         return sendError(res, 403, 'Channel is archived.');
       materialize(channel);
       if (!channel.members.includes(user.id)) channel.members.push(user.id);
+      markChannelRemoved(channel.id, user.id, false);
       saveDb();
       broadcastChannel(channel, user);
       return sendJson(res, 200, { channel: channelJson(channel, user) });
@@ -9953,6 +10688,7 @@ async function handleApi(req, res, url) {
         return sendError(res, 400, 'You are not in that channel.');
       materialize(channel);
       channel.members = channel.members.filter(id => id !== user.id);
+      markChannelRemoved(channel.id, user.id, true);
       saveDb();
       broadcastChannel(channel, user);
       broadcast('channel_updated',
@@ -9963,14 +10699,21 @@ async function handleApi(req, res, url) {
       const body = await readBody(req);
       if (isGuest(user))
         return sendError(res, 403, 'Guests cannot invite people.');
-      if (!isMember(channel, user.id) && !user.admin)
+      if (channel.private && !channelPrivileged(user, channel.id))
+        return sendError(res, 403, 'Only a mod, admin or the ' +
+          'channel creator can invite people to a private channel.');
+      if (!channel.private &&
+          !isMember(channel, user.id) && !isAdmin(user))
         return sendError(res, 403, 'Only members can invite people.');
       const target = findUser(body.userId) ||
         db.users.find(u => u.username ===
           String(body.username || '').trim().toLowerCase() && !u.bot);
       if (!target || target.bot) return sendError(res, 400, 'User not found.');
+      if (target.banned)
+        return sendError(res, 403, 'That user is banned.');
       materialize(channel);
       if (!channel.members.includes(target.id)) channel.members.push(target.id);
+      markChannelRemoved(channel.id, target.id, false);
       saveDb();
       audit('channel_invite', 'user=' + user.username + ' channel=' + channel.id +
         ' target=' + target.username);
@@ -9987,8 +10730,9 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { members });
     }
     if (sub === 'webhooks' && method === 'GET') {
-      if (!isMember(channel, user.id) && !user.admin)
-        return sendError(res, 403, 'Only members can see webhooks.');
+      if (!channelPrivileged(user, channel.id) || isGuest(user))
+        return sendError(res, 403, 'Only a mod, admin or the ' +
+          'channel creator can see webhooks.');
       const webhooks = db.webhooks.filter(w => w.channelId === channel.id)
         .map(w => ({
           id: w.id, name: w.name, channelId: w.channelId,
@@ -9999,8 +10743,11 @@ async function handleApi(req, res, url) {
     }
     if (sub === 'webhooks' && method === 'POST') {
       const body = await readBody(req);
-      if (!isMember(channel, user.id) && !user.admin)
-        return sendError(res, 403, 'Only members can add webhooks.');
+      if (isGuest(user))
+        return sendError(res, 403, 'Guests cannot add webhooks.');
+      if (!channelPrivileged(user, channel.id))
+        return sendError(res, 403, 'Only a mod, admin or the ' +
+          'channel creator can add webhooks.');
       const name = String(body.name || '').trim() || 'Webhook';
       if (name.length > 40) return sendError(res, 400, 'Webhook name is not valid.');
       const token = crypto.randomBytes(32).toString('hex');
@@ -10057,7 +10804,9 @@ async function handleApi(req, res, url) {
       });
     }
     if (sub === 'export' && method === 'GET') {
-      if (!isAdmin(user)) return sendError(res, 403, 'Admins only.');
+      if (!isOwnerUser(user) &&
+          !(isAdmin(user) && isJoined(user, channel.id)))
+        return sendError(res, 403, 'Admins only.');
       return sendJson(res, 200, {
         channel: channelJson(channel, user),
         messages: db.messages.filter(m => m.room === channel.id)
@@ -10218,8 +10967,10 @@ async function handleApi(req, res, url) {
   if (parts.length === 3 && parts[1] === 'webhooks' && method === 'DELETE') {
     const idx = db.webhooks.findIndex(w => w.id === parts[2]);
     if (idx < 0) return sendError(res, 404, 'Webhook not found.');
-    if (db.webhooks[idx].createdBy !== user.id && !user.admin)
-      return sendError(res, 403, 'Only the webhook creator or an admin can do that.');
+    if (!channelPrivileged(user, db.webhooks[idx].channelId) ||
+        isGuest(user))
+      return sendError(res, 403, 'Only a mod, admin or the channel ' +
+        'creator can do that.');
     db.webhooks.splice(idx, 1);
     saveDb();
     audit('webhook_deleted', 'user=' + user.username + ' webhook=' + parts[2]);
@@ -10311,7 +11062,7 @@ async function handleApi(req, res, url) {
       'Content-Length': data.length,
       'Content-Security-Policy': "sandbox; default-src 'none'",
       'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': 'private, max-age=3600',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
       'Content-Disposition': (isImageExt(ext) ? 'inline' : 'attachment') +
         '; filename="' + file.name + '"'
     });
@@ -10412,7 +11163,10 @@ async function handleApi(req, res, url) {
     if (!db.reads[user.id]) db.reads[user.id] = {};
     db.reads[user.id][room] = msg.ts;
     const botMsg = botOnMessage(msg);
-    saveDb();
+    // Synchronous write (SQLite transaction / MySQL batch) before the
+    // response and before broadcasting, so a sent message is in SQL.
+    if (!saveDb())
+      return sendError(res, 500, 'Message could not be saved.');
     const decorated = decorateMessage(msg, user);
     broadcastToRoom('message', { message: decorated }, room);
     if (botMsg) {
@@ -10514,6 +11268,11 @@ async function handleApi(req, res, url) {
       });
     }
     if (sub === 'history' && method === 'GET') {
+      if (msg.deleted)
+        return sendError(res, 404, 'Message not found.');
+      if (msg.authorId !== user.id && !isMod(user))
+        return sendError(res, 403,
+          'Only the author or a mod can see edit history.');
       return sendJson(res, 200, {
         history: (msg.history || []).map(h => ({
           text: h.text, ts: h.ts
@@ -10645,6 +11404,9 @@ async function handleApi(req, res, url) {
     if (sub === 'pin' && method === 'POST') {
       const body = await readBody(req);
       if (msg.deleted) return sendError(res, 404, 'Message not found.');
+      if (user.banned ||
+          (user.timeoutUntil && user.timeoutUntil > Date.now()))
+        return sendError(res, 403, 'You cannot pin right now.');
       if (!isJoined(user, msg.room))
         return sendError(res, 403, 'Join the channel to pin messages.');
       msg.pinned = 'pinned' in body ? !!body.pinned : !msg.pinned;
@@ -10692,6 +11454,8 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { message: decorated });
     }
     if (!sub && method === 'PATCH') {
+      if (msg.deleted)
+        return sendError(res, 400, 'That message was deleted.');
       if (msg.authorId !== user.id)
         return sendError(res, 403, 'You can only edit your own messages.');
       if (msg.type !== 'text')
@@ -10711,18 +11475,18 @@ async function handleApi(req, res, url) {
       }
       msg.text = text;
       msg.edited = true;
-      msg.deleted = false;
       saveDb();
       const decorated = decorateMessage(msg, user);
       broadcastToRoom('message_update', { message: decorated }, msg.room);
       return sendJson(res, 200, { message: decorated });
     }
     if (!sub && method === 'DELETE') {
-      if (msg.authorId !== user.id && !user.admin)
+      if (msg.authorId !== user.id && !isAdmin(user))
         return sendError(res, 403, 'You can only delete your own messages.');
       const adminDelete = msg.authorId !== user.id;
       msg.deleted = true;
       msg.text = '';
+      msg.history = [];
       msg.pinned = false;
       saveDb();
       if (adminDelete) {
@@ -10805,7 +11569,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
   if (route === '/api/admin/audit' && method === 'GET') {
-    if (!user.admin) return sendError(res, 403, 'Admins only.');
+    if (!isAdmin(user)) return sendError(res, 403, 'Admins only.');
     return sendJson(res, 200, { events: auditRing.slice() });
   }
   if (route === '/api/search' && method === 'GET') {
@@ -10872,7 +11636,8 @@ async function handleApi(req, res, url) {
   // would add nothing. Everything here persists in SQLite.
   const itemList = (prefix) => listExtras(prefix).map(e => e.value)
     .filter(v => v && typeof v === 'object');
-  async function crud(name, prefix, ownOnly, build, listFilter, shape) {
+  async function crud(name, prefix, ownOnly, build, listFilter, shape, opts) {
+    const options = opts || {};
     const shaped = (item) => shape ? shape(item) : item;
     const isList = route === '/api/' + name;
     const isItem = parts.length === 3 && parts[1] === name;
@@ -10885,6 +11650,9 @@ async function handleApi(req, res, url) {
       sendJson(res, 200, { items, [name.replace(/-([a-z])/g,
         (m, c) => c.toUpperCase())]: items });
       return true;
+    }
+    if (options.modOnlyWrite && method !== 'GET' && !isMod(user)) {
+      sendError(res, 403, 'Mods and admins only.'); return true;
     }
     if (isList && method === 'DELETE') {
       // The panels delete from the list route with an id, or with the
@@ -10910,6 +11678,10 @@ async function handleApi(req, res, url) {
     }
     if (isList && method === 'POST') {
       const body = await readBody(req);
+      if (options.writeGuard) {
+        const guardError = options.writeGuard(body, null);
+        if (guardError) { sendError(res, 403, guardError); return true; }
+      }
       let fields;
       try { fields = build(body, null); }
       catch (e) { sendError(res, e.status || 400, e.message); return true; }
@@ -10929,7 +11701,7 @@ async function handleApi(req, res, url) {
         sendJson(res, 200, { item: shaped(item) }); return true;
       }
       if (item.ownerId !== user.id && item.assigneeId !== user.id &&
-          !isAdmin(user)) {
+          !isAdmin(user) && !(options.modOnlyWrite && isMod(user))) {
         sendError(res, 403, 'Only the owner or an admin can do that.');
         return true;
       }
@@ -10941,6 +11713,10 @@ async function handleApi(req, res, url) {
       }
       if (method === 'PATCH' || method === 'PUT') {
         const body = await readBody(req);
+        if (options.writeGuard) {
+          const guardError = options.writeGuard(body, item);
+          if (guardError) { sendError(res, 403, guardError); return true; }
+        }
         let fields;
         try { fields = build(body, item); }
         catch (e) { sendError(res, e.status || 400, e.message); return true; }
@@ -10978,23 +11754,21 @@ async function handleApi(req, res, url) {
   }
   if (route === '/api/password' && method === 'POST') {
     const body = await readBody(req);
-    const current = String(body.currentPassword || body.password || '');
-    const next = String(body.newPassword || '');
+    const current = String(body.currentPassword || body.current || '');
+    const next = String(body.newPassword || body.nextPassword ||
+      (current ? body.password || '' : ''));
     const attempt = Buffer.from(hashPassword(current, user.salt), 'hex');
     const expected = Buffer.from(user.passHash, 'hex');
     if (attempt.length !== expected.length ||
         !crypto.timingSafeEqual(attempt, expected))
       return sendError(res, 401, 'Current password is wrong.');
-    if (next.length < 4)
-      return sendError(res, 400, 'Password must be at least 4 characters.');
+    if (next.length < 8)
+      return sendError(res, 400, 'Password must be at least 8 characters.');
     user.salt = crypto.randomBytes(16).toString('hex');
     user.passHash = hashPassword(next, user.salt);
     setPasswordChanged(user);
     const mine = sha256Hex(parseCookies(req).hacko_session || '');
-    for (const hash of Object.keys(db.sessions)) {
-      if (db.sessions[hash].userId === user.id && hash !== mine)
-        delete db.sessions[hash];
-    }
+    revokeUserCredentials(user.id, { keepSessionHash: mine });
     saveDb();
     audit('password_changed', 'user=' + user.username);
     return sendJson(res, 200, { ok: true });
@@ -11009,7 +11783,7 @@ async function handleApi(req, res, url) {
       return sendError(res, 401, 'Password is wrong.');
     for (const m of db.messages) {
       if (m.authorId === user.id) {
-        m.deleted = true; m.text = ''; m.pinned = false;
+        m.deleted = true; m.text = ''; m.history = []; m.pinned = false;
       }
       for (const emoji of Object.keys(m.reactions || {})) {
         m.reactions[emoji] = m.reactions[emoji].filter(id => id !== user.id);
@@ -11096,6 +11870,19 @@ async function handleApi(req, res, url) {
   }
   if ((route === '/api/totp/setup' || route === '/api/auth/totp/setup') &&
       method === 'POST') {
+    if (!rateAllow('totp-setup:' + user.id, 10, 600))
+      return sendError(res, 429, 'Slow down a bit.');
+    const body = await readBody(req).catch(() => ({}));
+    if (!passwordOk(user, body.currentPassword || body.password))
+      return sendError(res, 401, 'Enter your current password.');
+    if (user.totpEnabled &&
+        !verifyTotp(user,
+          body.currentTotp || body.totp || body.code))
+      return sendJson(res, 401, {
+        error: 'Enter your current authenticator code.',
+        totpRequired: true
+      });
+    // Old secret stays live until the new one is verified.
     const secret = base32Encode(crypto.randomBytes(20));
     setExtra('totppending:' + user.id, secret);
     saveDb();
@@ -11107,20 +11894,27 @@ async function handleApi(req, res, url) {
   }
   if ((route === '/api/totp/verify' || route === '/api/auth/totp/verify') &&
       method === 'POST') {
+    if (!rateAllow('totp-verify:' + user.id, 10, 600))
+      return sendError(res, 429, 'Slow down a bit.');
     const body = await readBody(req);
-    const secret = getExtra('totppending:' + user.id, '') || user.totpSecret;
-    if (!secret || !totpOk(secret, body.code || body.totp))
+    const secret = getExtra('totppending:' + user.id, '');
+    if (!secret || !verifyTotp(user, body.code || body.totp,
+        { secret, record: false }))
       return sendError(res, 400, 'That code is not right.');
     user.totpSecret = secret;
     user.totpEnabled = true;
     setExtra('totppending:' + user.id, null);
+    setExtra('totpstate:' + user.id, null);
     saveDb();
     return sendJson(res, 200, { ok: true, totpEnabled: true });
   }
   if ((route === '/api/totp/disable' || route === '/api/auth/totp/disable') &&
       method === 'POST') {
+    if (!rateAllow('totp-disable:' + user.id, 10, 600))
+      return sendError(res, 429, 'Slow down a bit.');
     const body = await readBody(req);
-    const byCode = totpOk(user.totpSecret, body.code || body.totp);
+    const byCode = user.totpEnabled &&
+      verifyTotp(user, body.code || body.totp);
     const attempt = Buffer.from(
       hashPassword(String(body.password || ''), user.salt), 'hex');
     const expected = Buffer.from(user.passHash, 'hex');
@@ -11131,6 +11925,7 @@ async function handleApi(req, res, url) {
       return sendError(res, 401, 'Enter a valid code or your password.');
     user.totpEnabled = false;
     user.totpSecret = '';
+    setExtra('totpstate:' + user.id, null);
     saveDb();
     return sendJson(res, 200, { ok: true, totpEnabled: false });
   }
@@ -11407,6 +12202,8 @@ async function handleApi(req, res, url) {
         { users: db.users.map(u => publicUser(u, user)) });
     }
     if (route === '/api/admin/backup' && method === 'GET') {
+      if (!isOwnerUser(user))
+        return sendError(res, 403, 'Workspace owner only.');
       if (USE_MYSQL) {
         return sendError(res, 501, 'Backup download is for SQLite. ' +
           'Use mysqldump for the MySQL database, and back up the ' +
@@ -11429,6 +12226,8 @@ async function handleApi(req, res, url) {
         parts[4] === 'export' && method === 'GET') {
       const channel = findChannel(parts[3]);
       if (!channel) return sendError(res, 404, 'Channel not found.');
+      if (!isOwnerUser(user) && !isJoined(user, channel.id))
+        return sendError(res, 403, 'Workspace owner only.');
       return sendJson(res, 200, {
         channel: channelJson(channel, user),
         messages: db.messages.filter(m => m.room === channel.id)
@@ -11463,14 +12262,17 @@ async function handleApi(req, res, url) {
       const target = targetUser(body);
       if (!target || target.bot)
         return sendError(res, 400, 'User not found.');
+      const action = route === '/api/admin/ban'
+        ? (('banned' in body && !body.banned) ? 'unban' : 'ban')
+        : route === '/api/admin/timeout'
+          ? ((body.until || Number(body.minutes || 0) > 0)
+            ? 'timeout' : 'clear_timeout')
+          : 'role';
+      const block = moderateBlock(user, target, action);
+      if (block) return sendError(res, 403, block);
       if (route === '/api/admin/ban') {
         target.banned = 'banned' in body ? !!body.banned : true;
-        if (target.banned) {
-          for (const hash of Object.keys(db.sessions)) {
-            if (db.sessions[hash].userId === target.id)
-              delete db.sessions[hash];
-          }
-        }
+        if (target.banned) revokeUserSessions(target.id);
         audit('admin_ban', 'user=' + user.username +
           ' target=' + target.username + ' banned=' + target.banned);
       } else if (route === '/api/admin/timeout') {
@@ -11480,9 +12282,12 @@ async function handleApi(req, res, url) {
         audit('admin_timeout', 'user=' + user.username +
           ' target=' + target.username);
       } else {
-        const role = String(body.role || '');
+        let role = String(body.role || '');
+        if (role === 'moderator') role = 'mod';
         if (!['admin', 'mod', 'member', 'guest'].includes(role))
           return sendError(res, 400, 'Role is not valid.');
+        if (role === 'admin' && !isOwnerUser(user))
+          return sendError(res, 403, 'Only the owner can make an admin.');
         target.role = role;
         target.admin = role === 'admin';
         audit('admin_role', 'user=' + user.username +
@@ -11507,6 +12312,8 @@ async function handleApi(req, res, url) {
     }
     if ((route === '/api/admin/scim/token' || route === '/api/admin/scim-token' ||
        route === '/api/admin/scim/tokens') && method === 'POST') {
+      if (!isOwnerUser(user))
+        return sendError(res, 403, 'Workspace owner only.');
       const body = await readBody(req);
       const label = String(body.label || '').trim().slice(0, 80);
       const token = 'hacko_scim_' +
@@ -11527,21 +12334,45 @@ async function handleApi(req, res, url) {
     }
     if ((route === '/api/admin/scim/token' || route === '/api/admin/scim-token' ||
        route === '/api/admin/scim/tokens') && method === 'DELETE') {
+      if (!isOwnerUser(user))
+        return sendError(res, 403, 'Workspace owner only.');
       setExtra('scim:token', null);
       saveDb();
       audit('scim_token_revoked', 'user=' + user.username);
       return sendJson(res, 200, { ok: true, configured: false });
     }
     if ((route === '/api/admin/oidc/config' || route === '/api/admin/oidc') && method === 'GET') {
+      if (!isAdmin(user))
+        return sendError(res, 403, 'Admins only.');
       const cfg = oidcConfig();
+      const full = oidcConfigJson(cfg, req);
+      if (isOwnerUser(user))
+        return sendJson(res, 200, {
+          configured: !!cfg, mode: full.mode, enabled: full.enabled,
+          readOnly: false, canEdit: true,
+          config: Object.assign({}, full,
+            { readOnly: false, canEdit: true }),
+          oidc: Object.assign({}, full,
+            { readOnly: false, canEdit: true }),
+          loginSupported: true
+        });
+      // Non-owner admins can see SSO status, never the client setup.
+      const status = {
+        mode: full.mode, builtin: full.builtin,
+        configured: full.configured, enabled: full.enabled,
+        label: full.label, providerName: full.providerName,
+        issuer: full.issuer, readOnly: true, canEdit: false
+      };
       return sendJson(res, 200, {
-        configured: !!cfg, config: oidcConfigJson(cfg, req),
-        oidc: oidcConfigJson(cfg, req),
-        loginSupported: true
+        configured: !!cfg, mode: full.mode, enabled: full.enabled,
+        readOnly: true, canEdit: false,
+        config: status, oidc: status, loginSupported: true
       });
     }
     if ((route === '/api/admin/oidc/config' || route === '/api/admin/oidc') &&
         (method === 'PUT' || method === 'POST' || method === 'PATCH')) {
+      if (!isOwnerUser(user))
+        return sendError(res, 403, 'Workspace owner only.');
       const body = await readBody(req);
       const existing = oidcConfig() || {};
       const issuer = String(body.issuer !== undefined
@@ -11550,14 +12381,17 @@ async function handleApi(req, res, url) {
         ? body.clientId : existing.clientId || '').trim();
       const redirectUri = String(body.redirectUri !== undefined
         ? body.redirectUri : existing.redirectUri || '').trim();
-      const scopes = String(body.scopes !== undefined
-        ? body.scopes : existing.scopes || 'openid profile email').trim();
+      const scopes = (Array.isArray(body.scopes)
+        ? body.scopes.join(' ')
+        : String(body.scopes !== undefined
+          ? body.scopes : existing.scopes || 'openid profile email'))
+        .trim();
       let issuerOk = false;
       try {
         const parsed = new URL(issuer);
         issuerOk = parsed.protocol === 'https:' ||
           (parsed.protocol === 'http:' &&
-           ['localhost', '127.0.0.1'].includes(parsed.hostname));
+           ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname));
       } catch (e) {}
       let mode = String(body.mode || '').trim().toLowerCase();
       if (['built-in', 'built_in', 'internal', 'hacko'].includes(mode))
@@ -11581,7 +12415,9 @@ async function handleApi(req, res, url) {
         let redirectOk = false;
         try {
           const parsed = new URL(redirectUri);
-          redirectOk = ['https:', 'http:'].includes(parsed.protocol);
+          redirectOk = parsed.protocol === 'https:' ||
+            (parsed.protocol === 'http:' &&
+             ['localhost', '127.0.0.1', '::1'].includes(parsed.hostname));
         } catch (e) {}
         if (!redirectOk || redirectUri.length > 300)
           return sendError(res, 400, 'Redirect URI is not valid.');
@@ -11613,6 +12449,8 @@ async function handleApi(req, res, url) {
       });
     }
     if ((route === '/api/admin/oidc/config' || route === '/api/admin/oidc') && method === 'DELETE') {
+      if (!isOwnerUser(user))
+        return sendError(res, 403, 'Workspace owner only.');
       setExtra('oidc:config', null);
       oauthEnsureProvider();
       saveDb();
@@ -11623,6 +12461,8 @@ async function handleApi(req, res, url) {
     }
     if ((route === '/api/admin/keys' || route === '/api/admin/ekm') &&
         method === 'GET') {
+      if (!isOwnerUser(user))
+        return sendError(res, 403, 'Workspace owner only.');
       return sendJson(res, 200, {
         envelope: USE_MYSQL, algorithm: 'AES-256-GCM',
         keyVersion: Number(getExtra('keyversion', 1)) || 1,
@@ -11652,6 +12492,8 @@ async function handleApi(req, res, url) {
     if (parts.length === 5 && parts[1] === 'admin' &&
         parts[2] === 'scim' && parts[3] === 'tokens' &&
         method === 'DELETE') {
+      if (!isOwnerUser(user))
+        return sendError(res, 403, 'Workspace owner only.');
       const stored = getExtra('scim:token', null);
       if (!stored || (stored.id || 'scim-token') !== parts[4])
         return sendError(res, 404, 'Token not found.');
@@ -11663,6 +12505,8 @@ async function handleApi(req, res, url) {
     if ((route === '/api/admin/keys/rotate' ||
          route === '/api/admin/key-rotation' ||
          route === '/api/admin/ekm/rotate') && method === 'POST') {
+      if (!isOwnerUser(user))
+        return sendError(res, 403, 'Workspace owner only.');
       const body = await readBody(req);
       let suppliedKey = null;
       const rawKey = body.newMasterKey || body.newKey || body.key || '';
@@ -11705,48 +12549,77 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { invites });
   }
   if (route === '/api/invites' && method === 'POST') {
+    if (isGuest(user))
+      return sendError(res, 403, 'Guests cannot create invites.');
     const body = await readBody(req);
     const channelId = body.channelId || null;
     if (channelId) {
       const channel = findChannel(channelId);
-      if (!channel || (!isMember(channel, user.id) && !isAdmin(user)))
-        return sendError(res, 403, 'Only members can invite people.');
+      if (!channel)
+        return sendError(res, 404, 'Channel not found.');
+      if (!channelPrivileged(user, channelId))
+        return sendError(res, 403, 'Only a mod, admin or the ' +
+          'channel creator can create invite links.');
+    } else if (!isMod(user)) {
+      return sendError(res, 403,
+        'Only a mod or admin can create workspace invites.');
     }
+    let expiresAt = body.expiresAt ? Number(body.expiresAt) : 0;
+    if (!expiresAt && Number(body.expiresInSec) > 0)
+      expiresAt = Date.now() + Number(body.expiresInSec) * 1000;
+    if (!expiresAt && Number(body.expiresHours) > 0)
+      expiresAt = Date.now() + Number(body.expiresHours) * 3600 * 1000;
+    let maxUses = Math.floor(Number(body.maxUses || 0));
+    if (!Number.isFinite(maxUses) || maxUses <= 0) maxUses = 25;
     const invite = {
-      id: crypto.randomBytes(6).toString('hex'),
+      id: crypto.randomBytes(16).toString('hex'),
       code: '', channelId, createdBy: user.id, created: Date.now(),
-      expiresAt: body.expiresAt ? Number(body.expiresAt)
-        : (body.expiresInSec
-          ? Date.now() + Number(body.expiresInSec) * 1000 : 0),
-      maxUses: Math.max(0, Math.floor(Number(body.maxUses || 0))),
+      expiresAt: capFutureTime(expiresAt, 7 * 24 * 3600 * 1000,
+        30 * 24 * 3600 * 1000),
+      maxUses: Math.min(maxUses, 100),
       uses: 0, usedBy: []
     };
     invite.code = invite.id;
     invite.url = '/invite/' + invite.code;
     setExtra('invite:' + invite.code, invite);
     saveDb();
-    return sendJson(res, 201, { invite });
+    return sendJson(res, 201, {
+      invite, code: invite.code, url: invite.url,
+      maxUses: invite.maxUses, expiresAt: invite.expiresAt
+    });
   }
   if ((route === '/api/invites/join' ||
        (parts.length === 4 && parts[1] === 'invites' && parts[3] === 'join')) &&
       method === 'POST') {
+    if (!rateAllow('invite-join-ip:' + ip, 30, 600) ||
+        !rateAllow('invite-join-user:' + user.id, 20, 600))
+      return sendError(res, 429, 'Too many attempts. Try again later.');
     const body = route === '/api/invites/join' ? await readBody(req) : {};
     const code = String(body.code || parts[2] || '');
     const invite = getExtra('invite:' + code, null);
     if (!invite) return sendError(res, 404, 'Invite not found.');
-    if (invite.expiresAt && invite.expiresAt < Date.now())
-      return sendError(res, 410, 'That invite has expired.');
-    if (invite.maxUses && invite.uses >= invite.maxUses)
-      return sendError(res, 410, 'That invite has been used up.');
     let channel = null;
     if (invite.channelId) {
       channel = findChannel(invite.channelId);
       if (!channel) return sendError(res, 404, 'Channel not found.');
-      materialize(channel);
-      if (!channel.members.includes(user.id)) channel.members.push(user.id);
     }
-    invite.uses++;
-    invite.usedBy.push(user.id);
+    invite.usedBy = Array.isArray(invite.usedBy) ? invite.usedBy : [];
+    const alreadyMember = channel
+      ? channel.members.includes(user.id)
+      : invite.usedBy.includes(user.id);
+    if (!alreadyMember) {
+      if (invite.expiresAt && invite.expiresAt < Date.now())
+        return sendError(res, 410, 'That invite has expired.');
+      if (invite.maxUses && invite.uses >= invite.maxUses)
+        return sendError(res, 410, 'That invite has been used up.');
+      if (channel) {
+        materialize(channel);
+        if (!channel.members.includes(user.id))
+          channel.members.push(user.id);
+      }
+      invite.uses = (invite.uses || 0) + 1;
+      if (!invite.usedBy.includes(user.id)) invite.usedBy.push(user.id);
+    }
     setExtra('invite:' + code, invite);
     saveDb();
     if (channel) broadcastChannel(channel, user);
@@ -11821,8 +12694,9 @@ async function handleApi(req, res, url) {
   if (route === '/api/canvas' && (method === 'POST' || method === 'PUT')) {
     const body = await readBody(req);
     const room = String(body.room || '');
-    if (!canAccessRoom(user, room))
-      return sendError(res, 403, 'No access to that room.');
+    if (!canAccessRoom(user, room) || !isJoined(user, room))
+      return sendError(res, 403, 'Only joined members can edit ' +
+        'the canvas.');
     const data = body.data !== undefined ? body.data
       : (body.strokes !== undefined ? body.strokes : body.content);
     if (JSON.stringify(data || null).length > 60000)
@@ -11861,18 +12735,19 @@ async function handleApi(req, res, url) {
       { ok: true, saved: user.savedMessageIds.slice() });
   }
   if (route === '/api/keyword-alerts/alerts' && method === 'GET') {
-    return sendJson(res, 200,
-      { alerts: getExtra('kwalerts:' + user.id, []) });
+    const alerts = (getExtra('kwalerts:' + user.id, []) || [])
+      .filter(a => a && a.room && canAccessRoom(user, a.room));
+    return sendJson(res, 200, { alerts });
   }
   if (await crud('commands', 'command:', false, (body, old) => ({
     name: needText(body.name || (old && old.name), 32, 'Command name')
       .toLowerCase().replace(/^\//, ''),
     response: needText(body.response || (old && old.response), 1000, 'Response')
-  }))) return;
+  }), null, null, { modOnlyWrite: true })) return;
   if (await crud('autoreplies', 'autoreply:', false, (body, old) => ({
     trigger: needText(body.trigger || (old && old.trigger), 100, 'Trigger'),
     response: needText(body.response || (old && old.response), 1000, 'Response')
-  }))) return;
+  }), null, null, { modOnlyWrite: true })) return;
   if (await crud('keyword-alerts', 'kwalert:', true, (body, old) => ({
     userId: user.id,
     keyword: needText(body.keyword || (old && old.keyword), 100, 'Keyword')
@@ -11895,11 +12770,20 @@ async function handleApi(req, res, url) {
     notes: body.notes !== undefined ? String(body.notes || '').slice(0, 1000)
       : (old ? old.notes : '')
   });
+  const roomWriteGuard = (body, old) => {
+    const room = body.room !== undefined ? String(body.room || '')
+      : (body.channelId !== undefined ? String(body.channelId || '')
+        : (old ? String(old.room || old.channelId || '') : ''));
+    if (!room) return null;
+    if (!canAccessRoom(user, room) || !isJoined(user, room))
+      return 'No access to that room.';
+    return null;
+  };
   if (await crud('tasks', 'task:', false, taskBuild, (item) =>
     item.ownerId === user.id || item.assigneeId === user.id ||
     ((item.room || item.channelId) &&
      canAccessRoom(user, item.room || item.channelId)) ||
-    isAdmin(user), taskJson)) return;
+    isAdmin(user), taskJson, { writeGuard: roomWriteGuard })) return;
   const eventBuild = (body, old) => ({
     title: needText(body.title || (old && old.title), 200, 'Title'),
     description: body.description !== undefined
@@ -11919,20 +12803,59 @@ async function handleApi(req, res, url) {
       : (old ? old.endsAt : 0),
     rsvps: old ? (old.rsvps || {}) : {}
   });
-  if (await crud('calendar-events', 'event:', false, eventBuild, null,
-    eventJson)) return;
-  if (await crud('events-list', 'event:', false, eventBuild, null,
-    eventJson)) return;
+  const eventVisible = (item) => {
+    const room = item.room || item.channelId || '';
+    if (!room)
+      return item.ownerId === user.id || item.createdBy === user.id ||
+        isAdmin(user);
+    return canAccessRoom(user, room);
+  };
+  if (await crud('calendar-events', 'event:', false, eventBuild,
+    eventVisible, eventJson, { writeGuard: roomWriteGuard })) return;
+  if (await crud('events-list', 'event:', false, eventBuild,
+    eventVisible, eventJson, { writeGuard: roomWriteGuard })) return;
   if (await crud('custom-emoji', 'emoji:', false, (body, old) => {
     const name = needText(body.name || (old && old.name), 32, 'Name')
       .toLowerCase().replace(/[^a-z0-9_-]/g, '');
     if (!name) throw Object.assign(new Error('Name is not valid.'),
       { status: 400 });
+    const url = String(body.url !== undefined ? body.url
+      : (old && old.url) || '').slice(0, 300);
+    const fileId = body.fileId !== undefined ? (body.fileId || null)
+      : ((old && old.fileId) || null);
+    const urlChanged = url !== String((old && old.url) || '');
+    const fileChanged = fileId !== ((old && old.fileId) || null);
+    if ((urlChanged || fileChanged) && (url || fileId)) {
+      // No arbitrary URL/fileId bypass: same checks as POST /api/emoji,
+      // and only mods/admins may attach an image at all.
+      if (!isMod(user))
+        throw Object.assign(new Error(
+          'Only mods and admins can set an emoji image.'),
+          { status: 403 });
+      if (fileId) {
+        const file = db.files.find(f => f.id === fileId);
+        if (!file || !fileAccess(user, file) ||
+            !isImageExt(file.name.split('.').pop().toLowerCase()))
+          throw Object.assign(new Error('Emoji image not found.'),
+            { status: 400 });
+      } else if (url) {
+        let parsed = null;
+        try { parsed = new URL(url); } catch (e) {}
+        const host = parsed ? parsed.hostname.toLowerCase() : '';
+        if (!parsed || parsed.protocol !== 'https:' || parsed.username ||
+            parsed.password || (parsed.port && parsed.port !== '443') ||
+            host === 'localhost' || host.endsWith('.local') ||
+            host.endsWith('.internal') ||
+            (net.isIP(host.replace(/^\[|\]$/g, '')) && isPrivateIp(host)))
+          throw Object.assign(new Error('Emoji image URL is not valid.'),
+            { status: 400 });
+      }
+    }
     return {
       name,
       emoji: String(body.emoji || (old && old.emoji) || '').slice(0, 16),
-      url: String(body.url || (old && old.url) || '').slice(0, 300),
-      fileId: body.fileId || (old && old.fileId) || null
+      url: fileId ? '/api/files/' + fileId : url,
+      fileId
     };
   })) return;
   if (await crud('saved-searches', 'savedsearch:', true, (body, old) => {
@@ -11951,6 +12874,8 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { unfurl: result });
   }
   if (route === '/api/call/config' && method === 'GET') {
+    if (isGuest(user))
+      return sendError(res, 403, 'Guests cannot use call relay.');
     const iceServers = [{ urls: [process.env.STUN_URL ||
       'stun:stun.l.google.com:19302'] }];
     const turnUrl = process.env.HACKO_TURN_URL || process.env.TURN_URL;
@@ -11993,6 +12918,9 @@ async function handleApi(req, res, url) {
     const kind = String(body.kind || body.type || '');
     if (!kinds.includes(kind))
       return sendError(res, 400, 'Call signal is not valid.');
+    if (!rateAllow('call-signal:' + user.id, 300, 60) ||
+        (kind === 'ring' && !rateAllow('call-ring:' + user.id, 30, 60)))
+      return sendError(res, 429, 'Slow down a bit.');
     const room = String(body.room || '');
     const target = findUser(body.toUserId) || targetUser(body);
     if (!target || target.bot || target.id === user.id) {
@@ -12003,34 +12931,55 @@ async function handleApi(req, res, url) {
       if (room && roomKinds.includes(kind) && isJoined(user, room)) {
         if (JSON.stringify(body.data || null).length > 64000)
           return sendError(res, 400, 'Call signal is too large.');
-        let audience;
-        const parts = dmParts(room);
-        if (parts) audience = parts.filter(id => id !== user.id);
-        else {
-          const channel = findChannel(room);
-          if (!channel) return sendError(res, 400, 'Channel not found.');
-          audience = effectiveMembers(channel)
-            .filter(id => id !== user.id);
-        }
+        if (!dmParts(room) && !findChannel(room))
+          return sendError(res, 400, 'Channel not found.');
+        const audience = roomAudience(room)
+          .filter(id => id !== user.id);
         broadcast('call_signal', {
           fromUserId: user.id, toUserId: null, room, kind, type: kind,
           signal: body.signal !== undefined ? body.signal : null,
           data: body.data !== undefined ? body.data : null
-        }, audience);
+        }, audience.filter(id =>
+          !blockedIds(id).includes(user.id) &&
+          !blockedIds(user.id).includes(id)));
         return sendJson(res, 200, { ok: true });
       }
       return sendError(res, 400, 'User not found.');
     }
-    if (room && room.startsWith('dm.') &&
-        room !== dmRoomId(user.id, target.id))
+    if (blockedIds(user.id).includes(target.id) ||
+        blockedIds(target.id).includes(user.id))
+      return sendError(res, 403, 'You cannot call that user.');
+    if (target.banned)
+      return sendError(res, 403, 'That user is not available.');
+    // Ring/offer need a room or a DM pair: the frontend always sends
+    // a room (DM room for 1:1, channel room for group/huddle). A
+    // roomless ring/offer to one named user is that DM pair, never a
+    // broadcast.
+    let callRoom = room;
+    if ((kind === 'ring' || kind === 'offer') && !callRoom)
+      callRoom = dmRoomId(user.id, target.id);
+    if (callRoom && callRoom.startsWith('dm.') &&
+        callRoom !== dmRoomId(user.id, target.id))
       return sendError(res, 403, 'Not your call.');
-    if (room && !room.startsWith('dm.') &&
-        (!isJoined(user, room) || !isJoined(target, room)))
+    if (callRoom && !callRoom.startsWith('dm.') &&
+        (!isJoined(user, callRoom) || !isJoined(target, callRoom)))
       return sendError(res, 403, 'Not a member of that channel.');
+    const pairKey = [user.id, target.id].sort().join('|');
+    const now = Date.now();
+    for (const [key, expires] of recentCallRings)
+      if (expires < now) recentCallRings.delete(key);
+    if (!callRoom) {
+      if (isGuest(user) || isGuest(target))
+        return sendError(res, 403, 'Guests need a shared channel call.');
+      if (kind !== 'ring' && !recentCallRings.has(pairKey))
+        return sendError(res, 403, 'No recent call with that user.');
+    }
+    if (['ring', 'accept', 'join', 'offer'].includes(kind))
+      recentCallRings.set(pairKey, now + 10 * 60 * 1000);
     if (JSON.stringify(body.data || null).length > 64000)
       return sendError(res, 400, 'Call signal is too large.');
     broadcast('call_signal', {
-      fromUserId: user.id, toUserId: target.id, room, kind,
+      fromUserId: user.id, toUserId: target.id, room: callRoom, kind,
       type: kind,
       signal: body.signal !== undefined ? body.signal : null,
       data: body.data !== undefined ? body.data : null
@@ -12143,6 +13092,19 @@ const server = http.createServer(async (req, res) => {
   } catch (e) {
     return sendError(res, 400, 'Bad request.');
   }
+  try {
+    if (requestOrigin(req).startsWith('https://'))
+      res.setHeader('Strict-Transport-Security',
+        'max-age=31536000; includeSubDomains');
+    if (url.pathname.startsWith('/api/') ||
+        url.pathname.startsWith('/oauth/') ||
+        url.pathname.startsWith('/scim/')) {
+      res.setHeader('Cache-Control',
+        'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    }
+  } catch (e) {}
   try {
     if (url.pathname === '/.well-known/openid-configuration' ||
         url.pathname.startsWith('/oauth/')) {

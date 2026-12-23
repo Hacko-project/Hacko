@@ -275,35 +275,44 @@
         try { items = await extras(cfg.kind, listRoom()); }
         catch (err) { box.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>'; return; }
         if (cfg.filter) items = items.filter(cfg.filter);
+        // cfg.canWrite may be a boolean or a function checked each draw.
+        var canWrite = cfg.canWrite === undefined ? true
+          : typeof cfg.canWrite === 'function' ? !!cfg.canWrite()
+          : !!cfg.canWrite;
         var formFields = (cfg.fields || []).map(function (f) {
           return fieldHtml(f, (cfg.defaults || {})[f.k]);
         }).join('');
+        var formHtml = canWrite
+          ? '<div class="panel-section"><div class="field-label" id="sx-form-title">' +
+            esc(cfg.createLabel || 'Add') + '</div>' +
+            (roomMode === 'pick'
+              ? '<label>Channel <select id="sx-room-pick">' +
+                channelOptions(state.roomKind === 'channel' ? state.room : '', false) +
+                '</select></label>'
+              : '') +
+            '<div class="sx-form-grid">' + formFields + '</div>' +
+            '<div class="modal-actions" style="justify-content:flex-start">' +
+            btn(cfg.createLabel || 'Add', 'id="sx-save"', true) +
+            btn('Clear', 'id="sx-clear" style="display:none"') +
+            '</div></div>'
+          : '';
         box.innerHTML =
           (cfg.note ? note(cfg.note) : '') +
           (roomMode === 'current'
             ? note('Room: ' + roomLabel())
             : '') +
+          formHtml +
           '<div id="sx-list">' + (items.length ? items.map(function (item) {
             var acts = '';
             (cfg.actions || []).forEach(function (a, i) {
               acts += btn(a.label, 'data-sx-act="' + i + '" data-sx-id="' + esc(item.id) + '"');
             });
-            acts += btn('Edit', 'data-sx-edit="' + esc(item.id) + '"');
-            acts += btn(cfg.deleteLabel || 'Delete', 'data-sx-del="' + esc(item.id) + '"');
+            if (canWrite) {
+              acts += btn('Edit', 'data-sx-edit="' + esc(item.id) + '"');
+              acts += btn(cfg.deleteLabel || 'Delete', 'data-sx-del="' + esc(item.id) + '"');
+            }
             return row(titleFor(item), subFor(item), acts);
-          }).join('') : empty(cfg.emptyText || 'Nothing here yet.')) + '</div>' +
-          '<div class="panel-section"><div class="field-label" id="sx-form-title">' +
-          esc(cfg.createLabel || 'Add') + '</div>' +
-          (roomMode === 'pick'
-            ? '<label>Channel <select id="sx-room-pick">' +
-              channelOptions(state.roomKind === 'channel' ? state.room : '', false) +
-              '</select></label>'
-            : '') +
-          '<div class="sx-form-grid">' + formFields + '</div>' +
-          '<div class="modal-actions" style="justify-content:flex-start">' +
-          btn(cfg.createLabel || 'Add', 'id="sx-save"', true) +
-          btn('Clear', 'id="sx-clear" style="display:none"') +
-          '</div></div>';
+          }).join('') : empty(cfg.emptyText || 'Nothing here yet.')) + '</div>';
         box.querySelectorAll('[data-sx-del]').forEach(function (b) {
           b.onclick = async function () {
             try { await deleteExtra(b.dataset.sxDel); H.toast('Deleted'); draw(); }
@@ -330,8 +339,10 @@
             if (item && act) act.fn(item, draw, box);
           };
         });
-        box.querySelector('#sx-clear').onclick = function () { editing = null; draw(); };
-        box.querySelector('#sx-save').onclick = async function () {
+        var clearBtn = box.querySelector('#sx-clear');
+        if (clearBtn) clearBtn.onclick = function () { editing = null; draw(); };
+        var saveBtn = box.querySelector('#sx-save');
+        if (saveBtn) saveBtn.onclick = async function () {
           var data = Object.assign({}, cfg.defaults || {});
           var targetId = null;
           var missing = '';
@@ -379,6 +390,16 @@
       }, extra || {}));
     };
   }
+  // Same, but only people with the role can add, edit or delete.
+  function roleExtras(role) {
+    return function (title, kind, noteText, fields, extra) {
+      return simpleExtras(title, kind, noteText, fields, Object.assign({
+        canWrite: function () { return H.hasRole(role); }
+      }, extra || {}));
+    };
+  }
+  var adminExtras = roleExtras('admin');
+  var modExtras = roleExtras('mod');
 
   // ---- Views ----
   function openActivity(tab) {
@@ -1579,12 +1600,13 @@
         out.innerHTML = clips.length ? clips.map(function (c) {
           var d = dataOf(c);
           var media = '';
-          if (d.url && /^https?:\/\//.test(d.url)) {
+          var clipUrl = H.safeUrl(d.url);
+          if (clipUrl) {
             media = String(d.type || '').indexOf('video') === 0
               ? '<video class="sx-clip-media" controls preload="metadata" src="' +
-                esc(d.url) + '"></video>'
+                esc(clipUrl) + '"></video>'
               : '<audio class="sx-clip-media" controls preload="metadata" src="' +
-                esc(d.url) + '"></audio>';
+                esc(clipUrl) + '"></audio>';
           }
           return '<div class="list-row"><div class="list-row-main">' +
             '<div class="list-row-title">' + esc(d.title || 'Clip') + '</div>' +
@@ -1934,6 +1956,7 @@
   function openUserGroups() {
     extrasPanel('User groups', {
       kind: 'user_group',
+      canWrite: function () { return H.isMod(); },
       note: 'Mention a whole group with its handle, like @team.',
       fields: [
         { k: 'handle', label: 'Handle', ph: 'team', req: true },
@@ -2071,6 +2094,7 @@
   function openExternalInvites() {
     extrasPanel('External invites', {
       kind: 'external_invite',
+      canWrite: function () { return H.isMod(); },
       roomMode: 'pick',
       note: 'Invite someone outside the workspace to one channel. The token link is shown once.',
       fields: [
@@ -2087,9 +2111,13 @@
   }
   function openAcceptInvite() {
     openTool('Accept external invite', function (box) {
-      var fromUrl = '';
-      try { fromUrl = new URLSearchParams(location.search).get('external') || ''; }
-      catch (e) {}
+      // api.js already stripped ?external= from the URL; read it from memory.
+      var fromUrl = H.pendingExternal || '';
+      delete H.pendingExternal;
+      if (!fromUrl) {
+        try { fromUrl = new URLSearchParams(location.search).get('external') || ''; }
+        catch (e) {}
+      }
       box.innerHTML = note('Paste an external invite token to join that channel.') +
         '<label>Token <input id="sx-accept-token" value="' + esc(fromUrl) + '"></label>' +
         btn('Accept invite', 'id="sx-accept-go"', true) +
@@ -2121,14 +2149,20 @@
         box.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>';
         return;
       }
-      box.innerHTML = note('Requests to join private channels. Approving adds the person to the channel.') +
+      var canApprove = H.isMod();
+      box.innerHTML = note(canApprove
+          ? 'Requests to join private channels. Approving adds the person to the channel.'
+          : 'Ask to join a private channel. A mod or admin approves requests.') +
         (items.length ? items.map(function (item) {
           var d = dataOf(item);
+          var pending = !d.status || d.status === 'pending';
           return row(userName(item.ownerId) + ' wants ' + H.roomName(item.room),
             (d.status || 'pending') + (d.note ? ' - ' + d.note : '') +
             ' - ' + when(item.created),
-            btn('Approve', 'data-sx-approve="' + esc(item.id) + '"') +
-            btn('Decline', 'data-sx-decline="' + esc(item.id) + '"'));
+            canApprove && pending
+              ? btn('Approve', 'data-sx-approve="' + esc(item.id) + '"') +
+                btn('Decline', 'data-sx-decline="' + esc(item.id) + '"')
+              : '');
         }).join('') : empty('No join requests.')) +
         '<div class="panel-section"><div class="field-label">Ask to join</div>' +
         '<label>Channel <select id="sx-req-channel">' +
@@ -2182,6 +2216,7 @@
       var out = box.querySelector('#sx-access-body');
       if (tab === 'managers') {
         extrasInto(out, {
+          canWrite: function () { return H.isMod(); },
           kind: 'channel_manager', roomMode: 'pick',
           note: 'People who can manage a channel.',
           fields: [
@@ -2195,6 +2230,7 @@
         });
       } else if (tab === 'posting') {
         extrasInto(out, {
+          canWrite: function () { return H.isMod(); },
           kind: 'posting_permission', roomMode: 'pick',
           note: 'Who can post, and who can use @channel style broadcasts.',
           fields: [
@@ -2213,6 +2249,7 @@
         });
       } else if (tab === 'matrix') {
         extrasInto(out, {
+          canWrite: function () { return H.isMod(); },
           kind: 'channel_permission', roomMode: 'pick',
           note: 'Permission matrix for one channel. Tick what each group can do.',
           fields: [
@@ -2235,6 +2272,7 @@
         });
       } else if (tab === 'shared') {
         extrasInto(out, {
+          canWrite: function () { return H.isMod(); },
           kind: 'shared_channel', roomMode: 'pick',
           note: 'Mark a channel as shared with another workspace.',
           fields: [
@@ -2251,6 +2289,7 @@
         });
       } else if (tab === 'guests') {
         extrasInto(out, {
+          canWrite: function () { return H.isMod(); },
           kind: 'guest_access',
           note: 'Guest accounts and which channels they can see.',
           fields: [
@@ -2268,11 +2307,13 @@
         });
       } else {
         extrasInto(out, {
+          canWrite: function () { return H.isMod(); },
           kind: 'role_permission',
           note: 'What each role is allowed to do.',
           fields: [
             { k: 'role', label: 'Role', type: 'select',
-              options: ['member', 'moderator', 'admin', 'guest'] },
+              options: [['member', 'Member'], ['mod', 'Mod'],
+                ['admin', 'Admin'], ['guest', 'Guest']] },
             { k: 'permission', label: 'Permission', ph: 'manage channels', req: true },
             { k: 'allowed', label: 'Allowed', type: 'check' }
           ],
@@ -2311,27 +2352,38 @@
         box.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>';
         return;
       }
-      box.innerHTML = (cfg.note ? note(cfg.note) : '') +
+      var canWrite = cfg.canWrite === undefined ? true
+        : typeof cfg.canWrite === 'function' ? !!cfg.canWrite()
+        : !!cfg.canWrite;
+      var formHtml = canWrite
+        ? '<div class="panel-section">' +
+          (roomMode === 'pick'
+            ? '<label>Channel <select id="sx-room-pick">' +
+              channelOptions(state.roomKind === 'channel' ? state.room : '', false) +
+              '</select></label>' : '') +
+          '<div class="sx-form-grid">' + (cfg.fields || []).map(function (f) {
+            return fieldHtml(f, '');
+          }).join('') + '</div>' +
+          btn(editing ? 'Save changes' : 'Add', 'id="sx-save"', true) + '</div>'
+        : '';
+      box.innerHTML = (cfg.note ? note(cfg.note) : '') + formHtml +
         (items.length ? items.map(function (item) {
           var d = dataOf(item);
           var title = '';
           (cfg.titleKeys || ['name', 'title']).forEach(function (k) {
             if (!title && d[k]) title = String(d[k]);
           });
+          var acts = '';
+          (cfg.actions || []).forEach(function (a, i) {
+            acts += btn(a.label, 'data-sx-act="' + i + '" data-sx-id="' + esc(item.id) + '"');
+          });
+          if (canWrite) {
+            acts += btn('Edit', 'data-sx-edit="' + esc(item.id) + '"');
+            acts += btn('Delete', 'data-sx-del="' + esc(item.id) + '"');
+          }
           return row(title || 'Item',
-            cfg.sub ? cfg.sub(item, d) : when(item.created),
-            btn('Edit', 'data-sx-edit="' + esc(item.id) + '"') +
-            btn('Delete', 'data-sx-del="' + esc(item.id) + '"'));
-        }).join('') : empty('Nothing here yet.')) +
-        '<div class="panel-section">' +
-        (roomMode === 'pick'
-          ? '<label>Channel <select id="sx-room-pick">' +
-            channelOptions(state.roomKind === 'channel' ? state.room : '', false) +
-            '</select></label>' : '') +
-        '<div class="sx-form-grid">' + (cfg.fields || []).map(function (f) {
-          return fieldHtml(f, '');
-        }).join('') + '</div>' +
-        btn(editing ? 'Save changes' : 'Add', 'id="sx-save"', true) + '</div>';
+            cfg.sub ? cfg.sub(item, d) : when(item.created), acts);
+        }).join('') : empty('Nothing here yet.'));
       box.querySelectorAll('[data-sx-del]').forEach(function (b) {
         b.onclick = async function () {
           try { await deleteExtra(b.dataset.sxDel); draw(); } catch (err) { fail(err); }
@@ -2349,7 +2401,15 @@
           });
         };
       });
-      box.querySelector('#sx-save').onclick = async function () {
+      box.querySelectorAll('[data-sx-act]').forEach(function (b) {
+        b.onclick = function () {
+          var item = items.find(function (i) { return i.id === b.dataset.sxId; });
+          var act = (cfg.actions || [])[Number(b.dataset.sxAct)];
+          if (item && act) act.fn(item, draw, box);
+        };
+      });
+      var saveBtn = box.querySelector('#sx-save');
+      if (saveBtn) saveBtn.onclick = async function () {
         var data = {};
         var targetId = null;
         (cfg.fields || []).forEach(function (f) {
@@ -2427,9 +2487,13 @@
   // ---- Admin: OIDC sign in, SCIM token, key rotation ----
   function openSsoAdmin(focus) {
     openTool('SSO and SCIM', function (box) {
+      var canEdit = H.isOwner();
       box.innerHTML =
+        (canEdit ? ''
+          : '<p class="sx-note sx-readonly-note">' +
+            'Owner can change SSO settings. You can view them.</p>') +
         '<div class="panel-section" id="sx-oidc-section">' +
-        '<div class="field-label">SSO sign in</div>' +
+        '<h3 class="sx-section-title">SSO sign in</h3>' +
         '<div id="sx-oidc-status"><p class="panel-note">Loading...</p></div>' +
         '<label>Sign in provider <select id="sx-oidc-mode">' +
         '<option value="builtin">Built-in Hacko SSO</option>' +
@@ -2449,7 +2513,8 @@
         'OIDC sign in on</label>' +
         btn('Save SSO settings', 'id="sx-oidc-save"', true) + '</div>' +
         '<div class="panel-section" id="sx-oauth-clients-section">' +
-        '<div class="field-label">Apps that use Hacko SSO</div>' +
+        '<h3 class="sx-section-title">Apps that use Hacko SSO</h3>' +
+        '<div id="sx-oauth-status"></div>' +
         note('Other apps can sign people in with Hacko. ' +
           'PKCE S256 is required.') +
         '<div id="sx-oauth-clients"><p class="panel-note">Loading...</p></div>' +
@@ -2465,7 +2530,7 @@
         'id="sx-oauth-public"> Public app, no secret</label>' +
         btn('Add app', 'id="sx-oauth-create"', true) + '</div>' +
         '<div class="panel-section" id="sx-scim-section">' +
-        '<div class="field-label">SCIM provisioning</div>' +
+        '<h3 class="sx-section-title">SCIM provisioning</h3>' +
         '<div id="sx-scim-status"><p class="panel-note">Loading...</p></div>' +
         '<div id="sx-scim-token-out"></div>' +
         '<div class="modal-actions" style="justify-content:flex-start;flex-wrap:wrap">' +
@@ -2474,8 +2539,9 @@
         note('Give the token to your identity provider as a bearer token. ' +
           'It is shown once when generated.') + '</div>' +
         '<div class="panel-section" id="sx-key-section">' +
-        '<div class="field-label">Encryption key rotation</div>' +
-        note('Set a new server encryption key. Keep it somewhere safe. ' +
+        '<h3 class="sx-section-title">Encryption key rotation</h3>' +
+        note('Status: the current key stays in use until you rotate it. ' +
+          'Set a new server encryption key and keep it somewhere safe. ' +
           'Losing it can lock encrypted data.') +
         '<div class="sx-form-grid">' +
         '<label>New key <input id="sx-key-new" type="password" autocomplete="new-password"></label>' +
@@ -2483,6 +2549,12 @@
         '</div>' +
         btn('Rotate key', 'id="sx-key-rotate"', true) + '</div>';
       function field(id) { return box.querySelector(id); }
+      // Non-owner admins can view this screen but not change anything.
+      function applyReadOnly() {
+        if (canEdit) return;
+        box.querySelectorAll('input, select, textarea, button')
+          .forEach(function (el) { el.disabled = true; });
+      }
       async function loadOidc() {
         var out = field('#sx-oidc-status');
         try {
@@ -2532,8 +2604,16 @@
         try {
           var d = await H.api('/api/admin/oauth/clients');
           var clients = d.clients || [];
+          var status = field('#sx-oauth-status');
+          if (status) {
+            status.innerHTML = note(clients.length
+              ? clients.length + (clients.length === 1 ? ' app can' : ' apps can') +
+                ' sign people in with Hacko.'
+              : 'No apps use Hacko SSO yet.');
+          }
           if (!clients.length) {
             out.innerHTML = note('No apps yet.');
+            applyReadOnly();
             return;
           }
           out.innerHTML = clients.map(function (c) {
@@ -2577,12 +2657,14 @@
                 } catch (err) { fail(err); }
               };
             });
+          applyReadOnly();
         } catch (err) {
           out.innerHTML = '<p class="panel-error">' +
             esc(err.message) + '</p>';
         }
       }
       field('#sx-oauth-create').onclick = async function () {
+        if (!canEdit) return;
         var name = field('#sx-oauth-name').value.trim();
         var redirect = field('#sx-oauth-redirect').value.trim();
         if (!name || !redirect) {
@@ -2622,13 +2704,14 @@
               (st.createdAt ? ' since ' + when(st.createdAt) : '') +
               '. Generating a new one replaces it.'
             : 'No SCIM token yet.');
-          field('#sx-scim-revoke').disabled = !has;
+          field('#sx-scim-revoke').disabled = !has || !canEdit;
         } catch (err) {
           out.innerHTML = '<p class="panel-error">' + esc(err.message) + '</p>';
           field('#sx-scim-revoke').disabled = true;
         }
       }
       field('#sx-oidc-save').onclick = async function () {
+        if (!canEdit) return;
         var mode = field('#sx-oidc-mode').value;
         var body = {
           mode: mode,
@@ -2659,6 +2742,7 @@
         } catch (err) { fail(err); }
       };
       field('#sx-scim-generate').onclick = async function () {
+        if (!canEdit) return;
         try {
           var d = await H.api('/api/admin/scim-token',
             { method: 'POST', body: {} });
@@ -2675,6 +2759,7 @@
         } catch (err) { fail(err); }
       };
       field('#sx-scim-revoke').onclick = async function () {
+        if (!canEdit) return;
         if (!window.confirm('Revoke the SCIM token? Provisioning will stop.')) {
           return;
         }
@@ -2686,6 +2771,7 @@
         } catch (err) { fail(err); }
       };
       field('#sx-key-rotate').onclick = async function () {
+        if (!canEdit) return;
         var newKey = field('#sx-key-new').value;
         if (!newKey) { H.toast('Write the new key first.'); return; }
         if (newKey !== field('#sx-key-again').value) {
@@ -2701,6 +2787,7 @@
           H.toast('Key rotated');
         } catch (err) { fail(err); }
       };
+      applyReadOnly();
       loadOidc();
       loadOauthClients();
       loadScim();
@@ -2714,36 +2801,36 @@
       }
     });
   }
-  var openDomain = simpleExtras('Domain settings', 'domain_setting',
+  var openDomain = adminExtras('Domain settings', 'domain_setting',
     'Domains allowed to sign up.', [
       { k: 'domain', label: 'Domain', ph: 'example.com', req: true },
       { k: 'allowed', label: 'Allowed', type: 'check' }
     ]);
-  var openSessionPolicy = simpleExtras('Session policy', 'session_policy',
+  var openSessionPolicy = adminExtras('Session policy', 'session_policy',
     'How long logins last.', [
       { k: 'name', label: 'Policy name', req: true },
       { k: 'maxDays', label: 'Max session days', type: 'number' },
       { k: 'idleMinutes', label: 'Idle timeout minutes', type: 'number' }
     ]);
-  var openPasswordPolicy = simpleExtras('Password policy', 'password_policy',
+  var openPasswordPolicy = adminExtras('Password policy', 'password_policy',
     'Rules for new passwords.', [
       { k: 'name', label: 'Policy name', req: true },
       { k: 'minLength', label: 'Minimum length', type: 'number' },
       { k: 'requireNumber', label: 'Must have a number', type: 'check' },
       { k: 'requireSymbol', label: 'Must have a symbol', type: 'check' }
     ]);
-  var openIpAllowlist = simpleExtras('IP allowlist', 'ip_allowlist',
+  var openIpAllowlist = adminExtras('IP allowlist', 'ip_allowlist',
     'IP ranges allowed to log in.', [
       { k: 'range', label: 'IP or range', ph: '203.0.113.0/24', req: true },
       { k: 'note', label: 'Note' }
     ], { titleKeys: ['range'] });
-  var openInviteApproval = simpleExtras('Invite approval', 'invite_approval',
+  var openInviteApproval = modExtras('Invite approval', 'invite_approval',
     'Who must approve new invites.', [
       { k: 'name', label: 'Rule name', req: true },
       { k: 'approverId', label: 'Approver', type: 'user' },
       { k: 'required', label: 'Approval required', type: 'check' }
     ]);
-  var openAuditFilters = simpleExtras('Audit saved filters', 'audit_saved_filter',
+  var openAuditFilters = adminExtras('Audit saved filters', 'audit_saved_filter',
     'Saved filters for the audit log. Open the audit log from the sidebar.', [
       { k: 'name', label: 'Filter name', req: true },
       { k: 'event', label: 'Event contains', ph: 'login' },
@@ -2754,43 +2841,43 @@
         fn: function () { H.closeOverlays(); H.openView('audit'); }
       }]
     });
-  var openDataRetention = simpleExtras('Workspace data retention', 'data_retention',
+  var openDataRetention = adminExtras('Workspace data retention', 'data_retention',
     'How long workspace data is kept.', [
       { k: 'name', label: 'Policy name', req: true },
       { k: 'days', label: 'Keep for days', type: 'number' },
       { k: 'note', label: 'Note', wide: true }
     ]);
-  var openChannelRetention = simpleExtras('Channel retention', 'retention_policy',
+  var openChannelRetention = adminExtras('Channel retention', 'retention_policy',
     'How long messages are kept in a channel.', [
       { k: 'days', label: 'Keep messages for days', type: 'number', req: true },
       { k: 'note', label: 'Note', wide: true }
     ], { roomMode: 'pick', titleKeys: ['days'] });
-  var openFileRetention = simpleExtras('File retention', 'file_retention',
+  var openFileRetention = adminExtras('File retention', 'file_retention',
     'How long files are kept.', [
       { k: 'days', label: 'Keep files for days', type: 'number', req: true },
       { k: 'maxSizeMb', label: 'Max file size MB', type: 'number' }
     ], { roomMode: 'pick', titleKeys: ['days'] });
-  var openModerationRules = simpleExtras('Moderation rules', 'moderation_rule',
+  var openModerationRules = adminExtras('Moderation rules', 'moderation_rule',
     'Rules mods follow in this channel.', [
       { k: 'rule', label: 'Rule', req: true, wide: true },
       { k: 'action', label: 'Action', type: 'select',
         options: ['Warn', 'Delete message', 'Timeout', 'Ban'] }
     ], { roomMode: 'pick', titleKeys: ['rule'] });
-  var openDlpRules = simpleExtras('Data loss rules', 'dlp_rule',
+  var openDlpRules = adminExtras('Data loss rules', 'dlp_rule',
     'Flag messages that match a pattern.', [
       { k: 'name', label: 'Rule name', req: true },
       { k: 'pattern', label: 'Text pattern', ph: 'card number', wide: true },
       { k: 'action', label: 'Action', type: 'select',
         options: ['Flag for mods', 'Block message', 'Warn sender'] }
     ], { roomMode: 'pick' });
-  var openOutgoingWebhooks = simpleExtras('Outgoing webhooks', 'outgoing_webhook',
+  var openOutgoingWebhooks = adminExtras('Outgoing webhooks', 'outgoing_webhook',
     'Send channel events to a URL.', [
       { k: 'name', label: 'Name', req: true },
       { k: 'url', label: 'URL', wide: true },
       { k: 'events', label: 'Events', ph: 'message, join' },
       { k: 'enabled', label: 'Enabled', type: 'check' }
     ]);
-  var openBotApps = simpleExtras('Bot apps', 'bot_app',
+  var openBotApps = adminExtras('Bot apps', 'bot_app',
     'Apps and bots in this workspace.', [
       { k: 'name', label: 'App name', req: true },
       { k: 'description', label: 'Description', wide: true },
@@ -2798,13 +2885,20 @@
       { k: 'enabled', label: 'Enabled', type: 'check' }
     ]);
   var openApiTokens = simpleExtras('API tokens', 'api_token',
-    'Tokens for scripts. The token is shown once when you make it. Delete one to revoke it.', [
+    'Your tokens for scripts. The token is shown once when you make it. Revoke one to stop it working.', [
       { k: 'name', label: 'Token name', req: true },
-      { k: 'scope', label: 'Scope', type: 'select',
-        options: ['read', 'read and write', 'admin'] }
+      { k: 'scope', label: 'Access', type: 'select',
+        options: [['read', 'Read only'], ['read write', 'Read and write']] }
     ], {
       deleteLabel: 'Revoke',
-      onceLabel: 'Copy this token now. It is shown once.'
+      onceLabel: 'Copy this token now. It is shown once.',
+      defaults: { scope: 'read' },
+      sub: function (item, d) {
+        var scopes = Array.isArray(d.scopes) ? d.scopes
+          : String(d.scope || 'read').split(/[\s,]+/);
+        return scopes.indexOf('write') >= 0 || scopes.indexOf('admin') >= 0
+          ? 'Read and write' : 'Read only';
+      }
     });
   function openCompliance() {
     openTool('Compliance export', function (box) {
@@ -2876,8 +2970,8 @@
           var d = dataOf(a);
           return row(d.name || 'App',
             (d.description || '') + (d.enabled ? ' - on' : ' - off'),
-            d.homepage && /^https?:\/\//.test(d.homepage)
-              ? '<a class="btn-secondary small-btn" href="' + esc(d.homepage) +
+            H.safeUrl(d.homepage)
+              ? '<a class="btn-secondary small-btn" href="' + esc(H.safeUrl(d.homepage)) +
                 '" target="_blank" rel="noopener noreferrer">Open</a>' : '');
         }).join('') : empty('No apps yet.')) +
         '<div class="panel-section"><div class="field-label">Outgoing webhooks</div>' +
@@ -2912,7 +3006,9 @@
         try { fields = await extras('custom_profile_field'); } catch (e) { fail(e); }
         try { mine = await extras('profile_extra'); } catch (e) { fail(e); }
         var myExtra = mine[0] ? dataOf(mine[0]) : {};
-        out.innerHTML = note('Extra profile details. Admins define fields, everyone fills in their own.') +
+        out.innerHTML = note(H.isAdmin()
+            ? 'Extra profile details. Admins define fields, everyone fills in their own.'
+            : 'Extra profile details. Fill in your own.') +
           '<div class="field-label">Your details</div>' +
           '<div class="sx-form-grid">' +
           '<label>Full name <input id="sx-pe-name" value="' + esc(myExtra.fullName || '') + '"></label>' +
@@ -2926,15 +3022,17 @@
               esc(myExtra[key] || '') + '"></label>';
           }).join('') + '</div>' +
           btn('Save my details', 'id="sx-pe-save"', true) +
-          '<div class="panel-section"><div class="field-label">Custom fields (admin)</div>' +
-          (fields.length ? fields.map(function (f) {
-            return row(dataOf(f).label || 'Field', dataOf(f).hint || '',
-              btn('Delete', 'data-sx-field-del="' + esc(f.id) + '"'));
-          }).join('') : empty('No custom fields yet.')) +
-          '<div class="sx-form-grid">' +
-          '<label>Field label <input id="sx-field-label" placeholder="Team"></label>' +
-          '<label>Hint <input id="sx-field-hint" placeholder="Your team name"></label></div>' +
-          btn('Add field', 'id="sx-field-add"') + '</div>';
+          (H.isAdmin()
+            ? '<div class="panel-section"><div class="field-label">Custom fields (admin)</div>' +
+              (fields.length ? fields.map(function (f) {
+                return row(dataOf(f).label || 'Field', dataOf(f).hint || '',
+                  btn('Delete', 'data-sx-field-del="' + esc(f.id) + '"'));
+              }).join('') : empty('No custom fields yet.')) +
+              '<div class="sx-form-grid">' +
+              '<label>Field label <input id="sx-field-label" placeholder="Team"></label>' +
+              '<label>Hint <input id="sx-field-hint" placeholder="Your team name"></label></div>' +
+              btn('Add field', 'id="sx-field-add"') + '</div>'
+            : '');
         out.querySelector('#sx-pe-save').onclick = async function () {
           var data = Object.assign({}, myExtra, {
             fullName: out.querySelector('#sx-pe-name').value.trim(),
@@ -2951,7 +3049,8 @@
             H.toast('Profile details saved');
           } catch (err) { fail(err); }
         };
-        out.querySelector('#sx-field-add').onclick = async function () {
+        var fieldAdd = out.querySelector('#sx-field-add');
+        if (fieldAdd) fieldAdd.onclick = async function () {
           var label = out.querySelector('#sx-field-label').value.trim();
           if (!label) { H.toast('Write the label first.'); return; }
           try {
@@ -4119,25 +4218,23 @@
   }
 
   // ---- Tools registry ----
-  function tool(group, label, desc, fn) {
-    return { group: group, label: label, desc: desc, fn: fn };
+  // role is the minimum role that sees the card: member, mod, admin, owner.
+  function tool(group, label, desc, fn, role) {
+    return { group: group, label: label, desc: desc, fn: fn,
+      role: role || 'member' };
   }
   var TOOLS = [
     tool('Views', 'Activity mentions', 'Messages that mention you', function () { openActivity('mentions'); }),
     tool('Views', 'Activity reactions', 'Reactions on your messages', function () { openActivity('reactions'); }),
     tool('Views', 'Activity threads', 'Threads you are in', function () { openActivity('threads'); }),
-    tool('Views', 'Later', 'Saved and put off items', openLater),
-    tool('Views', 'Saved sections', 'Group saved items', openLater),
+    tool('Views', 'Later', 'Saved items and sections', openLater),
     tool('Views', 'DMs view', 'Everyone you can message', openDmsView),
     tool('Views', 'Unreads view', 'Channels and DMs with unreads', openUnreads),
     tool('Views', 'Threads view', 'All threads', function () { H.closeOverlays(); H.openView('threads'); }),
     tool('Views', 'Explore channels', 'Channel directory with tags', openExplore),
-    tool('Views', 'Search history', 'Recent searches', openSearchHistory),
-    tool('Views', 'Saved searches', 'Searches you saved', openSearchHistory),
-    tool('Views', 'Search presets', 'Reusable searches', openSearchHistory),
+    tool('Views', 'Search history', 'Recent, saved and preset searches', openSearchHistory),
 
-    tool('Room', 'Huddle', 'Voice room for this channel', openHuddle),
-    tool('Room', 'Huddle notes', 'Notes from the huddle', openHuddle),
+    tool('Room', 'Huddle', 'Voice room, chat and notes', openHuddle),
     tool('Room', 'Canvas docs', 'Shared docs with preview', openCanvasDocs),
     tool('Room', 'Canvas templates', 'Doc starting points', function () { openTemplates('canvas'); }),
     tool('Room', 'Lists', 'Boards with assignees and due dates', openLists),
@@ -4151,58 +4248,49 @@
     tool('Room', 'Quick replies', 'Short replies in one tap', openQuickReplies),
     tool('Room', 'Personal notes', 'Notes only you see', openPersonalNotes),
 
-    tool('People', 'Templates gallery', 'All template kinds', function () { openTemplates('canvas'); }),
     tool('People', 'Channel templates', 'Create channels from a template', function () { openTemplates('channel'); }),
-    tool('People', 'User groups', 'Mention a group with @handle', openUserGroups),
+    tool('People', 'User groups', 'Mention a group with @handle', openUserGroups, 'mod'),
     tool('People', 'Emoji aliases', ':alias: swaps to an emoji', openEmojiAliases),
     tool('People', 'Emoji search', 'Search emoji and recents', openEmojiSearch),
     tool('People', 'Custom emoji', 'Emoji images in settings', function () { H.closeOverlays(); H.openSettings('emoji'); }),
-    tool('People', 'External invites', 'Invite outsiders to a channel', openExternalInvites),
+    tool('People', 'External invites', 'Invite outsiders to a channel', openExternalInvites, 'mod'),
     tool('People', 'Accept external invite', 'Join with an invite token', openAcceptInvite),
     tool('People', 'Join requests', 'Ask or approve joining', openJoinRequests),
 
-    tool('Access', 'Channel managers', 'Who manages a channel', function () { openChannelAccess('managers'); }),
-    tool('Access', 'Posting permissions', 'Who can post and broadcast', function () { openChannelAccess('posting'); }),
-    tool('Access', 'Channel permission matrix', 'Tick what groups can do', function () { openChannelAccess('matrix'); }),
-    tool('Access', 'Shared channel', 'Share with another workspace', function () { openChannelAccess('shared'); }),
-    tool('Access', 'Guest access', 'Guest accounts and channels', function () { openChannelAccess('guests'); }),
-    tool('Access', 'Roles and permissions', 'What each role can do', function () { openChannelAccess('roles'); }),
-    tool('Access', 'Invite approval', 'Who approves invites', openInviteApproval),
+    tool('Access', 'Channel managers', 'Who manages a channel', function () { openChannelAccess('managers'); }, 'mod'),
+    tool('Access', 'Posting permissions', 'Who can post and broadcast', function () { openChannelAccess('posting'); }, 'mod'),
+    tool('Access', 'Channel permission matrix', 'Tick what groups can do', function () { openChannelAccess('matrix'); }, 'mod'),
+    tool('Access', 'Shared channel', 'Share with another workspace', function () { openChannelAccess('shared'); }, 'mod'),
+    tool('Access', 'Guest access', 'Guest accounts and channels', function () { openChannelAccess('guests'); }, 'mod'),
+    tool('Access', 'Roles and permissions', 'What each role can do', function () { openChannelAccess('roles'); }, 'mod'),
+    tool('Access', 'Invite approval', 'Who approves invites', openInviteApproval, 'mod'),
 
-    tool('Admin', 'Analytics', 'Totals, top channels and people', openAnalytics),
-    tool('Admin', 'Audit saved filters', 'Saved audit filters', openAuditFilters),
-    tool('Admin', 'Compliance export', 'Export records and downloads', openCompliance),
-    tool('Admin', 'Channel retention', 'Keep messages for set days', openChannelRetention),
-    tool('Admin', 'File retention', 'Keep files for set days', openFileRetention),
-    tool('Admin', 'Workspace data retention', 'Workspace keeping rules', openDataRetention),
-    tool('Admin', 'Moderation rules', 'Channel mod rules', openModerationRules),
-    tool('Admin', 'Data loss rules', 'Flag matching messages', openDlpRules),
-    tool('Admin', 'SSO and SCIM', 'OIDC sign in and SCIM token', function () { openSsoAdmin(); }),
-    tool('Admin', 'SCIM token', 'Generate or revoke the SCIM token', function () { openSsoAdmin('scim'); }),
-    tool('Admin', 'Key rotation', 'Rotate the encryption key', function () { openSsoAdmin('key'); }),
-    tool('Admin', 'Session policy', 'Login session rules', openSessionPolicy),
-    tool('Admin', 'Password policy', 'Password rules', openPasswordPolicy),
-    tool('Admin', 'IP allowlist', 'Allowed IP ranges', openIpAllowlist),
-    tool('Admin', 'Domain settings', 'Allowed signup domains', openDomain),
-    tool('Admin', 'Outgoing webhooks', 'Events to a URL', openOutgoingWebhooks),
-    tool('Admin', 'Bot apps', 'Apps in this workspace', openBotApps),
-    tool('Admin', 'App directory', 'Apps and webhooks list', openAppDirectory),
-    tool('Admin', 'API tokens', 'Create and revoke tokens', openApiTokens),
+    tool('Admin', 'Analytics', 'Totals, top channels and people', openAnalytics, 'admin'),
+    tool('Admin', 'Audit saved filters', 'Saved audit filters', openAuditFilters, 'admin'),
+    tool('Admin', 'Compliance export', 'Export records and downloads', openCompliance, 'owner'),
+    tool('Admin', 'Channel retention', 'Keep messages for set days', openChannelRetention, 'admin'),
+    tool('Admin', 'File retention', 'Keep files for set days', openFileRetention, 'admin'),
+    tool('Admin', 'Workspace data retention', 'Workspace keeping rules', openDataRetention, 'admin'),
+    tool('Admin', 'Moderation rules', 'Channel mod rules', openModerationRules, 'admin'),
+    tool('Admin', 'Data loss rules', 'Flag matching messages', openDlpRules, 'admin'),
+    tool('Admin', 'SSO and SCIM', 'SSO sign in, SCIM token and key rotation', function () { openSsoAdmin(); }, 'owner'),
+    tool('Admin', 'Session policy', 'Login session rules', openSessionPolicy, 'admin'),
+    tool('Admin', 'Password policy', 'Password rules', openPasswordPolicy, 'admin'),
+    tool('Admin', 'IP allowlist', 'Allowed IP ranges', openIpAllowlist, 'admin'),
+    tool('Admin', 'Domain settings', 'Allowed signup domains', openDomain, 'admin'),
+    tool('Admin', 'Outgoing webhooks', 'Events to a URL', openOutgoingWebhooks, 'admin'),
+    tool('Admin', 'Bot apps', 'Apps in this workspace', openBotApps, 'admin'),
+    tool('Admin', 'App directory', 'Apps and webhooks list', openAppDirectory, 'admin'),
 
-    tool('Profile', 'Profile fields', 'Name, pronunciation and more', function () { openProfileExtras('profile'); }),
-    tool('Profile', 'Custom profile fields', 'Admin defined fields', function () { openProfileExtras('profile'); }),
+    tool('Profile', 'Profile fields', 'Your details and custom fields', function () { openProfileExtras('profile'); }),
     tool('Profile', 'Org chart', 'Who reports to who', function () { openProfileExtras('org'); }),
     tool('Profile', 'Status presets', 'One tap status with timer', function () { openProfileExtras('status'); }),
-    tool('Profile', 'Notification schedule', 'Quiet hours', function () { openProfileExtras('notify'); }),
-    tool('Profile', 'Email digest', 'Missed stuff by email', function () { openProfileExtras('notify'); }),
-    tool('Profile', 'Mobile push', 'Phone push settings', function () { openProfileExtras('notify'); }),
-    tool('Profile', 'Desktop notifications', 'Browser notifications', function () { openProfileExtras('notify'); }),
-    tool('Profile', 'Devices', 'Your signed in devices', function () { openProfileExtras('devices'); }),
-    tool('Profile', 'Register this device', 'Add this device', function () { openProfileExtras('devices'); }),
+    tool('Profile', 'Notifications', 'Quiet hours, email, push and desktop', function () { openProfileExtras('notify'); }),
+    tool('Profile', 'Devices', 'Signed in devices, register this one', function () { openProfileExtras('devices'); }),
     tool('Profile', 'Getting started checklist', 'First steps list', function () { openProfileExtras('onboarding'); }),
-    tool('Profile', 'Focus settings', 'Do not disturb window', function () { openProfileExtras('focus'); }),
-    tool('Profile', 'Accessibility settings', 'Motion, links, text size', function () { openProfileExtras('focus'); }),
+    tool('Profile', 'Focus and accessibility', 'Do not disturb, motion, links, text size', function () { openProfileExtras('focus'); }),
     tool('Profile', 'Sidebar sections', 'Group and reorder channels', openSidebarSections),
+    tool('Profile', 'API tokens', 'Your tokens for scripts', openApiTokens),
 
     tool('Messaging', 'Autocomplete people', 'Type @ in the composer', function () { openMessaging('ac-user'); }),
     tool('Messaging', 'Autocomplete channels', 'Type # in the composer', function () { openMessaging('ac-channel'); }),
@@ -4225,11 +4313,8 @@
     tool('Files and calls', 'Call history', 'Calls you were in', function () { openCallTools('history'); }),
     tool('Files and calls', 'Missed calls', 'Calls you missed', function () { openCallTools('missed'); }),
     tool('Files and calls', 'Call devices', 'Pick camera and mic', function () { openCallTools('devices'); }),
-    tool('Files and calls', 'Raise hand', 'In call hand raise', function () { openCallTools('in-call'); }),
-    tool('Files and calls', 'Call reactions', 'React during a call', function () { openCallTools('in-call'); }),
-    tool('Files and calls', 'Picture in picture', 'Pop out call video', function () { openCallTools('in-call'); }),
-    tool('Files and calls', 'Noise suppression', 'Clean up your mic', function () { openCallTools('settings'); }),
-    tool('Files and calls', 'Call bandwidth', 'Quality and data use', function () { openCallTools('settings'); }),
+    tool('Files and calls', 'In call', 'Raise hand, reactions, picture in picture', function () { openCallTools('in-call'); }),
+    tool('Files and calls', 'Call settings', 'Noise suppression, quality and data use', function () { openCallTools('settings'); }),
 
     tool('More', 'Browse channels', 'Existing channel browser', function () { H.openBrowseChannels(); }),
     tool('More', 'Channel bookmarks', 'Links pinned in this channel', function () { if (state.room) H.openBookmarks(state.room); else H.toast('Open a channel first.'); }),
@@ -4240,13 +4325,14 @@
   ];
   H.SLACK_FEATURES = TOOLS.map(function (t) { return t.label; });
   H.openToolsHub = function () {
+    var visible = TOOLS.filter(function (t) { return H.hasRole(t.role); });
     var groups = [];
-    TOOLS.forEach(function (t) {
+    visible.forEach(function (t) {
       if (groups.indexOf(t.group) < 0) groups.push(t.group);
     });
     var activeGroup = '';
     var body = H.openPanel('More tools',
-      note(TOOLS.length + ' tools. Search or pick a group.') +
+      note('Search or pick a group.') +
       '<input class="sx-hub-search" id="sx-hub-q" type="search" placeholder="Search tools">' +
       '<div class="sx-chips"><button type="button" class="sx-chip active" data-sx-group="">All</button>' +
       groups.map(function (g) {
@@ -4255,7 +4341,7 @@
       }).join('') + '</div><div id="sx-hub-list"></div>');
     function draw() {
       var q = body.querySelector('#sx-hub-q').value.trim().toLowerCase();
-      var shown = TOOLS.filter(function (t) {
+      var shown = visible.filter(function (t) {
         return (!activeGroup || t.group === activeGroup) &&
           (!q || (t.label + ' ' + t.desc + ' ' + t.group).toLowerCase().indexOf(q) >= 0);
       });
@@ -4274,7 +4360,7 @@
         html || empty('No tools match.');
       body.querySelectorAll('[data-sx-tool]').forEach(function (b) {
         b.onclick = function () {
-          var t = TOOLS.find(function (x) { return x.label === b.dataset.sxTool; });
+          var t = visible.find(function (x) { return x.label === b.dataset.sxTool; });
           if (t) t.fn();
         };
       });
@@ -4893,7 +4979,8 @@
           if (items[0]) applyAccessibility(dataOf(items[0]));
         }).catch(function () {});
         try {
-          if (new URLSearchParams(location.search).get('external')) {
+          if (H.pendingExternal ||
+              new URLSearchParams(location.search).get('external')) {
             openAcceptInvite();
           }
         } catch (e) {}

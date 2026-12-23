@@ -11,10 +11,14 @@
   function attachmentsHtml(msg) {
     if (!msg.attachments || !msg.attachments.length) return '';
     return '<div class="attachments">' + msg.attachments.map(function (file) {
-      var url = esc(file.url || '');
+      var url = esc(H.safeUrl(file.url));
       var isAudio = /^audio\//.test(file.type || '') ||
         /\.(webm|mp3|wav|ogg|m4a)$/i.test(file.name || '');
-      if (isAudio && file.url) {
+      if (!url) {
+        return '<span class="attachment-file">📎 ' + esc(file.name) +
+          ' <span>' + esc(H.fileSize(file.size)) + '</span></span>';
+      }
+      if (isAudio) {
         return '<audio class="voice-audio" controls preload="metadata" src="' + url +
           '"></audio><span class="msg-label">Voice note - ' + esc(file.name) + '</span>';
       }
@@ -244,7 +248,26 @@
     if (H.enhanceUnfurls) H.enhanceUnfurls(container);
     if (nearBottom) H.scrollToBottom(container, false);
   };
+  // One entry per message id, keeping the last copy seen.
+  H.dedupeMessages = function (list) {
+    var seen = {};
+    var out = [];
+    (list || []).forEach(function (msg) {
+      if (!msg || !msg.id) { out.push(msg); return; }
+      if (seen[msg.id] !== undefined) out[seen[msg.id]] = msg;
+      else { seen[msg.id] = out.length; out.push(msg); }
+    });
+    out.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
+    return out;
+  };
   H.upsertMessage = function (list, msg) {
+    if (!msg || !msg.id) return;
+    var seen = {};
+    for (var i = list.length - 1; i >= 0; i--) {
+      var id = list[i] && list[i].id;
+      if (id && seen[id]) list.splice(i, 1);
+      else if (id) seen[id] = 1;
+    }
     var idx = list.findIndex(function (m) { return m.id === msg.id; });
     if (idx >= 0) list[idx] = msg; else list.push(msg);
     list.sort(function (a, b) { return a.ts - b.ts; });
@@ -308,7 +331,7 @@
     try {
       var data = await H.api('/api/messages?room=' + encodeURIComponent(room));
       if (state.room !== room || state.roomKind === 'view') return;
-      state.messages = data.messages || [];
+      state.messages = H.dedupeMessages(data.messages || []);
       var lastRead = data.lastReadAt || data.readAt || data.unreadFrom;
       if (lastRead) {
         var firstNew = state.messages.find(function (m) {
@@ -510,7 +533,7 @@
       var data = await H.api('/api/messages?room=' + encodeURIComponent(state.room) +
         '&parentId=' + encodeURIComponent(parentId));
       if (state.threadParent !== parentId) return;
-      state.threadMessages = data.messages || [];
+      state.threadMessages = H.dedupeMessages(data.messages || []);
       H.renderThread();
       H.scrollToBottom($('thread-messages'), false);
       $('thread-input').focus();
@@ -767,7 +790,7 @@
         var around = await H.api('/api/messages?room=' + encodeURIComponent(msg.room) +
           '&around=' + encodeURIComponent(msg.ts));
         if (around.messages && around.messages.length) {
-          state.messages = around.messages;
+          state.messages = H.dedupeMessages(around.messages);
           H.renderMessages();
         }
       } catch (e) {}
@@ -811,15 +834,134 @@
 
   var eventsGen = 0;
   var eventsRetryMs = 1000;
+  var eventsOpen = false;
+  var eventsConnecting = false;
+  var eventsOpenedOnce = false;
+  var reconnectTimer = null;
+  var pollTimer = null;
+  var pollInFlight = false;
+  var seenMessageIds = new Set();
+  function noteSeen(id) {
+    if (!id) return;
+    if (seenMessageIds.size > 2000) seenMessageIds.clear();
+    seenMessageIds.add(id);
+  }
+  // Merge a fetched list into a live list by id. Returns true when
+  // anything new or changed arrived, so callers re-render once.
+  function mergeMessages(list, fetched) {
+    var changed = false;
+    (fetched || []).forEach(function (msg) {
+      if (!msg || !msg.id) return;
+      noteSeen(msg.id);
+      var existing = list.find(function (m) { return m.id === msg.id; });
+      if (!existing || JSON.stringify(existing) !== JSON.stringify(msg)) {
+        changed = true;
+      }
+      H.upsertMessage(list, msg);
+    });
+    return changed;
+  }
+  // Fallback catch-up: re-fetch the open room (and thread) and merge.
+  // Runs fast while SSE is down, slow as a safety net while it is up,
+  // and once after every SSE reconnect so missed messages appear
+  // without a manual refresh.
+  function pollCurrentRoom() {
+    if (pollInFlight || !state.me || !state.room ||
+        state.roomKind === 'view') return Promise.resolve();
+    pollInFlight = true;
+    var room = state.room;
+    var parentId = state.threadParent;
+    return H.api('/api/messages?room=' + encodeURIComponent(room))
+      .then(function (data) {
+        if (!state.me || state.room !== room || state.roomKind === 'view') return;
+        var main = (data.messages || []).filter(function (m) {
+          return m && !m.parentId;
+        });
+        if (mergeMessages(state.messages, main)) {
+          H.renderMessages(false);
+          H.api('/api/read', { method: 'POST', body: { room: room } })
+            .catch(function () {});
+        }
+        if (!parentId || state.threadParent !== parentId) return null;
+        return H.api('/api/messages?room=' + encodeURIComponent(room) +
+          '&parentId=' + encodeURIComponent(parentId)).then(function (tdata) {
+          if (state.threadParent !== parentId) return;
+          if (mergeMessages(state.threadMessages, tdata.messages || [])) {
+            H.renderThread();
+          }
+        });
+      }).catch(function () {})
+      .then(function () { pollInFlight = false; });
+  }
+  function schedulePoll() {
+    clearTimeout(pollTimer);
+    if (!state.me) return;
+    pollTimer = setTimeout(function () {
+      if (!state.me) return;
+      if (document.visibilityState === 'visible') {
+        pollCurrentRoom();
+        if (!eventsOpen && H.refreshState) H.refreshState();
+      }
+      schedulePoll();
+    }, eventsOpen ? 30000 : 5000);
+  }
+  var eventsListenersWired = false;
+  function wireEventsWakeups() {
+    if (eventsListenersWired) return;
+    eventsListenersWired = true;
+    function wake() {
+      if (!state.me) return;
+      pollCurrentRoom();
+      if (!eventsOpen && !eventsConnecting && !reconnectTimer) {
+        eventsRetryMs = 1000;
+        H.connectEvents();
+      }
+    }
+    window.addEventListener('online', wake);
+    window.addEventListener('focus', wake);
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') wake();
+    });
+  }
+  H.disconnectEvents = function () {
+    eventsGen++;
+    eventsOpen = false;
+    eventsConnecting = false;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    clearTimeout(pollTimer);
+    pollTimer = null;
+    if (state.events) state.events.close();
+    state.events = null;
+  };
   H.connectEvents = function () {
+    wireEventsWakeups();
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
     if (state.events) state.events.close();
     var gen = ++eventsGen;
+    eventsOpen = false;
+    eventsConnecting = true;
     var events = new EventSource('/api/events');
     state.events = events;
-    events.onopen = function () { eventsRetryMs = 1000; };
+    schedulePoll();
+    events.onopen = function () {
+      if (gen !== eventsGen) return;
+      eventsOpen = true;
+      eventsConnecting = false;
+      eventsRetryMs = 1000;
+      schedulePoll();
+      if (eventsOpenedOnce) pollCurrentRoom();
+      eventsOpenedOnce = true;
+    };
 
     function onMessage(message) {
-      if (!message) return;
+      if (!message || !message.id) return;
+      // SSE redelivery and the composer echo must not double-count.
+      var duplicate = seenMessageIds.has(message.id) ||
+        state.messages.some(function (m) { return m.id === message.id; }) ||
+        state.threadMessages.some(function (m) { return m.id === message.id; });
+      noteSeen(message.id);
       if (message.parentId) {
         if (state.threadParent === message.parentId) {
           H.upsertMessage(state.threadMessages, message);
@@ -830,9 +972,11 @@
       if (state.roomKind !== 'view' && message.room === state.room) {
         H.upsertMessage(state.messages, message);
         H.renderMessages(message.authorId === state.me.id);
-        H.api('/api/read', { method: 'POST', body: { room: message.room } })
-          .catch(function () {});
-      } else if (message.authorId !== state.me.id) {
+        if (!duplicate) {
+          H.api('/api/read', { method: 'POST', body: { room: message.room } })
+            .catch(function () {});
+        }
+      } else if (!duplicate && message.authorId !== state.me.id) {
         var channel = H.channelById(message.room);
         if (channel) {
           channel.unread = (channel.unread || 0) + 1;
@@ -985,12 +1129,19 @@
     events.addEventListener('scheduled', function () { H.refreshStateSoon(); });
     events.onerror = function () {
       // Manual reconnect with backoff, instead of the browser retrying
-      // every few seconds forever. Stops after logout.
+      // every few seconds forever. Stops after logout. Fallback
+      // polling covers the gap so new messages still render.
       events.close();
       if (gen !== eventsGen || !state.me) return;
+      eventsOpen = false;
+      eventsConnecting = false;
+      pollCurrentRoom();
+      schedulePoll();
       var wait = eventsRetryMs + Math.random() * 500;
       eventsRetryMs = Math.min(eventsRetryMs * 2, 30000);
-      setTimeout(function () {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(function () {
+        reconnectTimer = null;
         if (gen === eventsGen && state.me) H.connectEvents();
       }, wait);
     };

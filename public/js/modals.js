@@ -23,7 +23,7 @@
   H.buildEmojiPicker = function () {
     var picker = $('emoji-picker');
     var custom = (state.customEmoji || []).filter(function (e) {
-      return e && e.name && (e.url || (e.file && e.file.url));
+      return e && e.name && H.safeUrl(e.url || (e.file && e.file.url));
     });
     picker.innerHTML = '<div class="emoji-grid">' +
       H.EMOJIS.map(function (e) {
@@ -32,7 +32,7 @@
       (custom.length
         ? '<div class="emoji-custom-head">Custom</div><div class="emoji-grid">' +
           custom.map(function (e) {
-            var url = e.url || e.file.url;
+            var url = H.safeUrl(e.url || e.file.url);
             return '<button type="button" data-emoji=":' + esc(e.name) +
               ':" title=":' + esc(e.name) + ':"><img src="' + esc(url) +
               '" alt=":' + esc(e.name) + ':"></button>';
@@ -307,7 +307,7 @@
       }).join('') +
       H.linkList(user.links).map(function (link) {
         return '<div class="profile-row"><span>Link</span><span><a href="' +
-          esc(link.url) + '" target="_blank" rel="noopener noreferrer">' +
+          esc(H.safeUrl(link.url)) + '" target="_blank" rel="noopener noreferrer">' +
           esc(link.label) + '</a></span></div>';
       }).join('') +
       (user.id !== state.me.id

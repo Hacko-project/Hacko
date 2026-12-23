@@ -65,6 +65,6 @@ body.mem-captions-on .mem-caption { display: block; }
 body.mem-blur-video video { filter: blur(6px); }
 @media (max-width: 620px) {
   .mem-form-grid { grid-template-columns: 1fr; }
-  .mem-grid { grid-template-columns: 1fr 1fr; }
+  .mem-grid { grid-template-columns: 1fr; }
   .auth-panel { align-items: flex-start; overflow-y: auto; }
 }

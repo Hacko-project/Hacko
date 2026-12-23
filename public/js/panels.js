@@ -344,8 +344,11 @@
     if (!list.length) { bar.classList.add('hidden'); bar.innerHTML = ''; return; }
     bar.classList.remove('hidden');
     bar.innerHTML = '<span class="bm-label">Bookmarks</span>' + list.map(function (b) {
-      return '<a href="' + esc(b.url) + '" target="_blank" rel="noopener noreferrer">' +
-        esc(b.label || b.url) + '</a>';
+      var url = H.safeUrl(b.url);
+      return url
+        ? '<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' +
+          esc(b.label || b.url) + '</a>'
+        : '<span>' + esc(b.label || b.url) + '</span>';
     }).join('') + '<button type="button" id="bm-edit">Edit</button>';
     bar.querySelector('#bm-edit').onclick = function () { H.openBookmarks(state.room); };
   };
@@ -359,9 +362,12 @@
       var list = bookmarkCache[channelId];
       body.innerHTML =
         (list.length ? list.map(function (b) {
+          var url = H.safeUrl(b.url);
           return '<div class="list-row"><div class="list-row-main">' +
-            '<div class="list-row-title"><a href="' + esc(b.url) +
-            '" target="_blank" rel="noopener noreferrer">' + esc(b.label || b.url) + '</a></div>' +
+            '<div class="list-row-title">' + (url
+              ? '<a href="' + esc(url) +
+                '" target="_blank" rel="noopener noreferrer">' + esc(b.label || b.url) + '</a>'
+              : esc(b.label || b.url)) + '</div>' +
             '<div class="list-row-sub">' + esc(b.url) + '</div></div>' +
             '<button type="button" class="btn-secondary small-btn" data-bm-delete="' +
             esc(b.id || b.url) + '">Delete</button></div>';
@@ -557,8 +563,10 @@
         }
         if (gallery) {
           box.innerHTML = '<div class="gallery-grid">' + files.map(function (f) {
-            return '<a href="' + esc(f.url || '#') + '" target="_blank" rel="noopener noreferrer">' +
-              '<img src="' + esc(f.url || '') + '" alt="' + esc(f.name || '') + '" loading="lazy">' +
+            var url = H.safeUrl(f.url);
+            if (!url) return '<span>' + esc(f.name || '') + '</span>';
+            return '<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' +
+              '<img src="' + esc(url) + '" alt="' + esc(f.name || '') + '" loading="lazy">' +
               '<span>' + esc(f.name || '') + '</span></a>';
           }).join('') + '</div>';
           return;
@@ -566,8 +574,9 @@
         box.innerHTML = files.map(function (f) {
           var uploader = f.uploaderId && H.userById(f.uploaderId);
           var when = f.ts || f.createdAt || f.uploadedAt;
-          var name = f.url
-            ? '<a href="' + esc(f.url) + '" target="_blank" rel="noopener noreferrer">' +
+          var fileUrl = H.safeUrl(f.url);
+          var name = fileUrl
+            ? '<a href="' + esc(fileUrl) + '" target="_blank" rel="noopener noreferrer">' +
               esc(f.name || 'File') + '</a>'
             : esc(f.name || 'File');
           return '<div class="list-row"><div class="list-row-main">' +

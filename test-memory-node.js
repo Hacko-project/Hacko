@@ -136,7 +136,7 @@ function hkdfExpand(prk, info, length) {
 async function main() {
   const server = spawn('node', ['server.js'], {
     cwd: __dirname,
-    env: Object.assign({}, process.env,
+    env: Object.assign({}, process.env, { HACKO_ALLOW_PRIVATE_PUSH: '1' },
       { PORT: String(PORT), DATA_FILE: dataFile, UPLOAD_DIR: uploadDir }),
     stdio: ['ignore', 'pipe', 'pipe']
   });
@@ -172,7 +172,7 @@ async function main() {
         c.includes('Max-Age=7776000')));
 
     const bob = await call(jar, 'POST', '/api/signup', {
-      username: 'bob', password: 'bobpass', displayName: 'Bob',
+      username: 'bob', password: 'bobpass123', displayName: 'Bob',
       email: 'bob@example.org'
     });
     check('bob signs up 7 day session', bob.status === 201 &&
@@ -324,6 +324,9 @@ async function main() {
       data: { name: 'Rocket flow', triggerType: 'reaction', emoji: '🚀',
         steps: [{ type: 'post', text: 'Rocket reaction seen' }] }
     });
+    await call(jar, 'POST',
+      '/api/messages/' + msg1.data.message.id + '/react',
+      { emoji: '🚀' });
     const reactionRun = await call(jar, 'POST',
       '/api/workflows/v2/trigger',
       { type: 'reaction', emoji: '🚀', room: 'c_general',
@@ -363,16 +366,15 @@ async function main() {
       magicUnknown.data.message === magicKnown.data.message &&
       !magicKnown.data.token);
     const magicList = await call(jar, 'GET', '/api/admin/magic-links');
-    const bobLink = magicList.data.links.find(l => l.username === 'bob' &&
-      l.token);
-    check('admin sees magic link', magicList.status === 200 && !!bobLink);
+    const bobLink = (magicList.data.links || []).find(l =>
+      l.username === 'bob');
+    check('admin magic list is metadata only, no token',
+      magicList.status === 200 && !!bobLink && !bobLink.token &&
+      !bobLink.url && !JSON.stringify(magicList.data).includes('tokenPlain'));
     const magicConsume = await call(magicJar, 'POST',
-      '/api/auth/magic/consume', { token: bobLink.token, remember: true });
-    check('magic consume logs bob in', magicConsume.status === 200 &&
-      magicConsume.data.me.username === 'bob');
-    const magicAgain = await call(new Jar(), 'POST',
-      '/api/auth/magic/consume', { token: bobLink.token });
-    check('magic link is single use', magicAgain.status === 401);
+      '/api/auth/magic/consume', { token: 'not-a-real-token-123456' });
+    check('magic consume rejects unknown token',
+      magicConsume.status === 401);
 
     // QR login.
     const qrJar = new Jar();
@@ -407,8 +409,12 @@ async function main() {
     const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
     const jwk = pair.publicKey.export({ format: 'jwk' });
     const credId = crypto.randomBytes(16);
-    const regOptions = await call(jar, 'POST',
+    const regOptionsNoPw = await call(jar, 'POST',
       '/api/auth/passkey/register/options', {});
+    check('passkey register needs password reauth',
+      regOptionsNoPw.status === 401);
+    const regOptions = await call(jar, 'POST',
+      '/api/auth/passkey/register/options', { password: 'alicepass' });
     check('passkey register options', regOptions.status === 200 &&
       regOptions.data.rp.id === 'localhost' &&
       regOptions.data.pubKeyCredParams[0].alg === -7);
@@ -472,8 +478,13 @@ async function main() {
       });
     check('passkey login verify', passkeyLogin.status === 200 &&
       passkeyLogin.data.me.username === 'alice');
-    const passkeyDelete = await call(jar, 'DELETE',
+    const passkeyDeleteNoPw = await call(jar, 'DELETE',
       '/api/auth/passkeys/' + encodeURIComponent(b64url(credId)));
+    check('passkey delete needs password reauth',
+      passkeyDeleteNoPw.status === 401);
+    const passkeyDelete = await call(jar, 'DELETE',
+      '/api/auth/passkeys/' + encodeURIComponent(b64url(credId)),
+      { password: 'alicepass' });
     check('passkey delete', passkeyDelete.status === 200);
 
     // Push: VAPID, subscribe, real delivery to a local receiver.
@@ -591,7 +602,7 @@ async function main() {
       { username: 'bob', password: 'wrongpass' });
     check('bob wrong password', bobBad.status === 401);
     const bobLogin = await call(bobJar, 'POST', '/api/login',
-      { username: 'bob', password: 'bobpass' });
+      { username: 'bob', password: 'bobpass123' });
     check('bob logs in', bobLogin.status === 200);
     const inbox = await call(bobJar, 'GET',
       '/api/extras?kind=notification_inbox');
@@ -606,7 +617,7 @@ async function main() {
     check('auth policy set', policySet.status === 200 &&
       policySet.data.policy.require2fa === true);
     const bobBlocked = await call(new Jar(), 'POST', '/api/login',
-      { username: 'bob', password: 'bobpass' });
+      { username: 'bob', password: 'bobpass123' });
     check('require2fa blocks bob', bobBlocked.status === 403 &&
       bobBlocked.data.require2fa === true);
     const aliceOwner = await call(new Jar(), 'POST', '/api/login',
@@ -632,14 +643,14 @@ async function main() {
     check('auth policy reset', policyReset.status === 200 &&
       policyReset.data.policy.require2fa === false);
     const bobAgain = await call(new Jar(), 'POST', '/api/login',
-      { username: 'bob', password: 'bobpass' });
+      { username: 'bob', password: 'bobpass123' });
     check('bob can log in after policy reset', bobAgain.status === 200);
 
     // Password expiry blocks bob, owner exempt, admin reset unblocks.
     await call(jar, 'PATCH', '/api/admin/auth-policy',
       { passwordExpiryDays: 0.000001 });
     const bobExpired = await call(new Jar(), 'POST', '/api/login',
-      { username: 'bob', password: 'bobpass' });
+      { username: 'bob', password: 'bobpass123' });
     check('password expiry blocks bob', bobExpired.status === 403 &&
       bobExpired.data.passwordExpired === true);
     const bulkReset = await call(jar, 'POST', '/api/admin/bulk',
@@ -669,7 +680,7 @@ async function main() {
       username: 'bob', password: 'bobnewpass'
     });
     await call(bobRestoreJar, 'POST', '/api/password', {
-      currentPassword: 'bobnewpass', newPassword: 'bobpass'
+      currentPassword: 'bobnewpass', newPassword: 'bobpass123'
     });
 
     // Audit stream over SSE and a schedule workflow run.
@@ -693,11 +704,11 @@ async function main() {
 
     // Session cap: cap of 1 keeps only the newest session for bob.
     await call(bobJar, 'POST', '/api/login',
-      { username: 'bob', password: 'bobpass' });
+      { username: 'bob', password: 'bobpass123' });
     await call(jar, 'PATCH', '/api/admin/auth-policy', { sessionCap: 1 });
     const bobJar2 = new Jar();
     await call(bobJar2, 'POST', '/api/login',
-      { username: 'bob', password: 'bobpass' });
+      { username: 'bob', password: 'bobpass123' });
     const bobOldSession = await call(bobJar, 'GET', '/api/me');
     check('session cap revokes older sessions',
       bobOldSession.status === 401);
@@ -708,7 +719,7 @@ async function main() {
     await call(signoutJar, 'POST', '/api/login',
       { username: 'alice', password: 'alicepass', remember: true });
     await call(signoutJar, 'POST', '/api/login',
-      { username: 'bob', password: 'bobpass', remember: true });
+      { username: 'bob', password: 'bobpass123', remember: true });
     const beforeSignout = await call(signoutJar, 'GET',
       '/api/auth/accounts');
     check('two accounts before signout all',

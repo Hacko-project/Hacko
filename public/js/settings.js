@@ -115,12 +115,18 @@
     body.querySelector('#set-open-profile').onclick = H.openProfile;
     body.querySelector('#set-profile-save').onclick = async function () {
       var nextPresence = body.querySelector('#set-presence').value;
+      var nextEmail = body.querySelector('#set-email').value.trim();
+      var emailPw = '';
+      if (nextEmail !== (me.email || '')) {
+        emailPw = window.prompt('Enter your password to change your email') || '';
+        if (!emailPw) { H.toast('Email change needs your password.'); return; }
+      }
       try {
         var data = await H.api('/api/profile', { method: 'PATCH', body: {
           displayName: body.querySelector('#set-display').value,
           status: body.querySelector('#set-status').value,
           bio: body.querySelector('#set-bio').value,
-          email: body.querySelector('#set-email').value.trim(),
+          email: nextEmail, password: emailPw,
           pronouns: body.querySelector('#set-pronouns').value.trim(),
           links: body.querySelector('#set-links').value.split('\n')
             .map(function (l) { return l.trim(); }).filter(Boolean),
@@ -161,10 +167,17 @@
 
   function renderAppearance(body) {
     var theme = document.documentElement.dataset.theme || 'light';
-    body.innerHTML = head('Appearance', 'Saved on this device.') +
+    var choices = (H.THEMES || [['light', 'Light'], ['dark', 'Dark']]).map(function (t) {
+      return '<button type="button" class="theme-choice" data-theme-choice="' + t[0] +
+        '" aria-pressed="false"><span class="theme-swatch" data-theme="' + t[0] +
+        '"><i></i><i></i><i></i></span>' + esc(t[1]) + '</button>';
+    }).join('');
+    body.innerHTML = head('Appearance', 'Saved for your account on this device.') +
+      '<div class="field-label">Theme</div><div class="theme-grid">' + choices + '</div>' +
       '<label>Theme <select id="set-theme">' +
-      '<option value="light">Light</option><option value="dark">Dark</option>' +
-      '<option value="contrast">High contrast</option></select></label>' +
+      (H.THEMES || []).map(function (t) {
+        return '<option value="' + t[0] + '">' + esc(t[1]) + '</option>';
+      }).join('') + '</select></label>' +
       '<label>Message text size <select id="set-font-size">' +
       '<option value="14">Small</option><option value="15">Normal</option>' +
       '<option value="16">Large</option><option value="18">Extra large</option>' +
@@ -175,6 +188,10 @@
     body.querySelector('#set-theme').value = theme;
     body.querySelector('#set-font-size').value = pref('font-size', '15');
     body.querySelector('#set-density').value = pref('density', 'comfortable');
+    body.querySelectorAll('.theme-choice').forEach(function (el) {
+      el.onclick = function () { H.applyTheme(el.dataset.themeChoice); };
+    });
+    H.applyTheme(theme, false);
     body.querySelector('#set-theme').onchange = function (e) {
       H.applyTheme(e.target.value);
     };
@@ -352,7 +369,7 @@
       '<label>New password <input type="password" id="pw-new" autocomplete="new-password"></label>' +
       '<button type="button" class="btn-primary" id="pw-save">Change password</button></div>' +
       '<div class="panel-section"><div class="field-label">Two factor authentication</div>' +
-      '<div id="totp-area"><p class="panel-note">Set up 2FA with an authenticator app.</p>' +
+      '<div id="totp-area"><p class="panel-note">Set up 2FA with an authenticator app. Enter your current password above first.</p>' +
       '<button type="button" class="btn-secondary" id="totp-setup">Set up 2FA</button></div>' +
       '<label>Password to turn 2FA off <input type="password" id="totp-disable-pw"></label>' +
       '<button type="button" class="btn-secondary" id="totp-disable">Turn off 2FA</button></div>' +
@@ -384,7 +401,10 @@
     body.querySelector('#totp-setup').onclick = async function () {
       var area = body.querySelector('#totp-area');
       try {
-        var data = await H.api('/api/totp/setup', { method: 'POST', body: {} });
+        var pw = body.querySelector('#pw-current').value;
+        if (!pw) { H.toast('Enter your current password first.'); return; }
+        var data = await H.api('/api/totp/setup', { method: 'POST',
+          body: { password: pw } });
         area.innerHTML =
           '<p class="panel-note">Add this secret to your authenticator app, then enter a code.</p>' +
           '<label>Secret <input readonly id="totp-secret" value="' + esc(data.secret || '') + '"></label>' +
@@ -504,7 +524,7 @@
         return;
       }
       box.innerHTML = state.customEmoji.length ? state.customEmoji.map(function (e) {
-        var url = e.url || (e.file && e.file.url) || '';
+        var url = H.safeUrl(e.url || (e.file && e.file.url));
         return '<div class="list-row">' +
           (url ? '<img class="custom-emoji-img" src="' + esc(url) + '" alt="">' : '') +
           '<div class="list-row-main"><div class="list-row-title">:' +
@@ -619,9 +639,12 @@
       '<label>Icon <input id="ws-icon" maxlength="200" placeholder="Image link or letter"></label>' +
       '<label>Welcome message <textarea id="ws-welcome" rows="2" maxlength="300"></textarea></label>' +
       '<button type="button" class="btn-primary" id="ws-save">Save workspace</button></div>' +
-      '<div class="panel-section"><div class="field-label">Backup and invites</div>' +
+      '<div class="panel-section"><div class="field-label">' +
+      (H.isOwner() ? 'Backup and invites' : 'Invites and audit') + '</div>' +
       '<div class="modal-actions" style="justify-content:flex-start">' +
-      '<button type="button" class="btn-secondary" id="admin-backup">Download backup</button>' +
+      (H.isOwner()
+        ? '<button type="button" class="btn-secondary" id="admin-backup">Download backup</button>'
+        : '') +
       '<button type="button" class="btn-secondary" id="admin-invites">Invite links</button>' +
       '<button type="button" class="btn-secondary" id="admin-audit">Audit log</button>' +
       '</div></div>';
@@ -638,25 +661,42 @@
 
     var usersBox = body.querySelector('#admin-users');
     usersBox.innerHTML = state.users.map(function (user) {
-      var role = user.role || (user.admin ? 'admin' : 'member');
+      var isOwnerUser = !!(user.owner || user.role === 'owner');
+      var role = isOwnerUser ? 'owner'
+        : user.role === 'moderator' ? 'mod'
+        : user.role || (user.admin ? 'admin' : 'member');
+      var roleLabel = { owner: 'Owner', admin: 'Admin', mod: 'Mod',
+        member: 'Member' }[role] || role;
+      // No role, ban, timeout or reset controls on your own row, or on
+      // the owner row when you are not the owner.
+      var canManage = !(state.me && user.id === state.me.id) &&
+        !(isOwnerUser && !H.isOwner());
+      var controls = '';
+      if (!canManage) {
+        controls = '<span class="optional">' + esc(roleLabel) + '</span>';
+      } else {
+        controls =
+          '<select data-admin-role="' + esc(user.id) + '" aria-label="Role">' +
+          [['member', 'Member'], ['mod', 'Mod'], ['admin', 'Admin']]
+            .map(function (r) {
+              return '<option value="' + r[0] + '"' +
+                (role === r[0] ? ' selected' : '') + '>' + r[1] + '</option>';
+            }).join('') + '</select>' +
+          '<button type="button" class="btn-secondary small-btn" data-admin-timeout="' +
+          esc(user.id) + '">Timeout 10m</button>' +
+          '<button type="button" class="btn-secondary small-btn" data-admin-ban="' +
+          esc(user.id) + '" data-banned="' + (user.banned ? '1' : '0') + '">' +
+          (user.banned ? 'Unban' : 'Ban') + '</button>' +
+          (user.bot ? '' :
+            '<button type="button" class="btn-secondary small-btn" ' +
+            'data-admin-reset="' + esc(user.id) + '">Reset password</button>');
+      }
       return '<div class="list-row"><div class="list-row-main">' +
         '<div class="list-row-title">' + esc(user.displayName) +
         ' <span class="optional">@' + esc(user.username) + '</span>' +
         (user.banned ? ' (banned)' : '') + '</div>' +
-        '<div class="list-row-sub">' + esc(H.presenceLabel(user)) + '</div></div>' +
-        '<select data-admin-role="' + esc(user.id) + '" aria-label="Role">' +
-        ['member', 'moderator', 'admin'].map(function (r) {
-          return '<option value="' + r + '"' + (role === r ? ' selected' : '') + '>' + r + '</option>';
-        }).join('') + '</select>' +
-        '<button type="button" class="btn-secondary small-btn" data-admin-timeout="' +
-        esc(user.id) + '">Timeout 10m</button>' +
-        '<button type="button" class="btn-secondary small-btn" data-admin-ban="' +
-        esc(user.id) + '" data-banned="' + (user.banned ? '1' : '0') + '">' +
-        (user.banned ? 'Unban' : 'Ban') + '</button>' +
-        (user.bot ? '' :
-          '<button type="button" class="btn-secondary small-btn" ' +
-          'data-admin-reset="' + esc(user.id) + '">Reset password</button>') +
-        '</div>';
+        '<div class="list-row-sub">' + esc(H.presenceLabel(user)) +
+        ' - ' + esc(roleLabel) + '</div></div>' + controls + '</div>';
     }).join('');
     usersBox.querySelectorAll('[data-admin-role]').forEach(function (select) {
       select.onchange = async function () {
@@ -756,7 +796,8 @@
         H.toast('Workspace saved');
       } catch (err) { H.toast(err.message); }
     };
-    body.querySelector('#admin-backup').onclick = function () {
+    var backupBtn = body.querySelector('#admin-backup');
+    if (backupBtn) backupBtn.onclick = function () {
       H.downloadFrom('/api/admin/backup', 'hacko-backup.json')
         .catch(function (err) { H.toast(err.message); });
     };

@@ -1,23 +1,23 @@
 * { box-sizing: border-box; }
 body {
-  margin: 0; background: #ffffff; color: #111111;
+  margin: 0; background: var(--bg); color: var(--text);
   font: 14px/1.45 Arial, Helvetica, sans-serif;
 }
 .sql-head {
   display: flex; align-items: center; gap: 14px;
-  padding: 12px 16px; border-bottom: 1px solid #dddddd;
+  padding: 12px 16px; border-bottom: 1px solid var(--border);
 }
 .sql-head h1 { font-size: 20px; margin: 0; }
-.sql-back { color: #111111; font-weight: bold; text-decoration: none; }
-.sql-engine { color: #666666; }
+.sql-back { color: var(--text); font-weight: bold; text-decoration: none; }
+.sql-engine { color: var(--muted); }
 .sql-head button {
-  margin-left: auto; background: #111111; color: #ffffff;
-  border: 1px solid #111111; border-radius: 6px;
+  margin-left: auto; background: var(--accent); color: var(--on-accent);
+  border: 1px solid var(--text); border-radius: 6px;
   padding: 6px 14px; font: inherit; cursor: pointer;
 }
-.sql-note { margin: 10px 16px 0; color: #555555; }
-.sql-status { margin: 10px 16px 0; color: #111111; }
-.sql-status a { color: #111111; }
+.sql-note { margin: 10px 16px 0; color: var(--muted); }
+.sql-status { margin: 10px 16px 0; color: var(--text); }
+.sql-status a { color: var(--text); }
 .sql-main {
   display: flex; gap: 16px; align-items: flex-start;
   padding: 12px 16px 24px;
@@ -27,26 +27,26 @@ body {
 .sql-list { display: flex; flex-direction: column; gap: 2px; }
 .sql-list button {
   display: flex; justify-content: space-between; gap: 10px;
-  background: #ffffff; color: #111111; text-align: left;
-  border: 1px solid #dddddd; border-radius: 6px;
+  background: var(--bg); color: var(--text); text-align: left;
+  border: 1px solid var(--border); border-radius: 6px;
   padding: 6px 10px; font: inherit; cursor: pointer;
   word-break: break-all;
 }
-.sql-list button:hover { background: #f2f2f2; }
-.sql-list button.on { background: #111111; color: #ffffff; border-color: #111111; }
-.sql-list .count { color: #888888; flex: none; }
-.sql-list button.on .count { color: #cccccc; }
+.sql-list button:hover { background: var(--bg-soft); }
+.sql-list button.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.sql-list .count { color: var(--muted); flex: none; }
+.sql-list button.on .count { color: var(--on-accent); }
 .sql-view { flex: 1; min-width: 0; }
-.sql-columns { color: #555555; margin-bottom: 8px; word-break: break-all; }
-.sql-grid-wrap { overflow: auto; border: 1px solid #dddddd; border-radius: 6px; }
+.sql-columns { color: var(--muted); margin-bottom: 8px; word-break: break-all; }
+.sql-grid-wrap { overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
 .sql-grid { border-collapse: collapse; width: 100%; }
 .sql-grid th, .sql-grid td {
-  border-bottom: 1px solid #eeeeee; padding: 6px 10px;
+  border-bottom: 1px solid var(--border); padding: 6px 10px;
   text-align: left; vertical-align: top;
   max-width: 340px; word-break: break-all; white-space: pre-wrap;
 }
-.sql-grid th { background: #f2f2f2; position: sticky; top: 0; }
-.sql-grid .null { color: #999999; font-style: italic; }
+.sql-grid th { background: var(--bg-soft); position: sticky; top: 0; }
+.sql-grid .null { color: var(--faint); font-style: italic; }
 @media (max-width: 760px) {
   .sql-main { flex-direction: column; }
   .sql-side { width: 100%; }

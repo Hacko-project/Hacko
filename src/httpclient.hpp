@@ -187,6 +187,11 @@ static bool isPrivateAddr(const sockaddr* addr) {
 
 struct Options {
   bool allowPrivate = false;
+  // Unfurl: only the standard port for the scheme (80 http, 443
+  // https), checked on the first URL and every redirect hop.
+  bool standardPortsOnly = false;
+  // Web push: https on port 443 only.
+  bool httpsPortOnly = false;
   bool verifyTls = true;
   size_t maxBodyBytes = 256 * 1024;
   int timeoutSec = 5;
@@ -459,6 +464,16 @@ static Result request(const std::string& method, const std::string& urlText,
   std::string currentMethod = method;
   std::string currentBody = body;
   for (int hop = 0; hop <= opts.maxRedirects; hop++) {
+    if (opts.httpsPortOnly && (url.scheme != "https" || url.port != 443)) {
+      result.error = "That link uses a port that is not allowed.";
+      return result;
+    }
+    if (opts.standardPortsOnly &&
+        !((url.scheme == "http" && url.port == 80) ||
+          (url.scheme == "https" && url.port == 443))) {
+      result.error = "That link uses a port that is not allowed.";
+      return result;
+    }
     requestOnce(currentMethod, url, headers, currentBody, opts, result);
     if (!result.error.empty()) return result;
     bool redirect = result.status == 301 || result.status == 302 ||

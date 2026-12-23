@@ -28,10 +28,45 @@
     'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'UTC'];
   H.LOGO_SVG = '<svg class="logo-mark empty-logo" viewBox="0 0 48 48" aria-hidden="true"><rect x="2" y="2" width="44" height="44" rx="9" fill="#111111"/><path d="M16 13v22M32 13v22" stroke="#ffffff" stroke-width="5.5" stroke-linecap="square"/><path d="M16 24h16" stroke="#555555" stroke-width="5.5" stroke-linecap="square"/></svg>';
 
+  // Escape for HTML text and for double or single quoted attributes.
   H.esc = function (text) {
-    var div = document.createElement('div');
-    div.textContent = text == null ? '' : String(text);
-    return div.innerHTML;
+    return String(text == null ? '' : text)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  };
+  // Allowlist for user supplied URLs used in href/src. Only http/https
+  // (absolute) or same-origin relative paths (for example /api/files/...)
+  // pass. javascript:, data:, protocol-relative and credential URLs do not.
+  // Returns '' (or fallback) when the URL is not allowed.
+  H.safeUrl = function (value, fallback) {
+    var raw = String(value == null ? '' : value).trim();
+    if (!raw || /[\u0000-\u0020\u007f\\]/.test(raw) || raw.indexOf('//') === 0) {
+      return fallback || '';
+    }
+    var url;
+    try { url = new URL(raw, location.origin); } catch (e) { return fallback || ''; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return fallback || '';
+    if (url.username || url.password) return fallback || '';
+    if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return url.href;
+    if (url.origin !== location.origin) return fallback || '';
+    return url.pathname + url.search + url.hash;
+  };
+  // Tell the service worker which account queued offline messages belong
+  // to, so they are never replayed under a different login. The id is not
+  // a secret; no headers or tokens are sent with it.
+  H.bindQueueAccount = function (id) {
+    try {
+      if (!('serviceWorker' in navigator) || !id) return;
+      var msg = { type: 'hacko-queue-account', accountId: String(id) };
+      if (navigator.serviceWorker.controller) {
+        navigator.serviceWorker.controller.postMessage(msg);
+      } else if (navigator.serviceWorker.ready) {
+        navigator.serviceWorker.ready.then(function (reg) {
+          var worker = reg.active || reg.waiting || reg.installing;
+          if (worker) worker.postMessage(msg);
+        }).catch(function () {});
+      }
+    } catch (e) {}
   };
   H.toast = function (message) {
     var el = document.createElement('div');
@@ -69,7 +104,8 @@
   H.presenceOf = function (user) {
     if (!user) return 'offline';
     if (user.dnd || user.presence === 'dnd') return 'dnd';
-    if (user.presence) return user.presence;
+    if (['online', 'away', 'dnd', 'offline', 'invisible']
+        .indexOf(user.presence) >= 0) return user.presence;
     return (user.bot || user.online || state.online.has(user.id)) ? 'online' : 'offline';
   };
   H.isOnline = function (user) {
@@ -83,9 +119,24 @@
     if (p === 'online') return 'Active now';
     return H.lastSeenLabel(user) || 'Away';
   };
+  H.isOwner = function () {
+    return !!(state.me && (state.me.owner || state.me.role === 'owner'));
+  };
   H.isAdmin = function () {
     return !!(state.me && (state.me.admin || state.me.role === 'admin' ||
-      state.me.role === 'owner'));
+      H.isOwner()));
+  };
+  H.isMod = function () {
+    return !!(H.isAdmin() || (state.me &&
+      (state.me.role === 'mod' || state.me.role === 'moderator')));
+  };
+  // Minimum role needed: member (everyone), mod, admin or owner.
+  H.hasRole = function (role) {
+    if (!role || role === 'member') return true;
+    if (role === 'owner') return H.isOwner();
+    if (role === 'admin') return H.isAdmin();
+    if (role === 'mod') return H.isMod();
+    return true;
   };
   H.linkList = function (links) {
     if (!links) return [];
@@ -95,7 +146,10 @@
       var text = String(l || '').trim();
       var m = text.match(/^(.*?)\s+(https?:\/\/\S+)$/);
       return m ? { label: m[1], url: m[2] } : { label: text, url: text };
-    }).filter(function (l) { return /^https?:\/\//i.test(l.url); });
+    }).map(function (l) {
+      var safe = H.safeUrl(l.url);
+      return { label: l.label === l.url ? safe : l.label, url: safe };
+    }).filter(function (l) { return !!l.url; });
   };
   H.mentionsMe = function (text) {
     return !!(state.me && String(text || '').toLowerCase().includes('@' + state.me.username));
@@ -123,7 +177,7 @@
   };
   H.applyState = function (data) {
     if (!data) return;
-    if (data.me) state.me = data.me;
+    if (data.me) { state.me = data.me; H.bindQueueAccount(data.me.id); }
     if (data.users) state.users = data.users;
     if (data.channels) state.channels = data.channels.map(H.normalizeChannel);
     if (data.dmUnread) state.dmUnread = data.dmUnread;

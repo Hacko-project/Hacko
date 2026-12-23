@@ -112,7 +112,7 @@ async function main() {
     check('seed channels exist', alice.data.channels.some(c => c.name === 'general'));
     const aliceCookie = cookieFrom(alice);
 
-    const bob = await call('POST', '/api/signup', null, { username: 'bob', password: 'bobpass', displayName: 'Bob' });
+    const bob = await call('POST', '/api/signup', null, { username: 'bob', password: 'bobpass123', displayName: 'Bob' });
     check('bob signs up', bob.status === 201);
     const bobCookie = cookieFrom(bob);
 
@@ -396,7 +396,8 @@ async function main() {
 
     const profile2 = await call('PATCH', '/api/profile', bobCookie, {
       email: 'bob@example.com', pronouns: 'he/him',
-      links: ['https://example.com/bob'], presence: 'away'
+      links: ['https://example.com/bob'], presence: 'away',
+      password: 'bobpass123'
     });
     check('profile email pronouns links presence', profile2.status === 200 &&
       profile2.data.me.email === 'bob@example.com' &&
@@ -606,18 +607,18 @@ async function main() {
       exported.data.messages.length > 0);
 
     // TOTP for bob.
-    const totpSetup = await call('POST', '/api/totp/setup', bobCookie, {});
+    const totpSetup = await call('POST', '/api/totp/setup', bobCookie, { password: 'bobpass123' });
     check('totp setup', totpSetup.status === 200 &&
       !!totpSetup.data.secret && !!totpSetup.data.otpauthUrl);
     const totpVerify = await call('POST', '/api/totp/verify', bobCookie,
       { code: totpNow(totpSetup.data.secret) });
     check('totp verify', totpVerify.status === 200);
     const loginNoTotp = await call('POST', '/api/login', null,
-      { username: 'bob', password: 'bobpass' });
+      { username: 'bob', password: 'bobpass123' });
     check('login needs totp', loginNoTotp.status === 401 &&
       loginNoTotp.data.totpRequired === true);
     const loginTotp = await call('POST', '/api/login', null, {
-      username: 'bob', password: 'bobpass',
+      username: 'bob', password: 'bobpass123',
       totp: totpNow(totpSetup.data.secret)
     });
     check('login with totp', loginTotp.status === 200);
@@ -1270,7 +1271,7 @@ async function main() {
           'X-CSRF-Token': capCsrf
         },
         body: JSON.stringify(
-          { username: 'capuser', password: 'cappass' })
+          { username: 'capuser', password: 'cappass123' })
       });
       const capData = await capSignup.json();
       const capCookie = (capSignup.headers.getSetCookie() || [])

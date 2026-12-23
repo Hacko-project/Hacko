@@ -343,39 +343,46 @@
       }
       if (cfg.filter) items = items.filter(cfg.filter);
       if (cfg.sort) items = items.slice().sort(cfg.sort);
+      // cfg.canWrite may be a boolean or a function checked each draw.
+      var canWrite = cfg.canWrite === undefined ? true
+        : typeof cfg.canWrite === 'function' ? !!cfg.canWrite()
+        : !!cfg.canWrite;
       var formFields = (cfg.fields || []).map(function (f) {
         return fieldHtml(prefix, f, (cfg.defaults || {})[f.k]);
       }).join('');
+      var formHtml = (cfg.noForm || !canWrite) ? '' :
+        '<div class="panel-section"><div class="field-label" id="' + prefix +
+        'form-title">' + esc(cfg.createLabel || 'Add') + '</div>' +
+        (roomMode === 'pick'
+          ? '<label>Channel <select id="' + prefix + 'room">' +
+            channelOptions(state.roomKind === 'channel' ? state.room : '') +
+            '</select></label>'
+          : '') +
+        '<div class="mem-form-grid">' + formFields + '</div>' +
+        '<div class="mem-actions">' +
+        btn(cfg.createLabel || 'Add', 'id="' + prefix + 'save"', true) +
+        btn('Clear', 'id="' + prefix + 'clear" style="display:none"') +
+        '</div></div>';
       box.innerHTML =
         (cfg.heading ? '<div class="field-label">' + esc(cfg.heading) + '</div>' : '') +
         (cfg.note ? note(cfg.note) : '') +
         (roomMode === 'current' ? note('Room: ' + roomLabel()) : '') +
+        formHtml +
         '<div>' + (items.length ? items.map(function (item) {
           var acts = '';
           (cfg.actions || []).forEach(function (a, i) {
             acts += btn(a.label, 'data-mem-act="' + i + '" data-mem-id="' +
               esc(item.id) + '"');
           });
-          if (!cfg.noEdit) acts += btn('Edit', 'data-mem-edit="' + esc(item.id) + '"');
-          if (!cfg.noDelete) {
+          if (canWrite && !cfg.noEdit) {
+            acts += btn('Edit', 'data-mem-edit="' + esc(item.id) + '"');
+          }
+          if (canWrite && !cfg.noDelete) {
             acts += btn(cfg.deleteLabel || 'Delete',
               'data-mem-del="' + esc(item.id) + '"');
           }
           return row(titleFor(item), subFor(item), acts);
-        }).join('') : empty(cfg.emptyText || 'Nothing here yet.')) + '</div>' +
-        (cfg.noForm ? '' :
-          '<div class="panel-section"><div class="field-label" id="' + prefix +
-          'form-title">' + esc(cfg.createLabel || 'Add') + '</div>' +
-          (roomMode === 'pick'
-            ? '<label>Channel <select id="' + prefix + 'room">' +
-              channelOptions(state.roomKind === 'channel' ? state.room : '') +
-              '</select></label>'
-            : '') +
-          '<div class="mem-form-grid">' + formFields + '</div>' +
-          '<div class="mem-actions">' +
-          btn(cfg.createLabel || 'Add', 'id="' + prefix + 'save"', true) +
-          btn('Clear', 'id="' + prefix + 'clear" style="display:none"') +
-          '</div></div>');
+        }).join('') : empty(cfg.emptyText || 'Nothing here yet.')) + '</div>';
       box.querySelectorAll('[data-mem-del]').forEach(function (b) {
         b.onclick = async function () {
           try { await deleteExtra(b.dataset.memDel); H.toast('Deleted'); draw(); }
@@ -544,6 +551,7 @@
     ]);
   }
   async function signOutAll() {
+    if (H.clearLocalAccountData) H.clearLocalAccountData();
     await apiTry([
       ['/api/auth/signout-all', { method: 'POST', body: {} }],
       ['/api/auth/accounts/signout-all', { method: 'POST', body: {} }],
@@ -553,6 +561,7 @@
   }
   async function addAnotherAccount() {
     // Log out of the current session only. Remembered cookies stay.
+    if (H.clearLocalAccountData) H.clearLocalAccountData();
     try { await H.api('/api/logout', { method: 'POST', body: { keepRemembered: true } }); }
     catch (e) {}
     location.reload();
@@ -865,6 +874,9 @@
         '<div id="mem-passkeys"><p class="panel-note">Loading...</p></div>' +
         '<label>Name for a new passkey <input id="mem-passkey-name" ' +
         'maxlength="60" value="' + esc(deviceName) + '"></label>' +
+        '<label>Your password <input id="mem-passkey-password" ' +
+        'type="password" autocomplete="current-password"></label>' +
+        note('Password is needed to add or delete a passkey.') +
         '<div class="mem-actions">' +
         btn('Add a passkey', 'id="mem-passkey-add"', true) + '</div>';
       async function draw() {
@@ -886,14 +898,16 @@
           list.querySelectorAll('[data-mem-passkey-del]').forEach(function (b) {
             b.onclick = async function () {
               if (!window.confirm('Delete this passkey?')) return;
+              var pw = box.querySelector('#mem-passkey-password').value;
+              if (!pw) { H.toast('Enter your password first.'); return; }
               try {
                 await apiTry([
                   ['/api/auth/passkeys/' + encodeURIComponent(b.dataset.memPasskeyDel),
-                    { method: 'DELETE' }],
+                    { method: 'DELETE', body: { password: pw } }],
                   ['/api/auth/passkeys/delete', { method: 'POST',
-                    body: { id: b.dataset.memPasskeyDel } }],
+                    body: { id: b.dataset.memPasskeyDel, password: pw } }],
                   ['/api/passkeys/' + encodeURIComponent(b.dataset.memPasskeyDel),
-                    { method: 'DELETE' }]
+                    { method: 'DELETE', body: { password: pw } }]
                 ]);
                 H.toast('Passkey deleted');
                 draw();
@@ -910,11 +924,13 @@
           return;
         }
         var name = box.querySelector('#mem-passkey-name').value.trim() || deviceName;
+        var pw = box.querySelector('#mem-passkey-password').value;
+        if (!pw) { H.toast('Enter your password first.'); return; }
         try {
           var options = await apiTry([
-            ['/api/auth/passkeys/register/options', { method: 'POST', body: { name: name } }],
-            ['/api/auth/passkey/register/options', { method: 'POST', body: { name: name } }],
-            ['/api/passkeys/register/options', { method: 'POST', body: { name: name } }]
+            ['/api/auth/passkeys/register/options', { method: 'POST', body: { name: name, password: pw } }],
+            ['/api/auth/passkey/register/options', { method: 'POST', body: { name: name, password: pw } }],
+            ['/api/passkeys/register/options', { method: 'POST', body: { name: name, password: pw } }]
           ]);
           var cred = await navigator.credentials.create({
             publicKey: prepCreateOptions(options)
@@ -949,6 +965,7 @@
     ]);
   }
   async function consumeMagic(token) {
+    delete H.pendingMagic;
     var body = { token: token, magic: token, remember: rememberPref,
       deviceId: deviceId, deviceName: deviceName };
     var data = await apiTry([
@@ -2715,7 +2732,8 @@
         box.innerHTML = note('Admin tools need an admin account.') +
           '<div id="mem-admin-policy-view"></div>';
         extrasBlock(box.querySelector('#mem-admin-policy-view'), {
-          kind: 'auth_policy', heading: 'Sign in policy', noForm: true
+          kind: 'auth_policy', heading: 'Sign in policy', noForm: true,
+          canWrite: false
         });
         return;
       }
@@ -3362,7 +3380,8 @@
       box.querySelector('#mem-pwa-replay').onclick = function () {
         if (navigator.serviceWorker && navigator.serviceWorker.controller) {
           navigator.serviceWorker.controller.postMessage(
-            { type: 'hacko-replay-queue' });
+            { type: 'hacko-replay-queue',
+              csrfToken: H.csrfToken ? H.csrfToken() : '' });
           H.toast('Sending queued messages');
           setTimeout(showQueue, 1500);
         } else H.toast('Offline queue is not ready yet.');
@@ -3497,6 +3516,10 @@
   }
   function openImportExport() {
     openMem('Import and export', function (box) {
+      if (!H.isAdmin()) {
+        box.innerHTML = note('Import and export needs an admin account.');
+        return;
+      }
       box.innerHTML = note('Bring a Slack export in, or take this workspace out.') +
         '<div class="panel-section"><div class="field-label">Import from Slack</div>' +
         '<label>Slack export zip <input type="file" id="mem-import-file" accept=".zip"></label>' +
@@ -3588,6 +3611,7 @@
       function drawHistory() {
         extrasBlock(box.querySelector('#mem-import-history'), {
           kind: 'import_record', heading: 'Past imports',
+          canWrite: function () { return H.isAdmin(); },
           fields: [
             { k: 'name', label: 'Name', req: true },
             { k: 'users', label: 'People', type: 'number' },
@@ -3601,8 +3625,10 @@
   }
 
   // ---- Hub ----
-  function tool(group, label, desc, fn) {
-    return { group: group, label: label, desc: desc, fn: fn };
+  // role is the minimum role that sees the card: member, mod, admin, owner.
+  function tool(group, label, desc, fn, role) {
+    return { group: group, label: label, desc: desc, fn: fn,
+      role: role || 'member' };
   }
   function genericTool(title, cfg) {
     return function () {
@@ -3610,58 +3636,42 @@
     };
   }
   var TOOLS = [
-    tool('Accounts', 'Accounts', 'Switch, add or forget accounts', openAccounts),
+    tool('Accounts', 'Accounts', 'Switch accounts, remember me settings', openAccounts),
     tool('Accounts', 'Trusted devices', 'Devices signed in to you', openDevices),
     tool('Accounts', 'Passkeys', 'Face, fingerprint or PIN login', openPasskeys),
     tool('Accounts', 'Magic links', 'Email login links', openMagic),
     tool('Accounts', 'Approve a login', 'Approve a code from another device',
       function () { openQrApprove(''); }),
     tool('Accounts', 'Servers', 'Other Hacko servers you use', openServers),
-    tool('Accounts', 'Account memory', 'Remember me settings', openAccounts),
 
     tool('Connect', 'Connect directory', 'External people and shared invites',
       openConnect),
-    tool('Connect', 'Shared invites', 'Invite another workspace', openConnect),
 
-    tool('Recap and search', 'Recap', 'What you missed, with sources', openRecap),
-    tool('Recap and search', 'Daily recap', 'A recap each day', openRecap),
+    tool('Recap and search', 'Recap', 'What you missed, daily recap settings', openRecap),
     tool('Recap and search', 'Search answers', 'Ask, with citations', openAnswer),
     tool('Recap and search', 'Writing help', 'Tidy a draft', openWriteHelp),
     tool('Recap and search', 'Translate', 'Translate a draft', openTranslate),
     tool('Recap and search', 'Search', 'Tabs, operators and sort', openSearchV2),
 
-    tool('Work', 'Workflows', 'Build, run and trigger', openWorkflowsV2),
-    tool('Work', 'Workflow history', 'Past runs', openWorkflowsV2),
+    tool('Work', 'Workflows', 'Build, run, trigger and past runs', openWorkflowsV2),
     tool('Work', 'Canvas', 'Comments, versions, share, embeds', openCanvasV2),
     tool('Work', 'Lists', 'Fields, views and automations', openListsV2),
     tool('Work', 'Clips', 'Transcripts, captions, playlists', openClipsV2),
     tool('Work', 'Huddles', 'Thread, recording and settings', openHuddlesV2),
 
-    tool('You', 'Notifications', 'Inbox, keywords, focus, badge',
+    tool('You', 'Notifications', 'Inbox, keywords, focus time, badge',
       openNotifications),
-    tool('You', 'Focus time', 'Quiet hours and do not disturb', openNotifications),
-    tool('You', 'Profile photo and cover', 'Crop and save photos',
-      openProfileMedia),
-    tool('You', 'Working hours', 'When you work', openProfileMedia),
-    tool('You', 'Calendar busy', 'Busy times and status', openProfileMedia),
-    tool('You', 'Name pronunciation', 'Record how to say your name',
-      openProfileMedia),
+    tool('You', 'Profile photo and cover',
+      'Photos, working hours, busy times, pronunciation', openProfileMedia),
     tool('You', 'Accessibility', 'Keyboard, captions, alt text',
       openAccessibility),
     tool('You', 'Install and push', 'App install, push, offline queue', openPwa),
 
-    tool('Apps', 'Apps', 'Install, slash commands, buttons', openAppsV2),
-    tool('Apps', 'App shortcuts', 'Shortcuts for apps', openAppsV2),
-    tool('Apps', 'App home', 'Home tabs for apps', openAppsV2),
+    tool('Apps', 'Apps', 'Install, shortcuts, home tabs, buttons', openAppsV2),
 
-    tool('Admin', 'Admin', 'Analytics, bulk, policy, audit', openAdminV2),
-    tool('Admin', 'Analytics export', 'Download analytics CSV', openAdminV2),
-    tool('Admin', 'Bulk actions', 'Act on many people or channels', openAdminV2),
-    tool('Admin', 'Retention and files', 'Retention, files, domains', openAdminV2),
-    tool('Admin', 'Sign in policy', '2FA, sessions, password expiry', openAdminV2),
-    tool('Admin', 'Audit stream', 'Audit events and destinations', openAdminV2),
+    tool('Admin', 'Admin', 'Analytics, bulk, retention, policy, audit', openAdminV2, 'admin'),
     tool('Admin', 'Import and export', 'Slack zip in, workspace out',
-      openImportExport)
+      openImportExport, 'admin')
   ];
   // One entry per remaining extras kind, so every kind is reachable and
   // does a real save and load.
@@ -3722,9 +3732,11 @@
   };
   KIND_TOOLS.forEach(function (entry) {
     var kind = entry[0];
+    var role = entry[2] === 'Admin' ? 'admin' : 'member';
     TOOLS.push(tool(entry[2], entry[1], 'Saved ' + entry[1].toLowerCase(),
       genericTool(entry[1], {
         kind: kind,
+        canWrite: function () { return H.hasRole(role); },
         roomMode: CHANNEL_KINDS[kind] ? 'current' : 'none',
         note: CHANNEL_KINDS[kind] ? 'For ' + 'the current room.' : '',
         fields: [
@@ -3734,17 +3746,18 @@
           { k: 'enabled', label: 'On', type: 'check' }
         ],
         defaults: { enabled: true }
-      })));
+      }), role));
   });
 
   function openHub() {
+    var visible = TOOLS.filter(function (t) { return H.hasRole(t.role); });
     var groups = [];
-    TOOLS.forEach(function (t) {
+    visible.forEach(function (t) {
       if (groups.indexOf(t.group) < 0) groups.push(t.group);
     });
     var activeGroup = '';
     var body = H.openPanel('Memory and more',
-      note(TOOLS.length + ' tools. Search or pick a group.') +
+      note('Search or pick a group.') +
       '<input class="mem-hub-search" id="mem-hub-q" type="search" ' +
       'placeholder="Search tools" aria-label="Search tools">' +
       '<div class="mem-chips"><button type="button" class="mem-chip active" ' +
@@ -3755,7 +3768,7 @@
       }).join('') + '</div><div id="mem-hub-list"></div>');
     function draw() {
       var q = body.querySelector('#mem-hub-q').value.trim().toLowerCase();
-      var shown = TOOLS.filter(function (t) {
+      var shown = visible.filter(function (t) {
         return (!activeGroup || t.group === activeGroup) &&
           (!q || (t.label + ' ' + t.desc + ' ' + t.group).toLowerCase()
             .indexOf(q) >= 0);
@@ -3775,7 +3788,7 @@
         html || empty('No tools match.');
       body.querySelectorAll('[data-mem-tool]').forEach(function (b) {
         b.onclick = function () {
-          var t = TOOLS.find(function (x) { return x.label === b.dataset.memTool; });
+          var t = visible.find(function (x) { return x.label === b.dataset.memTool; });
           if (t) t.fn();
         };
       });
@@ -3992,7 +4005,8 @@
       announce('Back online');
       if (navigator.serviceWorker.controller) {
         navigator.serviceWorker.controller.postMessage(
-          { type: 'hacko-replay-queue' });
+          { type: 'hacko-replay-queue',
+            csrfToken: H.csrfToken ? H.csrfToken() : '' });
       }
     });
     window.addEventListener('offline', function () {
@@ -4054,7 +4068,9 @@
     wireKeyboard();
     registerServiceWorker();
     var params = new URLSearchParams(location.search);
-    var magic = params.get('magic') || params.get('magic_token');
+    // api.js already stripped ?magic= from the URL; read it from memory.
+    var magic = H.pendingMagic || params.get('magic') || params.get('magic_token');
+    delete H.pendingMagic;
     if (magic) {
       var noteEl = $('auth-alt-note');
       if (noteEl) noteEl.textContent = 'Logging in with your magic link...';

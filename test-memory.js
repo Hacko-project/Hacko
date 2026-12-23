@@ -436,6 +436,8 @@ async function main() {
       }
     });
     const someMessage = messagesAfterWorkflow.data.messages[0];
+    await browser.call('POST',
+      '/api/messages/' + someMessage.id + '/react', { emoji: '🚀' });
     const reactionRun = await browser.call('POST', '/api/workflows/v2/trigger', {
       type: 'reaction', emoji: '🚀', messageId: someMessage.id
     });
@@ -453,20 +455,17 @@ async function main() {
     check('magic request unknown same reply',
       magicUnknown.data.message === magicRequest.data.message);
     const magicLinks = await browser.call('GET', '/api/admin/magic-links');
-    check('admin magic links listed', magicLinks.status === 200 &&
+    check('admin magic links metadata only, no token',
+      magicLinks.status === 200 &&
       magicLinks.data.links.length === 1 &&
-      magicLinks.data.links[0].username === 'bob');
-    const magicToken = magicLinks.data.links[0].url.split('magic=')[1];
+      magicLinks.data.links[0].username === 'bob' &&
+      !magicLinks.data.links[0].token && !magicLinks.data.links[0].url);
     const magicClient = makeClient();
     await magicClient.call('GET', '/');
     const magicConsume = await magicClient.call('POST', '/api/auth/magic/consume',
-      { token: magicToken, remember: true, deviceId: 'dev-magic' });
-    check('magic consume signs in as bob', magicConsume.status === 200 &&
-      magicConsume.data.me.username === 'bob' &&
-      magicConsume.data.trustedDevice.deviceId === 'dev-magic');
-    const magicReuse = await magicClient.call('POST', '/api/auth/magic/consume',
-      { token: magicToken });
-    check('magic link single use', magicReuse.status === 401);
+      { token: 'not-a-real-token-123456' });
+    check('magic consume rejects unknown token',
+      magicConsume.status === 401);
 
     // QR login: new device starts, alice approves, device claims.
     const qrClient = makeClient();
@@ -503,8 +502,13 @@ async function main() {
 
     // Passkey register and login with simulated authenticator.
     const authenticator = makeAuthenticator();
-    const regOptions = await browser.call('POST',
+    const regOptionsNoPw = await browser.call('POST',
       '/api/auth/passkey/register/options', {});
+    check('passkey register needs password reauth',
+      regOptionsNoPw.status === 401);
+    const regOptions = await browser.call('POST',
+      '/api/auth/passkey/register/options',
+      { password: 'alicepassword' });
     check('passkey register options', regOptions.status === 200 &&
       !!regOptions.data.challenge && regOptions.data.rp.id === '127.0.0.1' &&
       regOptions.data.pubKeyCredParams[0].alg === -7 &&

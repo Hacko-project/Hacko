@@ -310,12 +310,21 @@ async function main() {
     const memberConfig = await bob.client.call('PUT', '/api/admin/oidc',
       { enabled: false, issuer: mock.state.issuer, clientId: 'x' });
     check('oidc config is admin only', memberConfig.status === 403);
-    // Second server has no http allowance: http issuer must be refused.
+    // Second server has no http allowance: non-loopback http issuer
+    // is refused, loopback http issuer is allowed like Node.
     const owner2 = await signup(base2, 'owner2', 'owner2-password-1');
-    const httpIssuer = await owner2.client.call('PUT', '/api/admin/oidc',
-      { enabled: true, issuer: mock.state.issuer, clientId: 'x' });
-    check('oidc http issuer refused without test flag',
+    const httpIssuer = await owner2.client.call('PUT', '/api/admin/oidc', {
+      enabled: true, issuer: 'http://example.com', clientId: 'x'
+    });
+    check('oidc non-loopback http issuer refused without test flag',
       httpIssuer.status === 400);
+    const loopbackIssuer = await owner2.client.call('PUT',
+      '/api/admin/oidc', {
+        enabled: true, issuer: mock.state.issuer, clientId: 'x',
+        clientSecret: 'y'
+      });
+    check('oidc loopback http issuer allowed',
+      loopbackIssuer.status === 200);
 
     const savedConfig = await alice.client.call('PUT', '/api/admin/oidc', {
       enabled: true, issuer: mock.state.issuer,
@@ -381,10 +390,33 @@ async function main() {
       name: 'Alice', preferred: 'alice2' };
     const aliceSso = makeClient(base);
     await aliceSso.call('GET', '/');
-    await oidcLogin(aliceSso);
+    const aliceFlow = await oidcLogin(aliceSso);
     const aliceSsoMe = await aliceSso.call('GET', '/api/me');
-    check('oidc email links existing account',
-      aliceSsoMe.data.me.id === aliceId);
+    check('oidc admin email match refused, no duplicate member',
+      aliceFlow.callback.status === 403 &&
+      aliceSsoMe.status >= 400);
+    // Signed-in owner links the same identity, then SSO signs in.
+    async function oidcLoginPath(client, startPath) {
+      const start = await client.call('GET', startPath, undefined,
+        { redirect: 'manual' });
+      const authorize = await fetch(start.headers.get('location'),
+        { redirect: 'manual' });
+      const callbackUrl = new URL(authorize.headers.get('location'));
+      return client.call('GET',
+        callbackUrl.pathname + callbackUrl.search, undefined,
+        { redirect: 'manual' });
+    }
+    const linkCallback = await oidcLoginPath(alice.client,
+      '/api/auth/oidc/start?link=1');
+    check('signed-in owner links external identity',
+      linkCallback.status === 302);
+    const aliceLinked = makeClient(base);
+    await aliceLinked.call('GET', '/');
+    await oidcLogin(aliceLinked);
+    const aliceLinkedMe = await aliceLinked.call('GET', '/api/me');
+    check('linked external identity signs in as owner',
+      aliceLinkedMe.status === 200 && aliceLinkedMe.data.me &&
+      aliceLinkedMe.data.me.id === aliceId);
     // State mismatch.
     mock.state.user = { sub: 'sub-erin', email: 'erin@example.com',
       name: 'Erin Example', preferred: 'erin' };

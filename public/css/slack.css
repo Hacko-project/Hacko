@@ -38,7 +38,7 @@
 .sx-bar-row { display: flex; align-items: center; gap: 10px; font-size: 13px; margin: 6px 0; }
 .sx-bar-row .sx-bar-label { width: 110px; flex-shrink: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sx-bar { flex: 1; height: 12px; background: var(--bg-hover); border-radius: 3px; overflow: hidden; }
-.sx-bar div { height: 100%; background: #666666; }
+.sx-bar div { height: 100%; background: var(--muted); }
 .sx-stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; margin-bottom: 12px; }
 .sx-stat { border: 1px solid var(--border); border-radius: 7px; padding: 10px; }
 .sx-stat b { display: block; font-size: 20px; }
@@ -52,7 +52,7 @@
 .sx-ac button:hover, .sx-ac button.active { background: var(--bg-hover); }
 .sx-ac .sx-ac-sub { color: var(--muted); font-size: 12px; }
 .composer-box { position: relative; }
-.sx-spoiler { background: #333333; color: #333333; border-radius: 3px; padding: 0 4px; cursor: pointer; }
+.sx-spoiler { background: var(--text); color: var(--text); border-radius: 3px; padding: 0 4px; cursor: pointer; }
 .sx-spoiler.shown { background: var(--bg-hover); color: inherit; cursor: text; }
 .sx-collapsed { max-height: 150px; overflow: hidden; position: relative; }
 .sx-show-more { background: transparent; border: none; color: var(--muted); font-size: 12px; font-weight: bold; padding: 3px 0; }
@@ -60,8 +60,8 @@
 .sx-check-item { display: flex; gap: 7px; align-items: flex-start; }
 .sx-check-item input { margin-top: 3px; }
 .sx-check-item.done span { text-decoration: line-through; color: var(--muted); }
-.sx-clip-media { width: 100%; max-width: 420px; display: block; margin-top: 6px; border-radius: 6px; background: #111111; }
-.sx-huddle-tile { width: 100%; max-width: 420px; aspect-ratio: 16 / 9; background: #111111; border-radius: 7px; display: block; margin-top: 10px; }
+.sx-clip-media { width: 100%; max-width: 420px; display: block; margin-top: 6px; border-radius: 6px; background: var(--rail); }
+.sx-huddle-tile { width: 100%; max-width: 420px; aspect-ratio: 16 / 9; background: var(--rail); border-radius: 7px; display: block; margin-top: 10px; }
 .sx-drag-row { cursor: grab; }
 .sx-drag-row.drag-over { outline: 2px dashed var(--border-strong); }
 body.sx-reduce-motion *, body.sx-reduce-motion *::before, body.sx-reduce-motion *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
@@ -72,7 +72,7 @@ body.sx-small-text .msg-text { font-size: 13px; }
 .sx-thread-also { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); margin-left: 8px; }
 @media (max-width: 620px) {
   .sx-form-grid { grid-template-columns: 1fr; }
-  .sx-grid { grid-template-columns: 1fr 1fr; }
+  .sx-grid { grid-template-columns: 1fr; }
 }
 .auth-card .btn-secondary { width: 100%; padding: 13px; margin-top: 10px; font-size: 16px; }
 .sx-section-head { list-style: none; }
@@ -82,8 +82,10 @@ body.sx-small-text .msg-text { font-size: 13px; }
 .sx-section-head.drag-over, .room-item.drag-over { outline: 2px dashed var(--border-strong); outline-offset: -2px; }
 .room-item[draggable="true"] { cursor: grab; }
 .room-item.dragging { opacity: 0.5; }
-.call-tile.speaking { outline: 3px solid #ffffff; outline-offset: -3px; }
-.sx-speaking-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #888888; margin-right: 7px; flex-shrink: 0; }
-.sx-speaking .sx-speaking-dot { background: #ffffff; box-shadow: 0 0 0 2px #555555; }
+.call-tile.speaking { outline: 3px solid var(--accent); outline-offset: -3px; }
+.sx-speaking-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--faint); margin-right: 7px; flex-shrink: 0; }
+.sx-speaking .sx-speaking-dot { background: var(--accent); box-shadow: 0 0 0 2px var(--border-strong); }
 .sx-huddle-chat { max-height: 220px; overflow-y: auto; }
 .sx-check-item input:disabled { opacity: 0.5; }
+.sx-section-title { font-size: 15px; margin: 4px 0 6px; }
+.sx-readonly-note { border: 1px solid var(--border-strong); background: var(--bg-soft); border-radius: 6px; padding: 9px 11px; }

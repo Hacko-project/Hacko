@@ -229,6 +229,7 @@ static bool isModOrAbove(const User& u) {
 static bool isAdminOrAbove(const User& u) {
   return u.role == "owner" || u.role == "admin" || u.admin;
 }
+static bool isOwner(const User& u) { return u.role == "owner"; }
 
 static Json strListJson(const std::vector<std::string>& list) {
   Json out = Json::array();
@@ -1182,12 +1183,16 @@ static bool saveDbLocked() {
   for (auto& f : g_db.threadFollows)
     run("INSERT OR IGNORE INTO thread_follows VALUES(?1,?2)",
         [&](Stmt& st) { st.bind(1, f.userId); st.bind(2, f.messageId); });
-  for (auto& i : g_db.invites)
+  for (auto& i : g_db.invites) {
+    // Workspace invites have no channel; the invites table requires
+    // one (FK), so they persist as synthetic extras below instead.
+    if (i.channelId.empty()) continue;
     run("INSERT INTO invites VALUES(?1,?2,?3,?4,?5,?6,?7)", [&](Stmt& st) {
       st.bind(1, i.code); st.bind(2, i.channelId); st.bind(3, i.createdBy);
       st.bind(4, i.maxUses); st.bind(5, i.uses); st.bind(6, i.expiresAt);
       st.bind(7, i.created);
     });
+  }
   run("INSERT INTO workspace VALUES(1,?1,?2,?3)", [&](Stmt& st) {
     st.bind(1, g_db.workspaceName); st.bind(2, g_db.workspaceIcon);
     st.bind(3, g_db.workspaceWelcome);
@@ -1253,6 +1258,26 @@ static bool saveDbLocked() {
           st.bind(6, encryptField(e.dataJson));
           st.bind(7, e.created); st.bind(8, e.updated);
         });
+  for (auto& i : g_db.invites) {
+    if (!i.channelId.empty()) continue;
+    Json data = Json::object();
+    data.set("code", Json::string(i.code));
+    data.set("maxUses", Json::number(static_cast<double>(i.maxUses)));
+    data.set("uses", Json::number(static_cast<double>(i.uses)));
+    data.set("expiresAt", Json::number(static_cast<double>(i.expiresAt)));
+    std::string dataJson = jsonStringify(data);
+    run("INSERT INTO extras VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        [&](Stmt& st) {
+          st.bind(1, "wsinvite:" + i.code);
+          st.bind(2, "workspace_invite");
+          st.bind(3, i.createdBy);
+          st.bind(4, "");
+          st.bind(5, i.code);
+          st.bind(6, encryptField(dataJson));
+          st.bind(7, i.created);
+          st.bind(8, i.created);
+        });
+  }
   if (!ok) {
     sqlExec("ROLLBACK");
     std::cerr << "[hacko] could not save database\n";
@@ -1625,8 +1650,57 @@ static bool loadFromSql() {
       e.room = ex.text(3); e.targetId = ex.text(4);
       dec(ex.text(5), e.dataJson);
       e.created = ex.integer(6); e.updated = ex.integer(7);
+      if (e.kind == "workspace_invite") {
+        Json data;
+        JsonParser parser(e.dataJson);
+        if (parser.parse(data) && data.type == Json::Obj) {
+          Invite invite;
+          invite.code = data.getStr("code", e.targetId);
+          invite.channelId = "";
+          invite.createdBy = e.ownerId;
+          invite.maxUses = data.getInt("maxUses");
+          invite.uses = data.getInt("uses");
+          invite.expiresAt = data.getInt("expiresAt");
+          invite.created = e.created;
+          if (!invite.code.empty()) g_db.invites.push_back(invite);
+        }
+        continue;
+      }
       if (!e.id.empty() && !e.kind.empty()) g_db.extras.push_back(e);
     }
+  }
+  // Node-created databases store the first user as admin plus an
+  // owner_id kv extra. Promote that user (or the first admin, or the
+  // first real user) to owner so owner-only routes work after a
+  // backend switch.
+  {
+    bool anyOwner = false;
+    for (auto& u : g_db.users)
+      if (!u.bot && u.role == "owner") anyOwner = true;
+    if (!anyOwner) {
+      std::string storedOwnerId;
+      for (auto& e : g_db.extras) {
+        if (e.id == "owner_id" && e.kind == "__kv") {
+          Json parsed;
+          JsonParser parser(e.dataJson);
+          if (parser.parse(parsed) && parsed.type == Json::Str)
+            storedOwnerId = parsed.str;
+        }
+      }
+      User* promote = nullptr;
+      for (auto& u : g_db.users)
+        if (!u.bot && u.id == storedOwnerId) promote = &u;
+      if (!promote)
+        for (auto& u : g_db.users)
+          if (!u.bot && (u.admin || u.role == "admin")) {
+            promote = &u; break;
+          }
+      if (!promote)
+        for (auto& u : g_db.users)
+          if (!u.bot) { promote = &u; break; }
+      if (promote) promote->role = "owner";
+    }
+    for (auto& u : g_db.users) syncAdminFlag(u);
   }
   return ok && !g_db.users.empty();
 }

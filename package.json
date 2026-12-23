@@ -18,7 +18,8 @@
     "test:mysql": "node test-mysql.js",
     "test:mysql-node": "node test-mysql-node.js",
     "test:sql": "node test-sql.js",
-    "test:password-reset": "node test-password-reset.js"
+    "test:password-reset": "node test-password-reset.js",
+    "test:security": "node test-security.js"
   },
   "version": "0.3.0"
 }

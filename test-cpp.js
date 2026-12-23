@@ -437,9 +437,16 @@ async function main() {
     const badInvite = await alice.call('POST', '/api/channels/' + privRoom + '/invite',
       { userId: 'u_nope' });
     check('invite of unknown user rejected', badInvite.status === 400);
-    const invited = await bob.call('POST', '/api/channels/' + privRoom + '/invite',
-      { userId: (await carol.call('GET', '/api/me')).data.me.id });
-    check('member can invite to private channel', invited.status === 200);
+    const carolIdForInvite = (await carol.call('GET', '/api/me')).data.me.id;
+    const memberInvite = await bob.call('POST',
+      '/api/channels/' + privRoom + '/invite',
+      { userId: carolIdForInvite });
+    check('plain member cannot invite to private channel',
+      memberInvite.status === 403);
+    const invited = await alice.call('POST', '/api/channels/' + privRoom + '/invite',
+      { userId: carolIdForInvite });
+    check('channel creator can invite to private channel',
+      invited.status === 200);
     const carolPrivRead2 = await carol.call('GET',
       '/api/messages?room=' + encodeURIComponent(privRoom));
     check('invited user can now read private channel', carolPrivRead2.status === 200);
@@ -615,7 +622,9 @@ async function main() {
       hookCreated.data.webhook.token.length >= 32);
     const webhookId = hookCreated.data.webhook.id;
     const webhookToken = hookCreated.data.webhook.token;
-    const hookList = await bob.call('GET', '/api/channels/' + room + '/webhooks');
+    const bobHookList = await bob.call('GET', '/api/channels/' + room + '/webhooks');
+    check('webhook list creator/mod/admin only', bobHookList.status === 403);
+    const hookList = await alice.call('GET', '/api/channels/' + room + '/webhooks');
     check('webhook list hides token and hash', hookList.status === 200 &&
       hookList.data.webhooks.length === 1 &&
       !('token' in hookList.data.webhooks[0]) &&
@@ -849,7 +858,7 @@ async function main() {
     check('login with new password', carolNewLogin.status === 200);
 
     // TOTP.
-    const totpSetup = await bob.call('POST', '/api/totp/setup', {});
+    const totpSetup = await bob.call('POST', '/api/totp/setup', { password: 'bobpassword' });
     check('totp setup returns secret and otpauth', totpSetup.status === 200 &&
       totpSetup.data.secret.length >= 16 &&
       totpSetup.data.otpauth.startsWith('otpauth://totp/'));
@@ -1001,8 +1010,13 @@ async function main() {
     await alice.call('POST', '/api/admin/ban', { userId: erinId, banned: true });
     const bannedPost = await erin.client.call('POST', '/api/messages',
       { room: 'c_general', text: 'banned post' });
-    check('ban blocks posting', bannedPost.status === 403);
+    check('ban blocks posting', bannedPost.status === 403 || bannedPost.status === 401);
     await alice.call('POST', '/api/admin/ban', { userId: erinId, banned: false });
+    // Ban revoked erin's session; she signs in again after unban.
+    erin.client = makeClient();
+    await erin.client.call('GET', '/');
+    await erin.client.call('POST', '/api/login',
+      { username: 'erin', password: 'erinpassword' });
     const roleSet = await alice.call('POST', '/api/admin/role',
       { userId: erinId, role: 'mod' });
     check('role set to mod', roleSet.status === 200 &&

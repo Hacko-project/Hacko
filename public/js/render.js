@@ -32,7 +32,7 @@
       var found = (state.customEmoji || []).find(function (e) {
         return e && String(e.name || '').toLowerCase() === name.toLowerCase();
       });
-      var url = found && (found.url || (found.file && found.file.url));
+      var url = found && H.safeUrl(found.url || (found.file && found.file.url));
       return url ? '<img class="custom-emoji-img" src="' + esc(url) + '" alt=":' +
         esc(name) + ':" title=":' + esc(name) + ':">' : m;
     });

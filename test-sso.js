@@ -109,7 +109,10 @@ async function main() {
       discovery.data.revocation_endpoint === base + '/oauth/revoke' &&
       discovery.data.end_session_endpoint === base + '/oauth/end-session' &&
       discovery.data.code_challenge_methods_supported.includes('S256') &&
-      discovery.data.id_token_signing_alg_values_supported.includes('RS256'));
+      discovery.data.id_token_signing_alg_values_supported.includes('RS256') &&
+      (discovery.data.scopes_supported || []).includes('groups') &&
+      (discovery.data.claims_supported || []).includes('role') &&
+      (discovery.data.claims_supported || []).includes('groups'));
     const jwks = await anon.call('GET', '/oauth/jwks');
     check('jwks publishes RSA key', jwks.status === 200 &&
       jwks.data.keys.length === 1 &&
@@ -131,6 +134,13 @@ async function main() {
     });
     check('owner signup', signup.status === 201);
     const ownerId = signup.data.me && signup.data.me.id;
+    check('first user is owner', signup.data.me &&
+      signup.data.me.owner === true && signup.data.me.role === 'owner');
+    const group = await owner.call('POST', '/api/extras', {
+      kind: 'user_group',
+      data: { handle: 'eng', name: 'Engineering', members: [ownerId] }
+    });
+    check('owner creates user group', group.status === 201);
 
     // Built-in client is auto created. External client secret shown once.
     const clients = await owner.call('GET', '/api/admin/oauth/clients');
@@ -141,7 +151,7 @@ async function main() {
     const redirectUri = 'http://127.0.0.1:9999/callback';
     const created = await owner.call('POST', '/api/admin/oauth/clients', {
       name: 'Test App', redirectUris: [redirectUri],
-      scopes: ['openid', 'profile', 'email', 'offline_access']
+      scopes: ['openid', 'profile', 'email', 'offline_access', 'groups']
     });
     check('external client created with secret once',
       created.status === 201 && !!created.data.clientSecret &&
@@ -162,7 +172,7 @@ async function main() {
       return Object.assign({
         response_type: 'code', client_id: clientId,
         redirect_uri: redirectUri,
-        scope: 'openid profile email offline_access',
+        scope: 'openid profile email offline_access groups',
         state: 'state-123', nonce: 'nonce-456',
         code_challenge: challenge, code_challenge_method: 'S256'
       }, extra || {});
@@ -227,7 +237,11 @@ async function main() {
       claims.iss === base && claims.aud === clientId &&
       claims.sub === ownerId && claims.nonce === 'nonce-456' &&
       claims.preferred_username === 'owner1' &&
-      claims.email === 'owner@example.com');
+      claims.email === 'owner@example.com' &&
+      claims.email_verified === false &&
+      claims.role === 'owner' && claims.admin === true &&
+      claims.owner === true &&
+      Array.isArray(claims.groups) && claims.groups.includes('eng'));
 
     const infoClient = makeClient(base);
     const info = await infoClient.call('GET', '/oauth/userinfo', undefined, {
@@ -237,6 +251,11 @@ async function main() {
       info.data.preferred_username === 'owner1' &&
       info.data.name === 'Owner One' &&
       info.data.email === 'owner@example.com' &&
+      info.data.email_verified === false &&
+      info.data.role === 'owner' && info.data.admin === true &&
+      info.data.owner === true &&
+      Array.isArray(info.data.groups) &&
+      info.data.groups.includes('eng') &&
       info.data.picture === null);
     const noToken = await infoClient.call('GET', '/oauth/userinfo');
     check('userinfo needs token', noToken.status === 401);
@@ -429,6 +448,40 @@ async function main() {
       backConfig.data.enabled === true &&
       backConfig.data.mode === 'builtin');
 
+    // Non-owner admin views SSO read-only, cannot edit or manage
+    // OAuth clients/keys. Owner can edit.
+    const admin2 = makeClient(base);
+    await admin2.call('GET', '/');
+    const admin2Signup = await admin2.call('POST', '/api/signup', {
+      username: 'admin2', password: 'admin2-password-1',
+      displayName: 'Admin Two', email: 'admin2@example.com'
+    });
+    const admin2Id = admin2Signup.data.me && admin2Signup.data.me.id;
+    await owner.call('POST', '/api/admin/role',
+      { userId: admin2Id, role: 'admin' });
+    const adminView = await admin2.call('GET', '/api/admin/oidc');
+    check('non-owner admin views SSO status read-only',
+      adminView.status === 200 &&
+      (adminView.data.readOnly === true ||
+       (adminView.data.config &&
+        adminView.data.config.readOnly === true)) &&
+      !adminView.text.includes('clientSecret') &&
+      !/"clientId"\s*:\s*"[^"]+"/.test(adminView.text));
+    const adminPut = await admin2.call('PUT', '/api/admin/oidc',
+      { mode: 'off' });
+    check('non-owner admin cannot edit SSO', adminPut.status === 403);
+    const adminClients = await admin2.call('GET',
+      '/api/admin/oauth/clients');
+    check('non-owner admin cannot list OAuth clients',
+      adminClients.status === 403);
+    const adminKeys = await admin2.call('POST',
+      '/api/admin/oauth/keys/rotate', {});
+    check('non-owner admin cannot rotate signing keys',
+      adminKeys.status === 403);
+    const ownerPut = await owner.call('PUT', '/api/admin/oidc',
+      { mode: 'builtin' });
+    check('owner can edit SSO', ownerPut.status === 200);
+
     // Delete client.
     const deleted = await owner.call('DELETE',
       '/api/admin/oauth/clients/' + clientId);
@@ -445,6 +498,66 @@ async function main() {
     if (server.exitCode === null) server.kill('SIGKILL');
     fs.rmSync(dir, { recursive: true, force: true });
   }
+  // Owner promotion: a DB whose first user is only admin (the
+  // Node-created shape: admin plus owner_id) gets an owner on
+  // C++ SQL load. Simulated by demoting the owner in SQL, since
+  // Node and C++ SQLite schemas differ in column names.
+  if (fs.existsSync(path.join(__dirname, 'hacko-server'))) {
+    const { execFileSync } = require('child_process');
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hacko-promo-'));
+    const db2 = path.join(dir2, 'hacko.db');
+    const up2 = path.join(dir2, 'uploads');
+    async function boot(port) {
+      const proc = spawn('./hacko-server', [], {
+        cwd: __dirname,
+        env: Object.assign({}, process.env, {
+          PORT: String(port), DATA_FILE: db2, HOST: '127.0.0.1',
+          UPLOAD_DIR: up2
+        }),
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      let up = false;
+      for (let i = 0; i < 100; i++) {
+        try { await fetch('http://127.0.0.1:' + port + '/'); up = true; break; }
+        catch (e) { await sleep(100); }
+      }
+      if (!up) throw new Error('promotion server did not start');
+      return proc;
+    }
+    let proc = await boot(3484);
+    const first = makeClient('http://127.0.0.1:3484');
+    await first.call('GET', '/');
+    const firstSignup = await first.call('POST', '/api/signup', {
+      username: 'promofirst', password: 'promo-password-1',
+      displayName: 'Promo First'
+    });
+    check('promotion setup first user owner',
+      firstSignup.status === 201 && firstSignup.data.me &&
+      firstSignup.data.me.owner === true &&
+      firstSignup.data.me.role === 'owner');
+    proc.kill('SIGTERM');
+    await sleep(500);
+    if (proc.exitCode === null) proc.kill('SIGKILL');
+    await sleep(300);
+    execFileSync('sqlite3', [db2,
+      "UPDATE users SET role='admin', admin=1 WHERE bot=0;"]);
+    proc = await boot(3484);
+    const second = makeClient('http://127.0.0.1:3484');
+    await second.call('GET', '/');
+    const login = await second.call('POST', '/api/login', {
+      username: 'promofirst', password: 'promo-password-1'
+    });
+    const mePromo = await second.call('GET', '/api/me');
+    check('C++ promotes first admin to owner on SQL load',
+      login.status === 200 && mePromo.data.me &&
+      mePromo.data.me.owner === true &&
+      mePromo.data.me.role === 'owner');
+    proc.kill('SIGTERM');
+    await sleep(300);
+    if (proc.exitCode === null) proc.kill('SIGKILL');
+    fs.rmSync(dir2, { recursive: true, force: true });
+  }
+
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
 }

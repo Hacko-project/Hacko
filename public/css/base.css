@@ -125,13 +125,13 @@ button.avatar { border: none; padding: 0; }
 /* Auth */
 .auth { height: 100vh; display: flex; }
 .auth-brand {
-  flex: 1; background: #111113; color: #ffffff;
+  flex: 1; background: var(--rail); color: var(--rail-text);
   padding: 56px 64px; display: flex; flex-direction: column; justify-content: center;
-  border-right: 4px solid #333333;
+  border-right: 4px solid var(--border-strong);
 }
 .brand-lockup { display: flex; align-items: center; gap: 14px; font-size: 30px; font-weight: bold; margin-bottom: 52px; }
 .auth-brand h1 { font-size: 40px; line-height: 1.12; max-width: 500px; margin-bottom: 18px; }
-.auth-brand p { font-size: 16px; line-height: 1.6; color: #c9c9cf; max-width: 480px; margin-bottom: 32px; }
+.auth-brand p { font-size: 16px; line-height: 1.6; color: var(--panel-muted); max-width: 480px; margin-bottom: 32px; }
 .auth-panel {
   flex: 1.1; display: flex; align-items: center; justify-content: center;
   padding: 28px; background: var(--bg);

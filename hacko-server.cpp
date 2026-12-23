@@ -63,15 +63,44 @@ static bool g_cookieSecure = false;
 
 
 static std::mutex g_logMutex;
+// Audit details must never carry a usable secret. Redact values for
+// secret-looking keys (magic=, token=, code=, secret=, password=,
+// reset=, path=...?magic=...) before stderr and the audit ring.
+static std::string redactAuditDetail(std::string detail) {
+  static const char* keys[] = {"magic=", "token=", "code=", "secret=",
+      "password=", "reset=", "api_token=", "refresh_token=",
+      "access_token=", "id_token_hint="};
+  std::string lower = detail;
+  for (auto& c : lower) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+  for (const char* key : keys) {
+    size_t pos = 0;
+    while ((pos = lower.find(key, pos)) != std::string::npos) {
+      size_t start = pos + std::string(key).size();
+      size_t end = start;
+      while (end < detail.size() && detail[end] != ' ' &&
+             detail[end] != '&' && detail[end] != '"' &&
+             detail[end] != '\'' && detail[end] != '\n')
+        end++;
+      if (end > start) {
+        detail.replace(start, end - start, "[redacted]");
+        lower.replace(start, end - start, "[redacted]");
+      }
+      pos = start + 10;
+    }
+  }
+  return detail;
+}
 static void audit(const std::string& event, const std::string& ip, const std::string& user) {
   std::string detail = "ip=" + ip;
   if (!user.empty()) detail += " user=" + user;
+  detail = redactAuditDetail(detail);
   std::lock_guard<std::mutex> lock(g_logMutex);
   std::cerr << "[hacko] " << nowSec() << " " << event << " " << detail << "\n";
   g_auditRing.push_back({nowMs(), event, detail});
   while (g_auditRing.size() > 200) g_auditRing.pop_front();
 }
-static void auditDetail(const std::string& event, const std::string& detail) {
+static void auditDetail(const std::string& event, const std::string& rawDetail) {
+  std::string detail = redactAuditDetail(rawDetail);
   std::lock_guard<std::mutex> lock(g_logMutex);
   std::cerr << "[hacko] " << nowSec() << " " << event << " " << detail << "\n";
   g_auditRing.push_back({nowMs(), event, detail});
@@ -201,12 +230,42 @@ struct RateState {
   int failures = 0;
   int lockLevel = 0;
   long long lockedUntil = 0;
+  long long lastSeen = 0;
 };
 static std::mutex g_rateMutex;
 static std::map<std::string, RateState> g_rate;
+// Recent call rings by sorted user pair, expiry ms. Guarded by
+// g_dbMutex at the call signal site.
+static std::map<std::string, long long> g_recentCallRings;
+// Cap the rate map so attacker-chosen keys (usernames, IPs, webhook
+// ids) cannot grow it without bound. Caller holds g_rateMutex.
+static void rateEvictLocked() {
+  const size_t cap = 10000;
+  if (g_rate.size() <= cap) return;
+  long long now = nowSec();
+  for (auto it = g_rate.begin(); it != g_rate.end();) {
+    RateState& st = it->second;
+    while (!st.hits.empty() && st.hits.front() <= now - 3600)
+      st.hits.pop_front();
+    bool idle = st.hits.empty() && st.lockedUntil <= now &&
+                st.lastSeen <= now - 3600;
+    it = idle ? g_rate.erase(it) : std::next(it);
+  }
+  while (g_rate.size() > cap) {
+    auto oldest = g_rate.begin();
+    for (auto it = g_rate.begin(); it != g_rate.end(); ++it)
+      if (it->second.lockedUntil <= now &&
+          it->second.lastSeen < oldest->second.lastSeen)
+        oldest = it;
+    if (oldest->second.lockedUntil > now) break;
+    g_rate.erase(oldest);
+  }
+}
 static bool rateAllow(const std::string& key, int limit, long long windowSec) {
   std::lock_guard<std::mutex> lock(g_rateMutex);
+  rateEvictLocked();
   RateState& st = g_rate[key];
+  st.lastSeen = nowSec();
   long long cutoff = nowSec() - windowSec;
   while (!st.hits.empty() && st.hits.front() <= cutoff) st.hits.pop_front();
   if (static_cast<int>(st.hits.size()) >= limit) return false;
@@ -229,7 +288,9 @@ static bool accountLocked(const std::string& username) {
 }
 static void accountFailure(const std::string& username) {
   std::lock_guard<std::mutex> lock(g_rateMutex);
+  rateEvictLocked();
   RateState& st = g_rate["acct:" + username];
+  st.lastSeen = nowSec();
   st.failures++;
   if (st.failures >= 5) {
     long long secs = 60LL << std::min(st.lockLevel, 4);
@@ -394,6 +455,73 @@ static bool authorHiddenLocked(const std::string& viewerId,
   return relContains(g_db.blocks, viewerId, authorId) ||
          relContains(g_db.userMutes, viewerId, authorId);
 }
+static bool isBlockedLocked(const std::string& blockerId,
+                            const std::string& targetId) {
+  return relContains(g_db.blocks, blockerId, targetId);
+}
+static bool eitherBlockedLocked(const std::string& a, const std::string& b) {
+  return isBlockedLocked(a, b) || isBlockedLocked(b, a);
+}
+// Caller holds g_dbMutex. Drops every credential a banned or
+// deactivated user could still use: sessions, API tokens, OAuth
+// access/refresh tokens, magic links, push subscriptions, and live
+// SSE streams. Does not save.
+// Narrower revocation for password change/reset/SCIM: sessions
+// (except an optionally kept one), API tokens, OAuth tokens and magic
+// links. Optionally clears TOTP for a provisioned password reset.
+static void revokeUserCredentialsLocked(const std::string& userId,
+                                        const std::string& keepSession = "",
+                                        bool clearTotp = false) {
+  for (auto it = g_db.sessions.begin(); it != g_db.sessions.end();)
+    it = (it->second.userId == userId && it->first != keepSession)
+        ? g_db.sessions.erase(it) : std::next(it);
+  g_db.extras.erase(
+      std::remove_if(g_db.extras.begin(), g_db.extras.end(),
+          [&](const Extra& e) {
+            return e.ownerId == userId &&
+                   (e.kind == "api_token" || e.kind == "oauth_code" ||
+                    e.kind == "oauth_access" ||
+                    e.kind == "oauth_refresh" ||
+                    e.kind == "magic_link" ||
+                    e.kind == "totp_pending");
+          }),
+      g_db.extras.end());
+  if (clearTotp) {
+    for (auto& u : g_db.users)
+      if (u.id == userId) {
+        u.totpEnabled = false;
+        u.totpSecretEnc.clear();
+      }
+    g_db.extras.erase(
+        std::remove_if(g_db.extras.begin(), g_db.extras.end(),
+            [&](const Extra& e) {
+              return e.ownerId == userId && e.kind == "totp_state";
+            }),
+        g_db.extras.end());
+  }
+}
+static void revokeUserAccessLocked(const std::string& userId) {
+  for (auto it = g_db.sessions.begin(); it != g_db.sessions.end();)
+    it = it->second.userId == userId ? g_db.sessions.erase(it)
+                                     : std::next(it);
+  g_db.extras.erase(
+      std::remove_if(g_db.extras.begin(), g_db.extras.end(),
+          [&](const Extra& e) {
+            return e.ownerId == userId &&
+                   (e.kind == "api_token" || e.kind == "oauth_code" ||
+                    e.kind == "oauth_access" ||
+                    e.kind == "oauth_refresh" || e.kind == "magic_link" ||
+                    e.kind == "push_subscription" ||
+                    e.kind == "trusted_device");
+          }),
+      g_db.extras.end());
+  std::lock_guard<std::mutex> sseLock(g_sseMutex);
+  for (auto& c : g_sseClients) {
+    if (c->userId != userId) continue;
+    c->dead = true;
+    shutdown(c->fd, SHUT_RDWR);
+  }
+}
 static bool containsWordFilteredLocked(const std::string& text) {
   std::string lower = toLower(text);
   for (auto& word : g_db.wordFilter)
@@ -421,17 +549,18 @@ static int extraScope(const std::string& kind) {
       "working_hours", "calendar_busy", "pronunciation", "app_install",
       "app_shortcut", "push_subscription", "daily_recap_pref", "clip_playlist",
       "huddle_pref", "account_memory_pref", "remembered_server",
-      "search_answer", "interactive_action"};
+      "search_answer", "interactive_action", "call_device",
+      "sidebar_pref"};
   static const char* channelKinds[] = {
       "canvas_doc", "list_board", "list_item", "huddle_note", "workflow",
       "clip", "file_comment", "file_version", "file_share", "message_report",
       "join_request", "external_invite", "channel_manager", "shared_channel",
       "channel_permission", "posting_permission", "retention_policy",
-      "file_retention", "moderation_rule", "dlp_rule",
+      "moderation_rule", "dlp_rule",
       "connect_dm", "shared_invite", "canvas_comment", "canvas_version",
       "canvas_share", "canvas_embed", "list_field", "list_view",
       "list_automation", "clip_comment", "clip_transcript", "clip_caption",
-      "huddle_thread", "huddle_recording", "workflow_run",
+      "huddle_thread", "huddle_recording", "workflow_run", "huddle_chat",
       "workflow_permission", "app_home", "bot_button", "bot_modal"};
   static const char* workspaceKinds[] = {
       "user_group", "bot_app", "outgoing_webhook", "canvas_template",
@@ -444,7 +573,8 @@ static int extraScope(const std::string& kind) {
       "password_policy", "ip_allowlist", "audit_saved_filter",
       "data_retention", "invite_approval",
       "analytics_export", "bulk_action", "channel_retention",
-      "file_restriction", "approved_domain", "auth_policy", "audit_stream"};
+      "file_restriction", "approved_domain", "auth_policy", "audit_stream",
+      "file_retention"};
   for (auto* k : privateKinds) if (kind == k) return 1;
   for (auto* k : channelKinds) if (kind == k) return 2;
   for (auto* k : workspaceKinds) if (kind == k) return 3;
@@ -459,11 +589,12 @@ static bool extraKindIn(const std::string& kind, const char* const* list,
 // Channel kinds a mod, admin or the channel creator may write.
 static bool extraRestrictedChannelKind(const std::string& kind) {
   static const char* kinds[] = {
-      "external_invite", "channel_manager", "shared_channel",
+      "workflow", "external_invite", "channel_manager", "shared_channel",
       "channel_permission", "posting_permission", "retention_policy",
-      "file_retention", "moderation_rule", "dlp_rule",
-      "shared_invite", "workflow_permission", "app_home", "bot_button",
-      "bot_modal"};
+      "moderation_rule", "dlp_rule", "connect_dm",
+      "shared_invite", "canvas_share", "list_automation",
+      "workflow_permission", "app_home", "bot_button", "bot_modal",
+      "file_share", "file_version", "workflow_run", "huddle_recording"};
   return extraKindIn(kind, kinds, sizeof(kinds) / sizeof(kinds[0]));
 }
 // Channel kinds allowed in a DM room.
@@ -476,19 +607,83 @@ static bool extraDmKind(const std::string& kind) {
                                 "list_view", "list_automation", "clip_comment",
                                 "clip_transcript", "clip_caption",
                                 "huddle_thread", "huddle_recording",
-                                "workflow_run"};
+                                "workflow_run", "huddle_chat", "app_home",
+                                "bot_button", "bot_modal"};
   return extraKindIn(kind, kinds, sizeof(kinds) / sizeof(kinds[0]));
 }
 // Workspace kinds needing more than a plain member to write.
 // Returns 2 for mod and above, 3 for admin and above, 0 for any member.
 static int extraWorkspaceWriteLevel(const std::string& kind) {
-  if (kind == "user_group" || kind == "external_directory") return 2;
-  if (kind == "import_record") return 3;
+  if (kind == "user_group" || kind == "workflow_template" ||
+      kind == "channel_template") return 2;
   static const char* adminKinds[] = {"bot_app", "outgoing_webhook",
-      "custom_profile_field", "org_chart", "guest_access"};
+      "custom_profile_field", "org_chart", "guest_access",
+      "external_directory", "slash_directory", "import_record"};
   if (extraKindIn(kind, adminKinds, sizeof(adminKinds) / sizeof(adminKinds[0])))
     return 3;
   return 0;
+}
+static bool extraWorkspaceAdminReadKind(const std::string& kind) {
+  static const char* kinds[] = {"external_directory", "guest_access",
+      "org_chart", "custom_profile_field", "import_record", "bot_app",
+      "outgoing_webhook"};
+  return extraKindIn(kind, kinds, sizeof(kinds) / sizeof(kinds[0]));
+}
+static bool extraOwnerOnlyKind(const std::string& kind) {
+  static const char* kinds[] = {"sso_config", "scim_config",
+      "ekm_config", "compliance_export", "auth_policy", "audit_stream",
+      "file_retention"};
+  return extraKindIn(kind, kinds, sizeof(kinds) / sizeof(kinds[0]));
+}
+static bool extraForgedKind(const std::string& kind) {
+  static const char* kinds[] = {"file_share", "file_version",
+      "workflow_run", "huddle_recording", "app_home", "bot_button",
+      "bot_modal"};
+  return extraKindIn(kind, kinds, sizeof(kinds) / sizeof(kinds[0]));
+}
+// Who may approve a join request into a room: owner/admin, or a mod /
+// the channel creator joined to that room.
+static bool joinApproverLocked(const User& user, const std::string& room) {
+  if (user.banned || user.role == "guest") return false;
+  if (isAdminOrAbove(user)) return true;
+  const Channel* channel = findChannelLocked(room);
+  return channel &&
+         (user.role == "mod" || channel->createdBy == user.id) &&
+         isJoinedRoomLocked(user, room);
+}
+static std::vector<std::string> sanitizeApiTokenScopes(const Json& data) {
+  std::vector<std::string> raw;
+  const Json* scopes = data.find("scopes");
+  if (scopes && scopes->type == Json::Arr)
+    for (auto& item : scopes->arr)
+      if (item.type == Json::Str) raw.push_back(item.str);
+  std::string single = data.getStr("scope");
+  if (!single.empty()) {
+    std::string cur;
+    for (char c : single) {
+      if (c == ' ' || c == ',') {
+        if (!cur.empty()) raw.push_back(cur);
+        cur.clear();
+      } else cur += c;
+    }
+    if (!cur.empty()) raw.push_back(cur);
+  }
+  std::vector<std::string> out;
+  for (auto& item : raw) {
+    std::string scope = toLower(item);
+    if ((scope == "read" || scope == "write") &&
+        !containsId(out, scope))
+      out.push_back(scope);
+  }
+  if (out.empty()) out.push_back("read");
+  return out;
+}
+static long long capFutureTimeMs(long long value, long long fallbackMs,
+                                 long long maxMs) {
+  long long now = nowMs();
+  if (value <= 0) value = now + fallbackMs;
+  if (value > now + maxMs) value = now + maxMs;
+  return value;
 }
 static bool extraData(const Extra& extra, Json& out) {
   JsonParser parser(extra.dataJson);
@@ -504,14 +699,58 @@ static void jsonRemoveKey(Json& obj, const std::string& key) {
       [&](const std::pair<std::string, Json>& kv) { return kv.first == key; }),
       obj.obj.end());
 }
+// Recursive secret stripping for extras data, on read and on write.
+// Key names are normalised (lowercase, separators dropped) so
+// apiKey, api_key and API-KEY all match.
+static bool extraSecretKey(const std::string& rawKey) {
+  std::string key;
+  for (char c : rawKey) {
+    if (c >= 'A' && c <= 'Z') key += char(c - 'A' + 'a');
+    else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) key += c;
+  }
+  static const char* exact[] = {
+      "token", "tokenhash", "tokenenc", "secret", "secrethash",
+      "codehash", "privatekey", "privatekeyenc", "xenc", "yenc",
+      "p256dh", "p256dhenc", "auth", "authenc", "authkey",
+      "password", "passwordhash", "passwd", "pwd", "credential",
+      "credentials", "credentialsecret", "apikey", "clientsecret",
+      "accesstoken", "refreshtoken", "idtoken", "sessiontoken",
+      "webhookurl", "webhooktoken", "signingkey", "encryptionkey",
+      "masterkey", "totpsecret", "salt", "hash", "csrf", "cookie",
+      "authorization", "bearer"};
+  for (const char* k : exact) if (key == k) return true;
+  auto contains = [&](const char* needle) {
+    return key.find(needle) != std::string::npos;
+  };
+  auto endsWith = [&](const char* suffix) {
+    std::string suf(suffix);
+    return key.size() > suf.size() &&
+           key.compare(key.size() - suf.size(), suf.size(), suf) == 0;
+  };
+  return contains("password") || contains("secret") ||
+         contains("credential") || contains("privatekey") ||
+         contains("webhookurl") || endsWith("token") ||
+         endsWith("apikey") || endsWith("secretkey");
+}
+static void stripSecretsRecursive(Json& value, int depth = 0) {
+  if (depth > 8) return;
+  if (value.type == Json::Obj) {
+    value.obj.erase(
+        std::remove_if(value.obj.begin(), value.obj.end(),
+            [](const std::pair<std::string, Json>& kv) {
+              return extraSecretKey(kv.first);
+            }),
+        value.obj.end());
+    for (auto& kv : value.obj) stripSecretsRecursive(kv.second, depth + 1);
+  } else if (value.type == Json::Arr) {
+    for (auto& item : value.arr) stripSecretsRecursive(item, depth + 1);
+  }
+}
 static Json extraJson(const Extra& extra) {
   Json data;
   extraData(extra, data);
-  // Token hashes never leave the server.
-  for (const char* key : {"token", "tokenHash", "tokenEnc", "secret",
-       "secretHash", "codeHash", "privateKey", "privateKeyEnc", "xEnc",
-       "yEnc", "p256dhEnc", "authEnc", "passwordHash", "credentialSecret"})
-    jsonRemoveKey(data, key);
+  // Secrets never leave the server, at any nesting depth.
+  stripSecretsRecursive(data);
   Json j = Json::object();
   j.set("id", Json::string(extra.id));
   j.set("kind", Json::string(extra.kind));
@@ -580,11 +819,21 @@ static bool isChannelManagerLocked(const User& user, const std::string& room) {
 // Caller holds g_dbMutex.
 static bool canReadExtraLocked(const User& user, const Extra& extra) {
   int scope = extraScope(extra.kind);
-  if (scope == 1) return extra.ownerId == user.id;
-  if (scope == 4) return isAdminOrAbove(user);
-  if (scope == 3) return true;
+  if (scope == 1) {
+    return extra.ownerId == user.id;
+  }
+  if (scope == 4) {
+    if (extraOwnerOnlyKind(extra.kind)) return user.role == "owner";
+    return isAdminOrAbove(user);
+  }
+  if (scope == 3)
+    return extraWorkspaceAdminReadKind(extra.kind)
+        ? isAdminOrAbove(user) : true;
   if (scope == 2) {
-    if (extra.kind == "join_request" || extra.kind == "message_report")
+    if (extra.kind == "join_request")
+      return extra.ownerId == user.id ||
+             joinApproverLocked(user, extra.room);
+    if (extra.kind == "message_report")
       return extra.ownerId == user.id || isModOrAbove(user);
     return canAccessRoomLocked(user, extra.room);
   }
@@ -598,8 +847,18 @@ static bool canCreateExtraLocked(const User& user, const std::string& kind,
   error = "You cannot do that.";
   int scope = extraScope(kind);
   if (scope == 0) { status = 400; error = "Kind is not valid."; return false; }
-  if (scope == 1) return true;
+  if (scope == 1) {
+    if (kind == "api_token" && user.role == "guest") {
+      error = "Guests cannot create API tokens.";
+      return false;
+    }
+    return true;
+  }
   if (scope == 4) {
+    if (extraOwnerOnlyKind(kind) && user.role != "owner") {
+      error = "Workspace owner only.";
+      return false;
+    }
     if (isAdminOrAbove(user)) return true;
     error = "Admins only.";
     return false;
@@ -630,6 +889,10 @@ static bool canCreateExtraLocked(const User& user, const std::string& kind,
       return false;
     }
     if (!canAccessRoomLocked(user, room)) return false;
+    if (extraForgedKind(kind) && !isModOrAbove(user)) {
+      error = "Only a mod or admin can do that.";
+      return false;
+    }
     return true;
   }
   const Channel* channel = findChannelLocked(room);
@@ -640,7 +903,9 @@ static bool canCreateExtraLocked(const User& user, const std::string& kind,
   }
   if (kind == "join_request") return true;  // even private, not a member
   if (extraRestrictedChannelKind(kind)) {
-    if (isModOrAbove(user) || channel->createdBy == user.id) return true;
+    if (user.role != "guest" &&
+        (isModOrAbove(user) || channel->createdBy == user.id))
+      return true;
     error = "Only mods or the channel creator can do that.";
     return false;
   }
@@ -651,10 +916,18 @@ static bool canCreateExtraLocked(const User& user, const std::string& kind,
   return true;
 }
 // Caller holds g_dbMutex. Update and delete permission for an existing item.
-static bool canModifyExtraLocked(const User& user, const Extra& extra) {
+static bool canModifyExtraLocked(const User& user, const Extra& extra,
+                                 bool isDelete = false) {
   int scope = extraScope(extra.kind);
-  if (scope == 1) return extra.ownerId == user.id;
-  if (scope == 4) return isAdminOrAbove(user);
+  if (scope == 1) {
+    if (extra.kind == "api_token" && user.role == "guest" && !isDelete)
+      return false;
+    return extra.ownerId == user.id;
+  }
+  if (scope == 4) {
+    if (extraOwnerOnlyKind(extra.kind)) return user.role == "owner";
+    return isAdminOrAbove(user);
+  }
   if (scope == 3) {
     int level = extraWorkspaceWriteLevel(extra.kind);
     if (level == 3) return isAdminOrAbove(user);
@@ -662,19 +935,29 @@ static bool canModifyExtraLocked(const User& user, const Extra& extra) {
     return extra.ownerId == user.id || isAdminOrAbove(user);
   }
   if (scope == 2) {
-    if (extraRestrictedChannelKind(extra.kind)) {
-      const Channel* channel = findChannelLocked(extra.room);
-      return isModOrAbove(user) ||
-             (channel && channel->createdBy == user.id);
-    }
-    if (extra.kind == "join_request" || extra.kind == "message_report")
+    if (extra.kind == "join_request")
+      return extra.ownerId == user.id ||
+             joinApproverLocked(user, extra.room);
+    if (extra.kind == "message_report")
       return extra.ownerId == user.id || isModOrAbove(user);
+    if (extraRestrictedChannelKind(extra.kind) ||
+        extraForgedKind(extra.kind)) {
+      const Channel* channel = findChannelLocked(extra.room);
+      return user.role != "guest" &&
+             (isModOrAbove(user) ||
+              (channel && channel->createdBy == user.id));
+    }
     if (extra.kind.rfind("canvas_", 0) == 0 ||
         extra.kind.rfind("list_", 0) == 0 ||
         extra.kind.rfind("clip_", 0) == 0 ||
-        extra.kind.rfind("huddle_", 0) == 0 ||
-        extra.kind == "workflow_run")
+        extra.kind.rfind("huddle_", 0) == 0) {
+      if (isDelete) {
+        const Channel* channel = findChannelLocked(extra.room);
+        return extra.ownerId == user.id || isModOrAbove(user) ||
+               (channel && channel->createdBy == user.id);
+      }
       return isJoinedRoomLocked(user, extra.room);
+    }
     return extra.ownerId == user.id || isModOrAbove(user);
   }
   return false;
@@ -1032,6 +1315,18 @@ static std::string postBlockReasonLocked(const User& user,
   status = 403;
   if (user.banned) return "You are banned.";
   if (user.timeoutUntil > nowMs()) return "You are timed out.";
+  if (room.rfind("dm.", 0) == 0) {
+    auto audience = dmAudience(room);
+    if (audience.size() == 2) {
+      std::string other = audience[0] == user.id ? audience[1] : audience[0];
+      if (other != user.id && other != "u_hacko" &&
+          eitherBlockedLocked(user.id, other))
+        return "You cannot message this user.";
+      const User* otherUser = findUserLocked(other);
+      if (otherUser && otherUser->banned)
+        return "You cannot message this user.";
+    }
+  }
   const Channel* channel = findChannelLocked(room);
   if (channel && channel->readOnly && !isModOrAbove(user))
     return "This channel is read only.";
@@ -1141,7 +1436,9 @@ static Json publicUserLocked(const User& u, const std::set<std::string>& online,
   j.set("status", Json::string(u.status));
   j.set("bot", Json::boolean(u.bot));
   j.set("online", Json::boolean(u.bot || online.count(u.id) > 0));
-  j.set("admin", Json::boolean(u.admin));
+  j.set("admin", Json::boolean(u.admin || u.role == "owner" ||
+                               u.role == "admin"));
+  j.set("owner", Json::boolean(u.role == "owner"));
   j.set("bio", Json::string(u.bio));
   j.set("timezone", Json::string(u.timezone));
   j.set("dnd", Json::boolean(u.dnd));
@@ -1265,6 +1562,7 @@ static long long unreadMentionsLocked(const User& user, const std::string& room)
   for (auto& m : g_db.messages)
     if (m.room == room && m.parentId.empty() && !m.deleted &&
         m.authorId != user.id && m.ts > lastRead &&
+        !authorHiddenLocked(user.id, m.authorId) &&
         toLower(m.text).find(needle) != std::string::npos) count++;
   return count;
 }
@@ -1540,6 +1838,9 @@ static std::vector<std::pair<std::string, std::string>> securityHeaders(
       {"Cross-Origin-Opener-Policy", "same-origin"},
       {"Cross-Origin-Resource-Policy", "same-origin"},
       {"X-Permitted-Cross-Domain-Policies", "none"}};
+  if (g_cookieSecure || g_requestSecure)
+    h.emplace_back("Strict-Transport-Security",
+                   "max-age=31536000; includeSubDomains");
   if (!cacheOverride.empty()) h.emplace_back("Cache-Control", cacheOverride);
   else if (api) h.emplace_back("Cache-Control", "no-store");
   return h;
@@ -1829,6 +2130,54 @@ static long long passwordChangedAtLocked(const User& user) {
   }
   return user.created;
 }
+// Caller holds g_dbMutex. Verifies a TOTP code with per-account
+// failure lockout (5 wrong codes locks TOTP for 5 minutes) and,
+// when recordReplay is set, replay prevention: a code whose time
+// step was already accepted for sign-in is refused again. State is
+// a totp_state extra. Does not save; callers save.
+static bool checkTotpLocked(const std::string& userId,
+                            const std::string& totpSecretEnc,
+                            const std::string& code, bool recordReplay) {
+  std::string clean;
+  for (char c : code) if (c >= '0' && c <= '9') clean += c;
+  if (clean.size() != 6) return false;
+  Json state = Json::object();
+  Extra* existing = findExtraLocked("totp_state", userId, "");
+  if (existing) extraData(*existing, state);
+  long long now = nowSec();
+  if (state.getInt("lockedUntil") > now) return false;
+  std::string secret;
+  long long counter = -1;
+  if (decryptField(totpSecretEnc, secret))
+    counter = totpVerifyCounter(secret, clean, now);
+  bool replay = recordReplay && counter >= 0 &&
+                counter <= state.getInt("lastCounter", -1);
+  if (counter < 0 || replay) {
+    long long failures = state.getInt("failures") + 1;
+    state.set("failures", Json::number(static_cast<double>(failures)));
+    if (failures >= 5) {
+      state.set("lockedUntil",
+                Json::number(static_cast<double>(now + 300)));
+      state.set("failures", Json::number(0));
+    }
+    upsertExtraLocked("totp_state", userId, "", "", state);
+    return false;
+  }
+  state.set("failures", Json::number(0));
+  state.set("lockedUntil", Json::number(0));
+  if (recordReplay)
+    state.set("lastCounter", Json::number(static_cast<double>(counter)));
+  upsertExtraLocked("totp_state", userId, "", "", state);
+  return true;
+}
+static void resetTotpStateLocked(const std::string& userId) {
+  g_db.extras.erase(
+      std::remove_if(g_db.extras.begin(), g_db.extras.end(),
+          [&](const Extra& e) {
+            return e.kind == "totp_state" && e.ownerId == userId;
+          }),
+      g_db.extras.end());
+}
 static std::vector<std::pair<std::string, std::string>> clearAccountCookies(
     const std::string& userId) {
   return {{"Set-Cookie", "hacko_acct_" + userId + "=" + cookieFlags(true, 0)},
@@ -1878,6 +2227,13 @@ static AuthContext authenticate(const Request& req) {
   }
   const User* user = findUserLocked(it->second.userId);
   if (!user || user->bot) return ctx;
+  if (user->banned) {
+    // A ban kills the session itself, not just posting.
+    std::string bannedId = user->id;
+    revokeUserAccessLocked(bannedId);
+    saveDbLocked();
+    return ctx;
+  }
   ctx.user = *user;
   ctx.sessionHash = hash;
   ctx.session = it->second;
@@ -2378,6 +2734,7 @@ static int sendWebPush(const std::string& endpoint,
   std::string jwt = signingInput + "." + b64UrlEncode(rawSig);
   hc::Options opts;
   opts.allowPrivate = false;
+  opts.httpsPortOnly = true;
   opts.verifyTls = true;
   opts.maxBodyBytes = 64 * 1024;
   opts.timeoutSec = 5;
@@ -2552,7 +2909,8 @@ static bool parseClientData(const std::string& clientDataJson,
 // Caller holds g_dbMutex. Does not save.
 static std::string createPasskeyChallengeLocked(const std::string& userId,
                                                 const std::string& purpose,
-                                                const std::string& rpId) {
+                                                const std::string& rpId,
+                                                long long reauthAt = 0) {
   pruneAuthExtrasLocked();
   std::string bytes = randomBytes(32);
   Json data = Json::object();
@@ -2560,6 +2918,7 @@ static std::string createPasskeyChallengeLocked(const std::string& userId,
   data.set("userId", Json::string(userId));
   data.set("rpId", Json::string(rpId));
   data.set("expires", Json::number(static_cast<double>(nowSec() + 300)));
+  data.set("reauthAt", Json::number(static_cast<double>(reauthAt)));
   Extra extra;
   extra.id = makeId("x");
   extra.kind = "passkey_challenge";
@@ -2575,7 +2934,8 @@ static std::string createPasskeyChallengeLocked(const std::string& userId,
 static bool consumePasskeyChallengeLocked(const std::string& challengeB64,
                                           const std::string& purpose,
                                           const std::string& rpId,
-                                          std::string& boundUserId) {
+                                          std::string& boundUserId,
+                                          long long* reauthAt = nullptr) {
   std::string bytes;
   if (!b64UrlDecode(challengeB64, bytes) || bytes.size() != 32) return false;
   std::string target = toHex(sha256(bytes));
@@ -2586,6 +2946,7 @@ static bool consumePasskeyChallengeLocked(const std::string& challengeB64,
     Json data;
     extraData(extra, data);
     boundUserId = data.getStr("userId");
+    if (reauthAt) *reauthAt = data.getInt("reauthAt");
     bool ok = data.getStr("purpose") == purpose &&
               data.getStr("rpId") == rpId &&
               data.getInt("expires") > nowSec();
@@ -2879,13 +3240,7 @@ static bool handleAuthPublic(const Request& req, Response& out) {
                          data.getInt("usedAt") == 0;
                 }),
             g_db.extras.end());
-        for (auto it = g_db.sessions.begin();
-             it != g_db.sessions.end();) {
-          if (it->second.userId == targetId)
-            it = g_db.sessions.erase(it);
-          else
-            ++it;
-        }
+        revokeUserCredentialsLocked(targetId);
         queueAuditEventLocked("password_reset_used", targetId,
                               "user=" + username);
         saveDbLocked();
@@ -2929,8 +3284,9 @@ static bool handleAuthPublic(const Request& req, Response& out) {
         const User* user = userId.empty() ? nullptr : findUserLocked(userId);
         if (user && !user->bot && !user->banned) {
           Json data = Json::object();
+          // Hash only. The plain token is never stored, returned
+          // or logged; delivery is out of band.
           data.set("tokenHash", Json::string(toHex(sha256(token))));
-          data.set("tokenEnc", Json::string(encryptField(token)));
           data.set("username", Json::string(user->username));
           data.set("expires",
                    Json::number(static_cast<double>(nowSec() + 900)));
@@ -2950,8 +3306,7 @@ static bool handleAuthPublic(const Request& req, Response& out) {
         }
       }
       if (!usernameForAudit.empty())
-        auditDetail("magic_link", "user=" + usernameForAudit +
-                                      " path=/?magic=" + token);
+        auditDetail("magic_link_created", "user=" + usernameForAudit);
     }
     out = jsonResponse(200, root);
     return true;
@@ -2993,6 +3348,46 @@ static bool handleAuthPublic(const Request& req, Response& out) {
       return true;
     }
     User userCopy = *user;
+    std::string foundId = found->id;
+    // Same gates as password login: auth policy and TOTP. A failed
+    // TOTP check does not burn the link, so the user can retry with
+    // their code.
+    {
+      AuthPolicy policy = loadAuthPolicyLocked();
+      if (userCopy.role != "owner" && policy.require2fa &&
+          !userCopy.totpEnabled) {
+        out = errorResponse(403,
+            "Two factor sign in is required. Ask an admin for help.");
+        return true;
+      }
+      if (userCopy.role != "owner" && policy.passwordExpiryDays > 0) {
+        long long changedAt = passwordChangedAtLocked(userCopy);
+        if (changedAt > 0 &&
+            nowMs() > changedAt +
+                policy.passwordExpiryDays * 24LL * 3600 * 1000) {
+          out = errorResponse(403,
+              "Your password has expired. Ask an admin to reset it.");
+          return true;
+        }
+      }
+      if (userCopy.totpEnabled) {
+        std::string code = body.getStr("totp");
+        if (code.empty()) code = body.getStr("code");
+        if (!checkTotpLocked(userCopy.id, userCopy.totpSecretEnc,
+                             code, true)) {
+          saveDbLocked();
+          out = errorResponse(401, "Enter your 2FA code.");
+          return true;
+        }
+      }
+    }
+    found = nullptr;
+    for (auto& extra : g_db.extras)
+      if (extra.kind == "magic_link" && extra.id == foundId) found = &extra;
+    if (!found) {
+      out = errorResponse(401, "That sign in link is not valid.");
+      return true;
+    }
     foundData.set("used", Json::boolean(true));
     foundData.set("usedAt", Json::number(static_cast<double>(nowMs())));
     jsonRemoveKey(foundData, "tokenEnc");
@@ -3265,6 +3660,68 @@ static bool handleAuthPublic(const Request& req, Response& out) {
   return true;
 }
 
+static bool inviteOnlySignup() {
+  const char* v = std::getenv("HACKO_INVITE_ONLY");
+  return v && std::string(v) == "1";
+}
+// Caller holds g_dbMutex. With HACKO_INVITE_ONLY=1, signup after the
+// first account needs a live channel invite code (inviteCode /
+// invite / code) or an unused external invite token. Consumes the
+// invite and joins its channel when userId is given. The first real
+// account (owner bootstrap) is always allowed.
+static bool signupInviteOkLocked(const std::string& code,
+                                 const std::string& userId,
+                                 bool consume) {
+  bool anyReal = false;
+  for (auto& u : g_db.users) if (!u.bot) anyReal = true;
+  if (!anyReal) return true;
+  if (code.empty() || code.size() > 200) return false;
+  for (auto& invite : g_db.invites) {
+    if (!constantTimeEqual(invite.code, code)) continue;
+    if (invite.expiresAt > 0 && invite.expiresAt <= nowMs()) return false;
+    if (invite.maxUses > 0 && invite.uses >= invite.maxUses) return false;
+    if (consume) {
+      invite.uses++;
+      if (!userId.empty()) {
+        Channel* channel = findChannelMutLocked(invite.channelId);
+        if (channel) {
+          materializeMembersLocked(*channel);
+          if (!containsId(channel->members, userId))
+            channel->members.push_back(userId);
+        }
+      }
+    }
+    return true;
+  }
+  std::string hash = toHex(sha256(code));
+  for (auto& extra : g_db.extras) {
+    if (extra.kind != "external_invite") continue;
+    Json data;
+    if (!extraData(extra, data)) continue;
+    std::string stored = data.getStr("tokenHash");
+    if (stored.empty() || !constantTimeEqual(stored, hash)) continue;
+    long long expiresAt = data.getInt("expiresAt");
+    if (!data.getStr("usedBy").empty() ||
+        (expiresAt > 0 && expiresAt <= nowMs()))
+      return false;
+    if (consume) {
+      data.set("usedBy", Json::string(userId));
+      data.set("usedAt", Json::number(static_cast<double>(nowMs())));
+      extra.dataJson = jsonStringify(data);
+      extra.updated = nowMs();
+      if (!userId.empty()) {
+        Channel* channel = findChannelMutLocked(extra.room);
+        if (channel) {
+          materializeMembersLocked(*channel);
+          if (!containsId(channel->members, userId))
+            channel->members.push_back(userId);
+        }
+      }
+    }
+    return true;
+  }
+  return false;
+}
 static Response handleSignup(const Request& req) {
   if (!rateAllow("signup-ip:" + req.ip, 10, 3600) ||
       !rateAllow("auth-ip:" + req.ip, 30, 600)) {
@@ -3286,10 +3743,15 @@ static Response handleSignup(const Request& req) {
     return errorResponse(400, "Display name is not valid.");
   if (!validEmail(email))
     return errorResponse(400, "Email is not valid.");
+  std::string inviteCode = trim(body.getStr("inviteCode",
+      body.getStr("invite", body.getStr("code"))));
   {
     std::lock_guard<std::mutex> lock(g_dbMutex);
     if (!userIdByUsernameIndexLocked(username).empty())
       return errorResponse(409, "That username is taken.");
+    if (inviteOnlySignup() &&
+        !signupInviteOkLocked(inviteCode, "", false))
+      return errorResponse(403, "Signup is invite only.");
     AuthPolicy policy = loadAuthPolicyLocked();
     if (!email.empty() && !policy.approvedDomains.empty()) {
       std::string domain = toLower(email.substr(email.find('@') + 1));
@@ -3315,6 +3777,9 @@ static Response handleSignup(const Request& req) {
     user.role = anyReal ? "member" : "owner";
     syncAdminFlag(user);
     user.lastSeen = nowMs();
+    if (inviteOnlySignup() &&
+        !signupInviteOkLocked(inviteCode, user.id, true))
+      return errorResponse(403, "Signup is invite only.");
     g_db.users.push_back(user);
     if (!g_db.workspaceWelcome.empty()) {
       std::string dm = dmRoomId("u_hacko", user.id);
@@ -3407,16 +3872,18 @@ static Response handleLogin(const Request& req) {
     }
   }
   if (user.totpEnabled) {
-    std::string secret;
-    bool secretOk = decryptField(user.totpSecretEnc, secret);
     std::string code = body.getStr("totp");
     if (code.empty()) code = body.getStr("code");
-    if (!secretOk || !totpVerify(secret, code, nowSec())) {
+    bool totpOk;
+    {
       std::lock_guard<std::mutex> lock(g_dbMutex);
-      recordLoginLocked(user.id, username, req.ip, false);
-      saveDbLocked();
-      return errorResponse(401, "Enter your 2FA code.");
+      totpOk = checkTotpLocked(user.id, user.totpSecretEnc, code, true);
+      if (!totpOk) {
+        recordLoginLocked(user.id, username, req.ip, false);
+        saveDbLocked();
+      }
     }
+    if (!totpOk) return errorResponse(401, "Enter your 2FA code.");
   }
   accountSuccess(username);
   Response res;
@@ -3461,6 +3928,10 @@ static bool oidcAllowHttp() {
   const char* v = std::getenv("HACKO_OIDC_ALLOW_HTTP");
   return v && std::string(v) == "1";
 }
+static bool oidcLoopbackHost(const std::string& host) {
+  return host == "localhost" || host == "127.0.0.1" || host == "::1" ||
+         host == "[::1]";
+}
 struct OidcConfig {
   bool enabled = true;
   // builtin: Hacko is its own provider, on by default with no config.
@@ -3468,6 +3939,7 @@ struct OidcConfig {
   std::string mode = "builtin";
   bool configured = false;
   std::string issuer, clientId, clientSecret, redirectUri, providerName;
+  std::string scopes = "openid email profile offline_access";
   bool hasSecret = false;
 };
 // Caller holds g_dbMutex.
@@ -3484,6 +3956,20 @@ static OidcConfig loadOidcConfigLocked() {
   config.clientId = data.getStr("clientId");
   config.redirectUri = data.getStr("redirectUri");
   config.providerName = data.getStr("providerName");
+  {
+    std::string scopes = data.getStr("scopes");
+    if (scopes.empty()) {
+      const Json* field = data.find("scopes");
+      if (field && field->type == Json::Arr) {
+        for (auto& item : field->arr)
+          if (item.type == Json::Str) {
+            if (!scopes.empty()) scopes += " ";
+            scopes += item.str;
+          }
+      }
+    }
+    if (!scopes.empty()) config.scopes = scopes;
+  }
   std::string enc = data.getStr("clientSecretEnc");
   config.hasSecret = !enc.empty();
   if (config.hasSecret) decryptField(enc, config.clientSecret);
@@ -3512,7 +3998,8 @@ static std::string validateOidcIssuer(const std::string& rawIssuer) {
     return "Issuer URL is not valid.";
   hc::Url url;
   if (!hc::parseUrl(issuer, url)) return "Issuer URL is not valid.";
-  if (url.scheme == "http" && !oidcAllowHttp())
+  if (url.scheme == "http" && !oidcAllowHttp() &&
+      !oidcLoopbackHost(url.host))
     return "Issuer URL must use https.";
   if (url.scheme != "https" && url.scheme != "http")
     return "Issuer URL must use https.";
@@ -3522,7 +4009,8 @@ static bool oidcEndpointOk(const std::string& endpoint) {
   hc::Url url;
   if (!hc::parseUrl(endpoint, url)) return false;
   if (url.scheme == "https") return true;
-  return url.scheme == "http" && oidcAllowHttp();
+  return url.scheme == "http" &&
+         (oidcAllowHttp() || oidcLoopbackHost(url.host));
 }
 static hc::Options oidcHttpOptions() {
   hc::Options opts;
@@ -3708,7 +4196,7 @@ static std::string oauthJoinScopes(const std::vector<std::string>& scopes) {
 }
 static bool oauthScopeSupported(const std::string& scope) {
   return scope == "openid" || scope == "profile" || scope == "email" ||
-         scope == "offline_access";
+         scope == "offline_access" || scope == "groups";
 }
 static Json oauthStrArray(const std::vector<std::string>& values) {
   Json out = Json::array();
@@ -3790,7 +4278,8 @@ static OAuthClient oauthBuiltinClient() {
   OAuthClient client;
   client.id = OAUTH_BUILTIN_CLIENT;
   client.name = "Hacko";
-  client.scopes = {"openid", "profile", "email", "offline_access"};
+  client.scopes = {"openid", "profile", "email", "offline_access",
+                     "groups"};
   client.builtin = true;
   client.isPublic = true;
   return client;
@@ -3807,7 +4296,8 @@ static bool oauthClientFromData(const Json& data, OAuthClient& client) {
   client.created = data.getInt("created");
   client.updated = data.getInt("updated");
   if (client.scopes.empty())
-    client.scopes = {"openid", "profile", "email", "offline_access"};
+    client.scopes = {"openid", "profile", "email", "offline_access",
+                     "groups"};
   return !client.id.empty();
 }
 static Json oauthClientData(const OAuthClient& client) {
@@ -3974,15 +4464,49 @@ static Json oauthClaimsLocked(const User& user,
                               const std::vector<std::string>& scopes) {
   Json claims = Json::object();
   claims.set("sub", Json::string(user.id));
+  auto groupsClaim = [&]() {
+    Json groups = Json::array();
+    std::vector<std::string> seen;
+    for (auto& extra : g_db.extras) {
+      if (extra.kind != "user_group") continue;
+      Json data;
+      if (!extraData(extra, data)) continue;
+      std::vector<std::string> members;
+      for (const char* key : {"members", "memberIds", "userIds"}) {
+        const Json* field = data.find(key);
+        if (field && field->type == Json::Arr)
+          for (auto& item : field->arr)
+            if (item.type == Json::Str) members.push_back(item.str);
+      }
+      if (!containsId(members, user.id)) continue;
+      std::string name = data.getStr("handle");
+      if (name.empty()) name = data.getStr("name");
+      if (name.empty()) name = extra.id;
+      if (!containsId(seen, name)) {
+        seen.push_back(name);
+        groups.arr.push_back(Json::string(name));
+      }
+    }
+    return groups;
+  };
   if (containsId(scopes, "profile")) {
     claims.set("preferred_username", Json::string(user.username));
     claims.set("name", Json::string(
         user.displayName.empty() ? user.username : user.displayName));
     claims.set("picture", Json());
+    claims.set("role", Json::string(user.role.empty()
+        ? (isAdminOrAbove(user) ? "admin" : "member") : user.role));
+    claims.set("admin", Json::boolean(isAdminOrAbove(user)));
+    claims.set("owner", Json::boolean(user.role == "owner"));
+    claims.set("groups", groupsClaim());
+  } else if (containsId(scopes, "groups")) {
+    claims.set("groups", groupsClaim());
   }
   if (containsId(scopes, "email")) {
     claims.set("email", Json::string(user.email));
-    claims.set("email_verified", Json::boolean(!user.email.empty()));
+    // No email verification flow exists, so this is honestly false
+    // in both backends until one does.
+    claims.set("email_verified", Json::boolean(false));
   }
   return claims;
 }
@@ -4031,7 +4555,10 @@ static bool oauthIssueTokensLocked(const std::string& issuer,
   idClaims.set("at_hash", Json::string(b64UrlEncode(atHash)));
   if (!signRs256Jwt(key, idClaims, out.idToken)) return false;
 
-  out.refreshToken = "hacko_rt_" + b64UrlEncode(randomBytes(32));
+  // Refresh tokens are only issued for offline_access grants.
+  bool wantRefresh = containsId(scopes, "offline_access");
+  if (wantRefresh)
+    out.refreshToken = "hacko_rt_" + b64UrlEncode(randomBytes(32));
   Json accessData = Json::object();
   accessData.set("tokenHash",
       Json::string(toHex(sha256(out.accessToken))));
@@ -4048,6 +4575,10 @@ static bool oauthIssueTokensLocked(const std::string& issuer,
   oauthPutExtraLocked("oauth_access", user.id,
                       toHex(sha256(out.accessToken)), accessData);
 
+  if (!wantRefresh) {
+    out.expiresIn = OAUTH_ACCESS_SECONDS;
+    return true;
+  }
   Json refreshData = Json::object();
   refreshData.set("tokenHash",
       Json::string(toHex(sha256(out.refreshToken))));
@@ -4074,7 +4605,8 @@ static Json oauthTokenJson(const OAuthTokens& tokens,
   root.set("access_token", Json::string(tokens.accessToken));
   root.set("token_type", Json::string("Bearer"));
   root.set("expires_in", Json::number(static_cast<double>(tokens.expiresIn)));
-  root.set("refresh_token", Json::string(tokens.refreshToken));
+  if (!tokens.refreshToken.empty())
+    root.set("refresh_token", Json::string(tokens.refreshToken));
   root.set("id_token", Json::string(tokens.idToken));
   root.set("scope", Json::string(oauthJoinScopes(scopes)));
   return root;
@@ -4359,6 +4891,7 @@ static std::string oauthScopeText(const std::vector<std::string>& scopes) {
     else if (scope == "profile") text = "Your name and username";
     else if (scope == "email") text = "Your email address";
     else if (scope == "offline_access") text = "Stay signed in";
+    else if (scope == "groups") text = "Your groups and role";
     out += "<li>" + htmlEscape(text) + "</li>";
   }
   return out;
@@ -4563,6 +5096,13 @@ static bool oauthFormAuthenticate(
         status = 409;
         return false;
       }
+      if (inviteOnlySignup() &&
+          !signupInviteOkLocked(
+              trim(oauthFormValue(form, "inviteCode")), fresh.id, true)) {
+        error = "Signup is invite only.";
+        status = 403;
+        return false;
+      }
       bool anyReal = false;
       for (auto& candidate : g_db.users)
         if (!candidate.bot) anyReal = true;
@@ -4635,13 +5175,17 @@ static bool oauthFormAuthenticate(
     return false;
   }
   if (user.totpEnabled) {
-    std::string secret;
-    bool secretOk = decryptField(user.totpSecretEnc, secret);
     std::string code = oauthFormValue(form, "totp");
-    if (!secretOk || !totpVerify(secret, code, nowSec())) {
+    bool totpOk;
+    {
       std::lock_guard<std::mutex> lock(g_dbMutex);
-      recordLoginLocked(user.id, username, clientIp(req), false);
-      saveDbLocked();
+      totpOk = checkTotpLocked(user.id, user.totpSecretEnc, code, true);
+      if (!totpOk) {
+        recordLoginLocked(user.id, username, clientIp(req), false);
+        saveDbLocked();
+      }
+    }
+    if (!totpOk) {
       error = "Enter your 2FA code.";
       return false;
     }
@@ -4782,6 +5326,12 @@ static OAuthGrantResult oauthRefreshGrant(const std::string& issuer,
   }
   std::vector<std::string> scopes =
       oauthSplitScopes(data.getStr("scope"));
+  if (!containsId(scopes, "offline_access")) {
+    oauthRevokeFamilyLocked(family);
+    saveDbLocked();
+    result.description = "Refresh token was not granted offline access.";
+    return result;
+  }
   if (!scopeRaw.empty()) {
     std::vector<std::string> wanted = oauthSplitScopes(scopeRaw);
     for (auto& scope : wanted) {
@@ -4881,10 +5431,11 @@ static Response handleOAuthProvider(const Request& req) {
     root.set("id_token_signing_alg_values_supported",
              oauthStrArray({"RS256"}));
     root.set("scopes_supported", oauthStrArray(
-        {"openid", "profile", "email", "offline_access"}));
+        {"openid", "profile", "email", "offline_access", "groups"}));
     root.set("claims_supported", oauthStrArray(
         {"sub", "preferred_username", "name", "email",
-         "email_verified", "picture", "auth_time", "nonce", "at_hash"}));
+         "email_verified", "picture", "role", "admin", "owner", "groups",
+         "auth_time", "nonce", "at_hash"}));
     root.set("code_challenge_methods_supported", oauthStrArray({"S256"}));
     root.set("token_endpoint_auth_methods_supported", oauthStrArray(
         {"client_secret_basic", "client_secret_post", "none"}));
@@ -5237,6 +5788,7 @@ static Response handleOAuthProvider(const Request& req) {
     std::string state = oauthFormValue(values, "state");
     std::string clientId = oauthFormValue(values, "client_id");
     bool hintOk = false;
+    std::string hintSubject;
     if (!idTokenHint.empty()) {
       Json jwks, claims;
       std::string verifyError;
@@ -5264,6 +5816,8 @@ static Response handleOAuthProvider(const Request& req) {
       hintOk = !clientId.empty() &&
           verifyRs256Jwt(idTokenHint, jwks, issuer, clientId, "",
                          nowSec(), claims, verifyError);
+      if (hintOk) hintSubject = claims.getStr("sub");
+      else hintSubject.clear();
     }
     std::string origin = requestOrigin(req);
     bool redirectOk = postLogout.empty() ||
@@ -5283,6 +5837,10 @@ static Response handleOAuthProvider(const Request& req) {
                             "Redirect URI is not valid.", empty);
     }
     AuthContext auth = authenticate(req);
+    // A hint for a different account must not sign this session out
+    // (and must not skip the confirmation / CSRF checks).
+    if (hintOk && auth.ok && hintSubject != auth.user.id) hintOk = false;
+    if (hintOk && !auth.ok) hintOk = false;
     if (req.method == "GET" && auth.ok && !hintOk) {
       Response res;
       std::string csrf = oauthCsrfToken(req, &res);
@@ -5319,7 +5877,9 @@ static Response handleOAuthProvider(const Request& req) {
       if (!refreshToken.empty() && refreshToken.size() <= 8192) {
         Json data;
         std::string hash = toHex(sha256(refreshToken));
-        if (oauthExtraDataLocked("oauth_refresh", hash, data))
+        if (oauthExtraDataLocked("oauth_refresh", hash, data) &&
+            ((auth.ok && data.getStr("userId") == auth.user.id) ||
+             (hintOk && data.getStr("userId") == hintSubject)))
           oauthRevokeFamilyLocked(data.getStr("familyId"));
       }
       saveDbLocked();
@@ -5382,7 +5942,8 @@ static bool handleOAuthAdmin(const Request& req, const AuthContext& auth,
       route == "/api/admin/oauth/keys/rotate";
   if (!clientsRoute && !clientRoute && !rotateSecretRoute && !keysRoute)
     return false;
-  if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+  if (user.role != "owner")
+    return featErr(out, 403, "Workspace owner only.");
   if (!rateAllow("oauth-admin:" + user.id, 120, 3600))
     return featErr(out, 429, "Slow down a bit.");
 
@@ -5720,6 +6281,21 @@ static Response handleOidcPublic(const Request& req) {
                     config.clientId.empty())))
     return oidcFail(req, 404, "SSO is not enabled.");
   if (route == "/api/auth/oidc/start") {
+    auto startQuery = parseQuery(req.query);
+    std::string linkParam = startQuery.count("link")
+        ? toLower(startQuery["link"]) : "";
+    std::string intentParam = startQuery.count("intent")
+        ? toLower(startQuery["intent"]) : "";
+    bool linkIntent = linkParam == "1" || linkParam == "true" ||
+                      linkParam == "yes" || intentParam == "link" ||
+                      intentParam == "1";
+    AuthContext linkAuth;
+    if (linkIntent) {
+      linkAuth = authenticate(req);
+      if (!linkAuth.ok)
+        return oidcFail(req, 401,
+            "Sign in with your password first, then link SSO.");
+    }
     OidcDiscovery discovery;
     std::string error;
     if (builtin) {
@@ -5739,6 +6315,23 @@ static Response handleOidcPublic(const Request& req) {
     std::string verifier = b64UrlEncode(randomBytes(32));
     std::string challenge = b64UrlEncode(sha256(verifier));
     std::string redirectUri = oidcRedirectUri(req, config);
+    if (linkIntent) {
+      // Link intent lives server-side, bound to this session and to
+      // the one state value.
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      Json intent = Json::object();
+      intent.set("userId", Json::string(linkAuth.user.id));
+      intent.set("sessionHash", Json::string(linkAuth.sessionHash));
+      intent.set("expires", Json::number(
+          static_cast<double>(nowMs() + 10LL * 60 * 1000)));
+      upsertExtraLocked("oidc_link_intent", linkAuth.user.id, "",
+                        toHex(sha256(state)), intent);
+      saveDbLocked();
+    }
+    std::string scopes = builtin
+        ? "openid email profile offline_access" : config.scopes;
+    if (scopes.find("openid") == std::string::npos)
+      scopes = "openid " + scopes;
     std::string location = discovery.authorizationEndpoint;
     location += location.find('?') == std::string::npos ? "?" : "&";
     location += formEncode({
@@ -5746,7 +6339,7 @@ static Response handleOidcPublic(const Request& req) {
         {"client_id", builtin ? std::string(OAUTH_BUILTIN_CLIENT)
                               : config.clientId},
         {"redirect_uri", redirectUri},
-        {"scope", "openid email profile offline_access"},
+        {"scope", scopes},
         {"state", state},
         {"nonce", nonce},
         {"code_challenge", challenge},
@@ -5869,8 +6462,11 @@ static Response handleOidcPublic(const Request& req) {
     std::string email = trim(claims.getStr("email"));
     if (!validEmail(email) || email.empty()) email.clear();
     const Json* emailVerified = claims.find("email_verified");
-    bool emailUnverified = emailVerified &&
-        emailVerified->type == Json::Bool && !emailVerified->b;
+    // Only an explicit true counts. A missing or string claim is
+    // not verified, so the email cannot link or be stored.
+    bool emailIsVerified = emailVerified &&
+        emailVerified->type == Json::Bool && emailVerified->b;
+    if (!emailIsVerified) email.clear();
     std::string displayName = trim(claims.getStr("name"));
     if (displayName.size() > 40 || hasControl(displayName, false) ||
         !validUtf8(displayName))
@@ -5892,10 +6488,79 @@ static Response handleOidcPublic(const Request& req) {
             extra.targetId == identityTarget)
           identity = &extra;
       if (identity) user = findUserMutLocked(identity->ownerId);
-      if (!user && !email.empty() && !emailUnverified) {
+      // Signed-in link flow: intent stored server-side at start,
+      // bound to that session. Links to that account and no other.
+      {
+        std::string intentTarget = toHex(sha256(state));
+        Extra* intentExtra = nullptr;
+        for (auto& extra : g_db.extras)
+          if (extra.kind == "oidc_link_intent" &&
+              extra.targetId == intentTarget)
+            intentExtra = &extra;
+        if (intentExtra) {
+          Json intent;
+          extraData(*intentExtra, intent);
+          std::string intentUserId = intent.getStr("userId");
+          std::string intentSession = intent.getStr("sessionHash");
+          long long intentExpires = intent.getInt("expires");
+          g_db.extras.erase(std::remove_if(
+              g_db.extras.begin(), g_db.extras.end(),
+              [&](const Extra& e) {
+                return e.kind == "oidc_link_intent" &&
+                       e.targetId == intentTarget;
+              }), g_db.extras.end());
+          AuthContext auth;
+          {
+            // authenticate() takes the mutex, so check the session
+            // directly here instead.
+            std::string token = req.cookie("hacko_session");
+            std::string hash = isHexToken(token)
+                ? toHex(sha256(token)) : "";
+            auto sessionIt = g_db.sessions.find(hash);
+            if (sessionIt != g_db.sessions.end() &&
+                sessionIt->second.expires > nowSec()) {
+              const User* sessionUser =
+                  findUserLocked(sessionIt->second.userId);
+              if (sessionUser && !sessionUser->bot &&
+                  !sessionUser->banned) {
+                auth.user = *sessionUser;
+                auth.sessionHash = hash;
+                auth.ok = true;
+              }
+            }
+          }
+          if (!auth.ok || auth.sessionHash != intentSession ||
+              auth.user.id != intentUserId ||
+              intentExpires <= nowMs())
+            return oidcFail(req, 403,
+                "Sign in with your password first, then link SSO.");
+          if (user && user->id != auth.user.id)
+            return oidcFail(req, 403,
+                "That SSO account is already linked to another user.");
+          if (!email.empty()) {
+            for (auto& candidate : g_db.users) {
+              if (candidate.bot || candidate.email.empty()) continue;
+              if (toLower(candidate.email) == toLower(email) &&
+                  candidate.id != auth.user.id &&
+                  isAdminOrAbove(candidate))
+                return oidcFail(req, 403,
+                    "Sign in with your password first, then link SSO.");
+            }
+          }
+          user = findUserMutLocked(auth.user.id);
+        }
+      }
+      // Built-in provider: sub is the Hacko user id, already
+      // authenticated by password in the authorize step.
+      if (!user && builtin) user = findUserMutLocked(sub);
+      if (!user && !email.empty()) {
         for (auto& candidate : g_db.users) {
           if (candidate.bot || candidate.email.empty()) continue;
           if (toLower(candidate.email) == toLower(email)) {
+            // Never auto-link an admin or owner by email claim.
+            if (isAdminOrAbove(candidate))
+              return oidcFail(req, 403,
+                  "Sign in with your password first, then link SSO.");
             user = &candidate;
             break;
           }
@@ -5905,6 +6570,13 @@ static Response handleOidcPublic(const Request& req) {
       if (user && user->banned)
         return oidcFail(req, 403, "This account is deactivated.");
       if (!user) {
+        if (inviteOnlySignup()) {
+          bool anyReal = false;
+          for (auto& candidate : g_db.users)
+            if (!candidate.bot) anyReal = true;
+          if (anyReal)
+            return oidcFail(req, 403, "Signup is invite only.");
+        }
         std::string base = sanitizeSsoUsername(
             claims.getStr("preferred_username"));
         if (!validUsername(base) && !email.empty())
@@ -6298,6 +6970,47 @@ static std::string applyScimUserFieldsLocked(User& user, const Json& body,
   status = 400;
   Json scimData = scimUserDataLocked(user.id);
   bool scimDataChanged = false;
+  // SCIM must never take over an admin or the owner. Check before any
+  // field mutates, so a refused replace leaves the account untouched.
+  // Same-value fields are fine.
+  if (!isCreate && isAdminOrAbove(user)) {
+    const Json* passwordField = body.find("password");
+    if (passwordField && passwordField->type == Json::Str &&
+        !passwordField->str.empty()) {
+      status = 403;
+      return "Admin passwords cannot be set over SCIM.";
+    }
+    if (body.find("emails")) {
+      std::string email = scimEmailFrom(body);
+      if (toLower(email) != toLower(user.email)) {
+        status = 403;
+        return "Admin email cannot be changed over SCIM.";
+      }
+    }
+    const Json* userNameField = body.find("userName");
+    if (userNameField && userNameField->type == Json::Str) {
+      std::string userName = trim(userNameField->str);
+      std::string candidate = sanitizeSsoUsername(
+          userName.find('@') != std::string::npos
+              ? userName.substr(0, userName.find('@')) : userName);
+      std::string stored = scimData.getStr("userName");
+      if (candidate != user.username && userName != stored) {
+        status = 403;
+        return "Admin userName cannot be changed over SCIM.";
+      }
+    }
+    const Json* activeField = body.find("active");
+    if (activeField) {
+      bool active = true;
+      if (activeField->type == Json::Bool) active = activeField->b;
+      else if (activeField->type == Json::Str)
+        active = toLower(activeField->str) != "false";
+      if (!active) {
+        status = 403;
+        return "Admins cannot be deactivated over SCIM.";
+      }
+    }
+  }
   const Json* userNameField = body.find("userName");
   if (userNameField) {
     if (userNameField->type != Json::Str ||
@@ -6388,16 +7101,19 @@ static std::string applyScimUserFieldsLocked(User& user, const Json& body,
     else if (activeField->type == Json::Str)
       active = toLower(activeField->str) != "false";
     else return "active is not valid.";
-    if (!active && user.role == "owner")
-      return "The owner cannot be deactivated.";
-    user.banned = !active;
-    if (!active) {
-      for (auto it = g_db.sessions.begin(); it != g_db.sessions.end();)
-        it = it->second.userId == user.id ? g_db.sessions.erase(it)
-                                          : std::next(it);
+    if (!active && isAdminOrAbove(user)) {
+      status = 403;
+      return "Admins cannot be deactivated over SCIM.";
     }
+    user.banned = !active;
+    if (!active) revokeUserAccessLocked(user.id);
   }
   const Json* passwordField = body.find("password");
+  if (!isCreate && isAdminOrAbove(user) && passwordField &&
+      passwordField->type == Json::Str && !passwordField->str.empty()) {
+    status = 403;
+    return "Admin passwords cannot be set over SCIM.";
+  }
   if (passwordField && passwordField->type == Json::Str &&
       !passwordField->str.empty()) {
     if (!validPassword(passwordField->str))
@@ -6407,6 +7123,11 @@ static std::string applyScimUserFieldsLocked(User& user, const Json& body,
     user.hashHex = toHex(pbkdf2Sha256(passwordField->str, salt,
                                       PBKDF2_ITERATIONS, 32));
     user.iterations = PBKDF2_ITERATIONS;
+    if (!isCreate) {
+      // A provisioned password reset kills sessions, tokens, magic
+      // links and the old authenticator.
+      revokeUserCredentialsLocked(user.id, "", true);
+    }
   }
   if (scimDataChanged)
     upsertExtraLocked("scim_user", user.id, "", user.id, scimData);
@@ -6807,8 +7528,8 @@ static Response handleScim(const Request& req) {
         std::lock_guard<std::mutex> lock(g_dbMutex);
         const User* user = findUserLocked(id);
         if (!user || user->bot) return scimError(404, "User not found.");
-        if (user->role == "owner")
-          return scimError(400, "The owner cannot be deleted.");
+        if (isAdminOrAbove(*user))
+          return scimError(403, "Admins cannot be deleted over SCIM.");
         username = user->username;
         deleteUserLocked(id, false);
         saveDbLocked();
@@ -7342,10 +8063,54 @@ static Response handleWebhookPost(const Request& req, const std::string& webhook
     const Channel* channel = findChannelLocked(hook->channelId);
     if (!channel) return errorResponse(404, "Channel not found.");
     if (channel->archived) return errorResponse(403, "Channel is archived.");
+    // A webhook dies with its creator: banned, deleted, or no
+    // longer a member of the channel means it cannot post.
+    const User* creator = findUserLocked(hook->createdBy);
+    if (!creator || creator->bot || creator->banned ||
+        !isChannelMemberLocked(*channel, creator->id))
+      return errorResponse(403, "This webhook is disabled.");
+    // Word filter, read-only, slow mode and channel posting rules
+    // apply as if a plain member posted. Creator privileges do not
+    // let a webhook bypass them.
+    {
+      User asMember = *creator;
+      asMember.role = "member";
+      asMember.admin = false;
+      int blockStatus = 403;
+      std::string blockReason =
+          postBlockReasonLocked(asMember, hook->channelId, text,
+                                blockStatus);
+      if (!blockReason.empty())
+        return errorResponse(blockStatus, blockReason);
+      notePostedLocked(asMember, hook->channelId);
+    }
+    std::string displayName = username.empty() ? hook->name : username;
+    {
+      // No impersonating a real account, above all an admin or the
+      // owner: a name that matches one is labelled as a bot.
+      std::string wanted = toLower(displayName);
+      bool impersonates = wanted == "admin" || wanted == "owner" ||
+          wanted == "system" || wanted == "hacko" ||
+          wanted == "moderator" || wanted == "mod";
+      if (!impersonates) {
+        for (auto& candidate : g_db.users) {
+          if (candidate.bot) continue;
+          if (wanted == toLower(candidate.username) ||
+              (!candidate.displayName.empty() &&
+               wanted == toLower(candidate.displayName))) {
+            impersonates = true;
+            break;
+          }
+        }
+      }
+      if (impersonates &&
+          toLower(displayName).find("(bot)") == std::string::npos)
+        displayName += " (bot)";
+    }
     Message msg;
     msg.id = makeId("m"); msg.room = hook->channelId; msg.authorId = "u_hacko";
     msg.text = text; msg.ts = nowMs();
-    msg.webhookName = username.empty() ? hook->name : username;
+    msg.webhookName = displayName;
     room = msg.room;
     g_db.messages.push_back(msg);
     saveDbLocked();
@@ -7504,6 +8269,7 @@ static void backgroundLoop() {
             if (policy.filesOnly && m.attachments.empty()) continue;
             m.deleted = true;
             m.text.clear();
+            m.editHistory.clear();
             m.attachments.clear();
             m.pinned = false;
             work++;
@@ -7571,6 +8337,9 @@ static std::string unfurlUrl(const std::string& url, std::string& title,
   hc::Options opts;
   const char* allowPrivate = std::getenv("HACKO_UNFURL_ALLOW_PRIVATE");
   opts.allowPrivate = allowPrivate && std::string(allowPrivate) == "1";
+  // Standard ports only, redirect hops included. The private test
+  // flag keeps local fixture servers on random ports working.
+  opts.standardPortsOnly = !opts.allowPrivate;
   const char* insecure = std::getenv("HACKO_UNFURL_ALLOW_INSECURE_TLS");
   opts.verifyTls = !(insecure && std::string(insecure) == "1");
   opts.maxBodyBytes = 256 * 1024;
@@ -7966,7 +8735,8 @@ static bool handleRealFeatures(const Request& req, const AuthContext& auth,
     return true;
   }
   if ((route == "/api/admin/scim/tokens" || route == "/api/admin/scim-token") && method == "POST") {
-    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!isOwner(user))
+      return featErr(out, 403, "Only the owner can do that.");
     std::string label = trim(body.getStr("label"));
     if (label.size() > 80 || hasControl(label, false) || !validUtf8(label))
       return featErr(out, 400, "Label is not valid.");
@@ -8003,7 +8773,8 @@ static bool handleRealFeatures(const Request& req, const AuthContext& auth,
   }
   if (parts.size() == 5 && parts[0] == "api" && parts[1] == "admin" &&
       parts[2] == "scim" && parts[3] == "tokens" && method == "DELETE") {
-    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!isOwner(user))
+      return featErr(out, 403, "Workspace owner only.");
     std::lock_guard<std::mutex> lock(g_dbMutex);
     size_t before = g_db.extras.size();
     g_db.extras.erase(std::remove_if(
@@ -8020,7 +8791,8 @@ static bool handleRealFeatures(const Request& req, const AuthContext& auth,
   }
 
   if (route == "/api/admin/scim-token" && method == "DELETE") {
-    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!isOwner(user))
+      return featErr(out, 403, "Workspace owner only.");
     std::lock_guard<std::mutex> lock(g_dbMutex);
     g_db.extras.erase(std::remove_if(
         g_db.extras.begin(), g_db.extras.end(),
@@ -8060,18 +8832,50 @@ static bool handleRealFeatures(const Request& req, const AuthContext& auth,
     cfg.set("label", Json::string(
         config.providerName.empty() && config.mode == "builtin"
             ? "Hacko SSO" : config.providerName));
+    cfg.set("scopes", Json::string(config.scopes));
     cfg.set("startUrl", Json::string("/api/auth/oidc/start"));
     cfg.set("callbackPath", Json::string("/api/auth/oidc/callback"));
     cfg.set("callbackUrl", Json::string(oidcRedirectUri(req, config)));
     Json root = Json::object();
-    root.set("config", cfg);
-    root.set("oidc", cfg);
+    if (isOwner(user)) {
+      cfg.set("readOnly", Json::boolean(false));
+      cfg.set("canEdit", Json::boolean(true));
+      root.set("config", cfg);
+      root.set("oidc", cfg);
+      root.set("readOnly", Json::boolean(false));
+      root.set("canEdit", Json::boolean(true));
+    } else {
+      // Non-owner admins see status only, never the client setup.
+      Json status = Json::object();
+      status.set("enabled", cfg.find("enabled")
+          ? *cfg.find("enabled") : Json::boolean(false));
+      status.set("mode", Json::string(config.mode));
+      status.set("builtin", Json::boolean(config.mode == "builtin"));
+      status.set("configured", Json::boolean(config.configured));
+      status.set("issuer", Json::string(config.issuer));
+      status.set("providerName", Json::string(
+          config.providerName.empty() && config.mode == "builtin"
+              ? "Hacko SSO" : config.providerName));
+      status.set("label", Json::string(
+          config.providerName.empty() && config.mode == "builtin"
+              ? "Hacko SSO" : config.providerName));
+      status.set("readOnly", Json::boolean(true));
+      status.set("canEdit", Json::boolean(false));
+      root.set("config", status);
+      root.set("oidc", status);
+      root.set("readOnly", Json::boolean(true));
+      root.set("canEdit", Json::boolean(false));
+    }
+    root.set("configured", Json::boolean(config.configured));
+    root.set("mode", Json::string(config.mode));
+    root.set("enabled", Json::boolean(config.mode != "off" &&
+        (config.mode == "builtin" || config.enabled)));
     out = jsonResponse(200, root);
     return true;
   }
   if (route == "/api/admin/oidc" &&
       (method == "PUT" || method == "PATCH" || method == "POST")) {
-    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!isOwner(user)) return featErr(out, 403, "Only the owner can do that.");
     if (!bodyFieldIs(body, "enabled", Json::Bool) ||
         !bodyFieldIs(body, "mode", Json::Str) ||
         !bodyFieldIs(body, "label", Json::Str) ||
@@ -8108,6 +8912,32 @@ static bool handleRealFeatures(const Request& req, const AuthContext& auth,
       next.providerName = trim(body.getStr("providerName"));
     if (body.find("label") && !trim(body.getStr("label")).empty())
       next.providerName = trim(body.getStr("label"));
+    if (body.find("scopes")) {
+      std::string scopes;
+      const Json* field = body.find("scopes");
+      if (field->type == Json::Str) scopes = trim(field->str);
+      else if (field->type == Json::Arr) {
+        for (auto& item : field->arr)
+          if (item.type == Json::Str) {
+            if (!scopes.empty()) scopes += " ";
+            scopes += trim(item.str);
+          }
+      } else {
+        return featErr(out, 400, "Scopes are not valid.");
+      }
+      if (scopes.empty() || scopes.size() > 200 ||
+          hasControl(scopes, false) || !validUtf8(scopes))
+        return featErr(out, 400, "Scopes are not valid.");
+      for (char c : scopes) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == ' ' || c == '_' ||
+                  c == '-' || c == '.' || c == ':';
+        if (!ok) return featErr(out, 400, "Scopes are not valid.");
+      }
+      if (scopes.find("openid") == std::string::npos)
+        scopes = "openid " + scopes;
+      next.scopes = scopes;
+    }
     std::string newSecret = body.getStr("clientSecret");
     bool secretGiven = body.find("clientSecret") && !newSecret.empty();
     if (next.clientId.size() > 200 || hasControl(next.clientId, false))
@@ -8121,7 +8951,9 @@ static bool handleRealFeatures(const Request& req, const AuthContext& auth,
     if (!next.redirectUri.empty()) {
       hc::Url redirect;
       if (!hc::parseUrl(next.redirectUri, redirect) ||
-          (redirect.scheme == "http" && !oidcAllowHttp()))
+          (redirect.scheme != "https" &&
+           !(redirect.scheme == "http" &&
+             (oidcAllowHttp() || oidcLoopbackHost(redirect.host)))))
         return featErr(out, 400, "Redirect URL must use https.");
     }
     if (next.mode == "external" && !next.issuer.empty()) {
@@ -8141,6 +8973,7 @@ static bool handleRealFeatures(const Request& req, const AuthContext& auth,
     data.set("clientId", Json::string(next.clientId));
     data.set("redirectUri", Json::string(next.redirectUri));
     data.set("providerName", Json::string(next.providerName));
+    data.set("scopes", Json::string(next.scopes));
     if (secretGiven) {
       data.set("clientSecretEnc",
                Json::string(encryptField(newSecret)));
@@ -8169,6 +9002,9 @@ static bool handleRealFeatures(const Request& req, const AuthContext& auth,
             Json::boolean(secretGiven || current.hasSecret));
     cfg.set("redirectUri", Json::string(next.redirectUri));
     cfg.set("providerName", Json::string(next.providerName));
+    cfg.set("scopes", Json::string(next.scopes));
+    cfg.set("readOnly", Json::boolean(false));
+    cfg.set("canEdit", Json::boolean(true));
     cfg.set("startUrl", Json::string("/api/auth/oidc/start"));
     cfg.set("callbackPath", Json::string("/api/auth/oidc/callback"));
     cfg.set("callbackUrl", Json::string(oidcRedirectUri(req, next)));
@@ -8180,7 +9016,7 @@ static bool handleRealFeatures(const Request& req, const AuthContext& auth,
     return true;
   }
   if (route == "/api/admin/oidc" && method == "DELETE") {
-    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!isOwner(user)) return featErr(out, 403, "Only the owner can do that.");
     std::lock_guard<std::mutex> lock(g_dbMutex);
     g_db.extras.erase(std::remove_if(
         g_db.extras.begin(), g_db.extras.end(),
@@ -8199,7 +9035,8 @@ static bool handleRealFeatures(const Request& req, const AuthContext& auth,
 
   // Admin: encryption key info and master key rotation.
   if (route == "/api/admin/ekm" && method == "GET") {
-    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!isOwner(user))
+      return featErr(out, 403, "Workspace owner only.");
     Json root = Json::object();
     root.set("envelope", Json::boolean(true));
     root.set("algorithm", Json::string("AES-256-GCM"));
@@ -8212,7 +9049,8 @@ static bool handleRealFeatures(const Request& req, const AuthContext& auth,
   if ((route == "/api/admin/ekm/rotate" ||
        route == "/api/admin/keys/rotate" ||
        route == "/api/admin/key-rotation") && method == "POST") {
-    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!isOwner(user))
+      return featErr(out, 403, "Workspace owner only.");
     std::string rawKey = body.getStr("newMasterKey");
     if (rawKey.empty()) rawKey = body.getStr("newKey");
     if (rawKey.empty()) rawKey = body.getStr("key");
@@ -9664,27 +10502,37 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
     if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
     std::lock_guard<std::mutex> lock(g_dbMutex);
     pruneAuthExtrasLocked();
-    Json links = Json::array();
+    Json list = Json::array();
+    bool migrated = false;
     for (auto& extra : g_db.extras) {
       if (extra.kind != "magic_link") continue;
       Json data;
       if (!extraData(extra, data)) continue;
-      if (data.getBool("used") || data.getInt("expires") <= nowSec())
-        continue;
-      std::string token;
-      if (!decryptField(data.getStr("tokenEnc"), token) || token.empty())
-        continue;
-      Json entry = Json::object();
-      entry.set("id", Json::string(extra.id));
-      entry.set("username", Json::string(data.getStr("username")));
-      entry.set("url", Json::string("/?magic=" + token));
-      entry.set("expires",
-                Json::number(static_cast<double>(data.getInt("expires"))));
-      links.arr.push_back(entry);
+      if (data.find("tokenEnc")) {
+        // Legacy rows stored a usable token. Drop it.
+        jsonRemoveKey(data, "tokenEnc");
+        extra.dataJson = jsonStringify(data);
+        extra.updated = nowMs();
+        migrated = true;
+      }
+      if (data.getBool("used")) continue;
+      const User* target = findUserLocked(extra.ownerId);
+      // Metadata only. No token, no URL, no hash leaves the server.
+      Json item = Json::object();
+      item.set("id", Json::string(extra.id));
+      item.set("userId", Json::string(extra.ownerId));
+      item.set("username",
+               Json::string(target ? target->username : ""));
+      item.set("created",
+               Json::number(static_cast<double>(extra.created)));
+      item.set("expiresAt",
+               Json::number(static_cast<double>(data.getInt("expires"))));
+      list.arr.push_back(item);
     }
-    saveDbLocked();
+    if (migrated) saveDbLocked();
     Json root = Json::object();
-    root.set("links", links);
+    root.set("links", list);
+    root.set("magicLinks", list);
     out = jsonResponse(200, root);
     return true;
   }
@@ -9727,6 +10575,22 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
   // ---- Passkeys ----
   if ((route == "/api/auth/passkey/register/options" ||
        route == "/api/auth/passkeys/register/options") && method == "POST") {
+    if (!rateAllow("passkey-reauth:" + user.id, 10, 600))
+      return featErr(out, 429, "Slow down a bit.");
+    {
+      User freshCopy;
+      {
+        std::lock_guard<std::mutex> lock(g_dbMutex);
+        const User* fresh = findUserLocked(user.id);
+        if (!fresh) return featErr(out, 401, "Not logged in.");
+        freshCopy = *fresh;
+      }
+      std::string password = body.getStr("password");
+      if (password.empty()) password = body.getStr("currentPassword");
+      if (!checkPassword(freshCopy, password))
+        return featErr(out, 401,
+                       "Enter your password to add a passkey.");
+    }
     std::string rpId = rpIdFromRequest(req);
     Json exclude = Json::array();
     std::string challenge;
@@ -9742,7 +10606,8 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
         cred.set("id", Json::string(data.getStr("credId")));
         exclude.arr.push_back(cred);
       }
-      challenge = createPasskeyChallengeLocked(user.id, "register", rpId);
+      challenge = createPasskeyChallengeLocked(user.id, "register", rpId,
+                                               nowMs());
       saveDbLocked();
     }
     Json root = Json::object();
@@ -9813,9 +10678,11 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
       return featErr(out, 401, "Passkey setup failed.");
     std::lock_guard<std::mutex> lock(g_dbMutex);
     std::string boundUserId;
+    long long reauthAt = 0;
     if (!consumePasskeyChallengeLocked(challengeB64, "register", rpId,
-                                       boundUserId) ||
-        boundUserId != user.id) {
+                                       boundUserId, &reauthAt) ||
+        boundUserId != user.id ||
+        !(reauthAt > nowMs() - 5LL * 60 * 1000)) {
       saveDbLocked();
       return featErr(out, 401, "Passkey setup failed.");
     }
@@ -9893,6 +10760,22 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
       (parts.size() == 4 && parts[0] == "api" && parts[1] == "auth" &&
        (parts[2] == "passkey" || parts[2] == "passkeys") &&
        method == "DELETE")) {
+    if (!rateAllow("passkey-reauth:" + user.id, 10, 600))
+      return featErr(out, 429, "Slow down a bit.");
+    {
+      User freshCopy;
+      {
+        std::lock_guard<std::mutex> lock(g_dbMutex);
+        const User* fresh = findUserLocked(user.id);
+        if (!fresh) return featErr(out, 401, "Not logged in.");
+        freshCopy = *fresh;
+      }
+      std::string password = body.getStr("password");
+      if (password.empty()) password = body.getStr("currentPassword");
+      if (!checkPassword(freshCopy, password))
+        return featErr(out, 401,
+                       "Enter your password to remove a passkey.");
+    }
     std::string id = parts.size() == 4
         ? parts[3]
         : (query.count("id") ? query.at("id") : body.getStr("id"));
@@ -10219,12 +11102,16 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
         if (after > 0 && file.created <= after) continue;
         if (!matchesTerms(file.name, file.type)) continue;
         std::string room;
-        for (auto& message : g_db.messages)
+        for (auto& message : g_db.messages) {
+          if (message.deleted) continue;
+          if (!canAccessRoomLocked(user, message.room)) continue;
           for (auto& attachment : message.attachments)
             if (attachment.id == file.id) room = message.room;
+        }
         if (!inFilter.empty()) {
           const Channel* channel = findChannelLocked(room);
-          if (!channel || toLower(channel->name) != inFilter) continue;
+          if (!channel || (toLower(channel->name) != inFilter &&
+                           channel->id != inFilter)) continue;
         }
         Hit hit;
         hit.type = "file";
@@ -10677,6 +11564,7 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
     std::map<std::string, long long> byDay, byChannel, byUser;
     for (auto& message : g_db.messages) {
       if (message.deleted) continue;
+      if (message.room.rfind("dm.", 0) == 0) continue;
       messages++;
       byDay[dayStringUtc(message.ts)]++;
       byChannel[message.room]++;
@@ -10737,7 +11625,7 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
     static const char* actions[] = {"deactivate_users", "activate_users",
                                     "archive_channels",
                                     "unarchive_channels",
-                                    "reset_password"};
+                                    "reset_password", "delete_extra"};
     bool actionOk = false;
     for (auto* a : actions) if (action == a) actionOk = true;
     if (!actionOk) return featErr(out, 400, "Action is not valid.");
@@ -10768,27 +11656,55 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
                       Json::number(static_cast<double>(expiresAt)));
             ok = true;
           }
+        } else if (action == "delete_extra") {
+          Extra* item = nullptr;
+          for (auto& extra : g_db.extras)
+            if (extra.id == id) item = &extra;
+          if (!item) error = "Item not found.";
+          else if (!isOwner(user)) {
+            std::string ownerId;
+            for (auto& candidate : g_db.users)
+              if (!candidate.bot && candidate.role == "owner")
+                ownerId = candidate.id;
+            bool protectedKind = extraOwnerOnlyKind(item->kind) ||
+                extraScope(item->kind) == 4 ||
+                extraScope(item->kind) == 1 ||
+                item->kind == "api_token" ||
+                item->kind == "password_reset" ||
+                item->kind == "bulk_action" ||
+                item->kind.rfind("audit", 0) == 0;
+            if (protectedKind || item->ownerId == ownerId)
+              error = "Only the owner can delete that item.";
+            else if (!canModifyExtraLocked(user, *item, true))
+              error = "You cannot do that.";
+          }
+          if (error.empty()) {
+            g_db.extras.erase(std::remove_if(
+                g_db.extras.begin(), g_db.extras.end(),
+                [&](const Extra& e) { return e.id == id; }),
+                g_db.extras.end());
+            ok = true;
+          }
         } else if (action == "deactivate_users" ||
                    action == "activate_users") {
           User* target = findUserMutLocked(id);
           if (!target || target->bot) error = "User not found.";
           else if (action == "deactivate_users" &&
-                   (id == user.id || target->role == "owner"))
-            error = "You cannot deactivate yourself or the owner.";
+                   (id == user.id || target->role == "owner" ||
+                    (!isOwner(user) && isAdminOrAbove(*target))))
+            error = "You cannot deactivate yourself or an admin.";
           else {
             target->banned = action == "deactivate_users";
-            if (target->banned) {
-              for (auto it = g_db.sessions.begin();
-                   it != g_db.sessions.end();) {
-                if (it->second.userId == id) it = g_db.sessions.erase(it);
-                else ++it;
-              }
-            }
+            if (target->banned) revokeUserAccessLocked(id);
             ok = true;
           }
         } else {
           Channel* channel = findChannelMutLocked(id);
           if (!channel) error = "Channel not found.";
+          else if (channel->isPrivate && !isOwner(user) &&
+                   !containsId(channel->members, user.id))
+            error = "Only channel members or the owner can do that "
+                    "to a private channel.";
           else {
             channel->archived = action == "archive_channels";
             ok = true;
@@ -10813,7 +11729,8 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
     return true;
   }
   if (route == "/api/admin/auth-policy" && method == "GET") {
-    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!isOwner(user))
+      return featErr(out, 403, "Workspace owner only.");
     std::lock_guard<std::mutex> lock(g_dbMutex);
     Json policy = authPolicyJson(loadAuthPolicyLocked());
     Json root = policy;
@@ -10823,7 +11740,8 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
   }
   if (route == "/api/admin/auth-policy" &&
       (method == "PATCH" || method == "POST" || method == "PUT")) {
-    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!isOwner(user))
+      return featErr(out, 403, "Workspace owner only.");
     const Json* source = body.find("policy");
     const Json& fields = source && source->type == Json::Obj ? *source : body;
     std::lock_guard<std::mutex> lock(g_dbMutex);
@@ -11059,7 +11977,8 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
     return true;
   }
   if (route == "/api/workflows/v2/trigger" && method == "POST") {
-    if (!rateAllow("workflow-v2:" + user.id, 60, 60))
+    if (!rateAllow("workflow-trigger:" + user.id, 30, 60) ||
+        !rateAllow("workflow-trigger-ip:" + req.ip, 60, 60))
       return featErr(out, 429, "Slow down a bit.");
     std::string type = trim(body.getStr("type", "reaction"));
     if (type != "reaction" && type != "keyword")
@@ -11076,6 +11995,17 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
           message = &candidate;
       if (!message || !canAccessRoomLocked(user, message->room))
         return featErr(out, 404, "Message not found.");
+      std::string bodyRoom = trim(body.getStr("room"));
+      if (!bodyRoom.empty() && bodyRoom != message->room)
+        return featErr(out, 403, "That message is not in that channel.");
+      if (!isJoinedRoomLocked(user, message->room))
+        return featErr(out, 403, "No access to that channel.");
+      if (type == "reaction") {
+        auto reactionIt = message->reactions.find(emoji);
+        if (emoji.empty() || reactionIt == message->reactions.end() ||
+            !containsId(reactionIt->second, user.id))
+          return featErr(out, 403, "React to the message first.");
+      }
       std::string room = message->room;
       std::string messageText = message->text;
       std::string authorId = message->authorId;
@@ -11114,7 +12044,8 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
       }
       for (auto& workflow : matching) {
         const User* owner = findUserLocked(workflow.ownerId);
-        if (!owner || owner->bot) continue;
+        if (!owner || owner->bot || owner->banned ||
+            !canAccessRoomLocked(*owner, room)) continue;
         Json trigger = Json::object();
         trigger.set("type", Json::string(type));
         Json values = Json::object();
@@ -11180,7 +12111,7 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
     std::string botRoom;
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
-      if (!room.empty() && !canAccessRoomLocked(user, room))
+      if (!room.empty() && !isJoinedRoomLocked(user, room))
         return featErr(out, 403, "No access to that room.");
       bool appFound = false;
       bool buttonFound = actionId.empty();
@@ -11258,6 +12189,9 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
 
   // ---- Push subscriptions and test send ----
   if (route == "/api/push/subscribe" && method == "POST") {
+    if (!rateAllow("push-subscribe:" + user.id, 20, 3600) ||
+        !rateAllow("push-subscribe-ip:" + req.ip, 40, 3600))
+      return featErr(out, 429, "Slow down a bit.");
     std::string endpoint = trim(body.getStr("endpoint"));
     const Json* keys = body.find("keys");
     std::string p256dh = keys && keys->type == Json::Obj
@@ -11265,8 +12199,46 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
     std::string authKey = keys && keys->type == Json::Obj
         ? keys->getStr("auth") : body.getStr("auth");
     hc::Url parsed;
-    if (!hc::parseUrl(endpoint, parsed) || parsed.scheme != "https")
-      return featErr(out, 400, "Push endpoint must use https.");
+    if (!hc::parseUrl(endpoint, parsed) || parsed.scheme != "https" ||
+        parsed.port != 443)
+      return featErr(out, 400, "Push endpoint must use https on port 443.");
+    {
+      // Public hostname pattern: no IP literals, localhost, or
+      // internal names. HACKO_PUSH_ALLOW_HOSTS (comma separated
+      // host suffixes) narrows it to an allowlist when set.
+      std::string host = toLower(parsed.host);
+      bool ipLiteral = !host.empty() &&
+          host.find_first_not_of("0123456789.") == std::string::npos;
+      bool badHost = ipLiteral || host.find(':') != std::string::npos ||
+          host == "localhost" || host.find('.') == std::string::npos ||
+          (host.size() > 6 &&
+           host.compare(host.size() - 6, 6, ".local") == 0) ||
+          (host.size() > 9 &&
+           host.compare(host.size() - 9, 9, ".internal") == 0);
+      const char* allowHosts = std::getenv("HACKO_PUSH_ALLOW_HOSTS");
+      if (!badHost && allowHosts && std::string(allowHosts).size()) {
+        badHost = true;
+        std::string list = toLower(allowHosts);
+        size_t pos = 0;
+        while (pos <= list.size()) {
+          size_t comma = list.find(',', pos);
+          std::string suffix = trim(list.substr(
+              pos, comma == std::string::npos ? std::string::npos
+                                              : comma - pos));
+          if (!suffix.empty() &&
+              (host == suffix ||
+               (host.size() > suffix.size() &&
+                host.compare(host.size() - suffix.size(),
+                             suffix.size(), suffix) == 0 &&
+                host[host.size() - suffix.size() - 1] == '.')))
+            badHost = false;
+          if (comma == std::string::npos) break;
+          pos = comma + 1;
+        }
+      }
+      if (badHost)
+        return featErr(out, 400, "Push endpoint host is not allowed.");
+    }
     std::string uaPublic, authSecret;
     if (!b64UrlDecode(p256dh, uaPublic) || uaPublic.size() != 65 ||
         uaPublic[0] != 0x04 || !b64UrlDecode(authKey, authSecret) ||
@@ -11398,7 +12370,8 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
 
   // ---- Slack import and workspace export ----
   if (route == "/api/import/slack" && method == "POST") {
-    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!isOwner(user))
+      return featErr(out, 403, "Only the owner can do that.");
     const Json* usersField = body.find("users");
     const Json* channelsField = body.find("channels");
     const Json* messagesField = body.find("messages");
@@ -11652,7 +12625,8 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
   }
   if ((route == "/api/export/workspace" ||
        route == "/api/export/workspace.zip") && method == "GET") {
-    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!isOwner(user))
+      return featErr(out, 403, "Only the owner can do that.");
     Json root = Json::object();
     std::string channelsCsv = "id,name,topic,private,archived,members\n";
     std::string messagesCsv = "id,room,authorId,ts,text\n";
@@ -11781,7 +12755,9 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
   }
   if (route == "/api/password" && method == "POST") {
     std::string current = body.getStr("current");
-    std::string password = body.getStr("password");
+    if (current.empty()) current = body.getStr("currentPassword");
+    std::string password = body.getStr("newPassword");
+    if (password.empty()) password = body.getStr("password");
     if (!validPassword(password))
       return featErr(out, 400, "Password must be at least 8 characters.");
     User freshCopy;
@@ -11803,11 +12779,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       fresh->hashHex = toHex(hash);
       fresh->iterations = PBKDF2_ITERATIONS;
       notePasswordChangedLocked(user.id);
-      for (auto it = g_db.sessions.begin(); it != g_db.sessions.end();) {
-        if (it->second.userId == user.id && it->first != auth.sessionHash)
-          it = g_db.sessions.erase(it);
-        else ++it;
-      }
+      revokeUserCredentialsLocked(user.id, auth.sessionHash);
       saveDbLocked();
     }
     audit("password_changed", req.ip, user.username);
@@ -11937,13 +12909,43 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     return true;
   }
   if (route == "/api/totp/setup" && method == "POST") {
+    if (!rateAllow("totp-setup:" + user.id, 10, 600))
+      return featErr(out, 429, "Slow down a bit.");
+    User freshCopy;
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      const User* fresh = findUserLocked(user.id);
+      if (!fresh) return featErr(out, 401, "Not logged in.");
+      freshCopy = *fresh;
+    }
+    std::string password = body.getStr("password");
+    if (password.empty()) password = body.getStr("currentPassword");
+    if (!checkPassword(freshCopy, password))
+      return featErr(out, 401, "Wrong password.");
     std::string secret = base32Encode(randomBytes(20));
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
       User* fresh = findUserMutLocked(user.id);
       if (!fresh) return featErr(out, 401, "Not logged in.");
-      fresh->totpSecretEnc = encryptField(secret);
-      fresh->totpEnabled = false;
+      if (fresh->totpEnabled) {
+        std::string code = body.getStr("totp");
+        if (code.empty()) code = body.getStr("code");
+        if (code.empty()) code = body.getStr("currentTotp");
+        if (!checkTotpLocked(fresh->id, fresh->totpSecretEnc, code,
+                             true)) {
+          saveDbLocked();
+          return featErr(out, 401, "Enter your current 2FA code.");
+        }
+        fresh = findUserMutLocked(user.id);
+        if (!fresh) return featErr(out, 401, "Not logged in.");
+      }
+      // Pending secret only. The old secret and enabled flag stay
+      // until verify succeeds, so a stray setup cannot turn 2FA off.
+      Json pending = Json::object();
+      pending.set("secretEnc", Json::string(encryptField(secret)));
+      pending.set("expiresAt",
+                  Json::number(static_cast<double>(nowMs() + 600000)));
+      upsertExtraLocked("totp_pending", user.id, "", "", pending);
       saveDbLocked();
     }
     Json root = Json::object();
@@ -11959,13 +12961,36 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     if (code.empty()) code = body.getStr("totp");
     std::lock_guard<std::mutex> lock(g_dbMutex);
     User* fresh = findUserMutLocked(user.id);
-    if (!fresh || fresh->totpSecretEnc.empty())
+    if (!fresh) return featErr(out, 401, "Not logged in.");
+    std::string pendingEnc;
+    {
+      Extra* pending = findExtraLocked("totp_pending", user.id, "");
+      if (pending) {
+        Json data;
+        if (extraData(*pending, data) &&
+            data.getInt("expiresAt") > nowMs())
+          pendingEnc = data.getStr("secretEnc");
+      }
+    }
+    std::string secretEnc = pendingEnc.empty() ? fresh->totpSecretEnc
+                                               : pendingEnc;
+    if (secretEnc.empty())
       return featErr(out, 400, "Set up 2FA first.");
-    std::string secret;
-    if (!decryptField(fresh->totpSecretEnc, secret) ||
-        !totpVerify(secret, code, nowSec()))
+    if (!checkTotpLocked(user.id, secretEnc, code, false)) {
+      saveDbLocked();
       return featErr(out, 400, "That code is not right.");
+    }
+    fresh = findUserMutLocked(user.id);
+    if (!fresh) return featErr(out, 401, "Not logged in.");
+    fresh->totpSecretEnc = secretEnc;
     fresh->totpEnabled = true;
+    g_db.extras.erase(
+        std::remove_if(g_db.extras.begin(), g_db.extras.end(),
+            [&](const Extra& e) {
+              return e.kind == "totp_pending" && e.ownerId == user.id;
+            }),
+        g_db.extras.end());
+    resetTotpStateLocked(user.id);
     saveDbLocked();
     out = jsonResponse(200, okJson);
     return true;
@@ -12107,7 +13132,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     if (parts[3] == "history" && method == "GET" && parts.size() == 4) {
       std::lock_guard<std::mutex> lock(g_dbMutex);
       Message* msg = findMessageMutLocked(msgId);
-      if (!msg || !canAccessRoomLocked(user, msg->room))
+      if (!msg || msg->deleted || !canAccessRoomLocked(user, msg->room))
         return featErr(out, 404, "Message not found.");
       if (msg->authorId != user.id && !isModOrAbove(user))
         return featErr(out, 403, "Only the author or a mod can see edit history.");
@@ -12175,7 +13200,10 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     std::lock_guard<std::mutex> lock(g_dbMutex);
     Json list = Json::array();
     for (auto& c : g_db.channels) {
-      if (c.isPrivate) continue;
+      if (user.role == "guest") {
+        // Guests only see channels they are members of.
+        if (!canSeeChannelLocked(user, c)) continue;
+      } else if (c.isPrivate) continue;
       list.arr.push_back(channelJsonLocked(c, user));
     }
     Json root = Json::object(); root.set("channels", list);
@@ -12616,7 +13644,10 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       return featErr(out, 400, "User not found.");
     if (target->role == "owner")
       return featErr(out, 403, "The owner cannot be banned.");
+    if (!isOwner(user) && isAdminOrAbove(*target))
+      return featErr(out, 403, "Only the owner can ban an admin.");
     target->banned = banned;
+    if (banned) revokeUserAccessLocked(targetId);
     saveDbLocked();
     auditDetail(banned ? "user_banned" : "user_unbanned",
                 "ip=" + req.ip + " user=" + user.username +
@@ -12638,6 +13669,8 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       return featErr(out, 400, "User not found.");
     if (target->role == "owner")
       return featErr(out, 403, "The owner cannot be timed out.");
+    if (!isOwner(user) && isAdminOrAbove(*target))
+      return featErr(out, 403, "Only the owner can time out an admin.");
     target->timeoutUntil = minutes > 0
         ? nowMs() + static_cast<long long>(minutes * 60000) : 0;
     Json root = Json::object();
@@ -12657,13 +13690,16 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     if (role != "owner" && role != "admin" && role != "mod" && role != "member" &&
         role != "guest")
       return featErr(out, 400, "Role is not valid.");
-    if (role == "owner" && user.role != "owner")
-      return featErr(out, 403, "Only the owner can make another owner.");
+    if ((role == "owner" || role == "admin") && user.role != "owner")
+      return featErr(out, 403, "Only the owner can make an admin.");
     std::lock_guard<std::mutex> lock(g_dbMutex);
     User* target = findUserMutLocked(targetId);
     if (!target || target->bot) return featErr(out, 400, "User not found.");
     if (target->role == "owner" && user.role != "owner")
       return featErr(out, 403, "Only the owner can change the owner role.");
+    if (isAdminOrAbove(*target) && user.role != "owner" &&
+        target->id != user.id)
+      return featErr(out, 403, "Only the owner can change an admin role.");
     target->role = role;
     syncAdminFlag(*target);
     Json root = Json::object();
@@ -12703,7 +13739,8 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     return true;
   }
   if (route == "/api/admin/backup" && method == "GET") {
-    if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
+    if (!isOwner(user))
+      return featErr(out, 403, "Only the owner can do that.");
     if (g_useMysql)
       return featErr(out, 501,
                      "MySQL backup is done with mysqldump, see SERVER.md.");
@@ -12725,28 +13762,44 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
   if (route == "/api/invites" && method == "POST") {
     if (!rateAllow("invite:" + user.id, 60, 3600))
       return featErr(out, 429, "Slow down a bit.");
+    if (user.role == "guest")
+      return featErr(out, 403, "Guests cannot create invites.");
     std::string channelId = body.getStr("channelId");
     long long maxUses = body.getInt("maxUses");
     double expiresHours = 0;
     const Json* field = body.find("expiresHours");
     if (field && field->type == Json::Num) expiresHours = field->num;
-    if (maxUses < 0 || maxUses > 10000 || expiresHours < 0 ||
-        expiresHours > 24 * 365)
+    long long expiresAt = body.getInt("expiresAt");
+    if (expiresAt <= 0 && body.getInt("expiresInSec") > 0)
+      expiresAt = nowMs() + body.getInt("expiresInSec") * 1000LL;
+    if (expiresAt <= 0 && expiresHours > 0)
+      expiresAt = nowMs() +
+          static_cast<long long>(expiresHours * 3600000);
+    if (maxUses < 0 || expiresHours < 0)
       return featErr(out, 400, "Invite is not valid.");
+    if (maxUses <= 0) maxUses = 25;
+    if (maxUses > 100) maxUses = 100;
     Invite invite;
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
-      const Channel* channel = findChannelLocked(channelId);
-      if (!channel) return featErr(out, 404, "Channel not found.");
-      if (!isChannelMemberLocked(*channel, user.id) && !isAdminOrAbove(user))
-        return featErr(out, 403, "Only members can make invites.");
-      invite.code = randomHex(6);
+      if (!channelId.empty()) {
+        const Channel* channel = findChannelLocked(channelId);
+        if (!channel) return featErr(out, 404, "Channel not found.");
+        if (!isModOrAbove(user) && channel->createdBy != user.id)
+          return featErr(out, 403,
+              "Only a mod, admin or the channel creator can create "
+              "invite links.");
+      } else if (!isModOrAbove(user)) {
+        return featErr(out, 403,
+            "Only a mod or admin can create workspace invites.");
+      }
+      invite.code = randomHex(16);
       invite.channelId = channelId;
       invite.createdBy = user.id;
       invite.maxUses = maxUses;
       invite.uses = 0;
-      invite.expiresAt = expiresHours > 0
-          ? nowMs() + static_cast<long long>(expiresHours * 3600000) : 0;
+      invite.expiresAt = capFutureTimeMs(expiresAt,
+          7LL * 24 * 3600 * 1000, 30LL * 24 * 3600 * 1000);
       invite.created = nowMs();
       g_db.invites.push_back(invite);
       saveDbLocked();
@@ -12784,6 +13837,9 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       return true;
     }
     if (parts.size() == 4 && parts[3] == "join" && method == "POST") {
+      if (!rateAllow("invite-join:" + user.id, 30, 3600) ||
+          !rateAllow("invite-join-ip:" + req.ip, 60, 3600))
+        return featErr(out, 429, "Slow down a bit.");
       Channel updated;
       Json welcomeMsg;
       bool hasWelcome = false;
@@ -12793,35 +13849,62 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
         Invite* invite = nullptr;
         for (auto& i : g_db.invites) if (i.code == code) invite = &i;
         if (!invite) return featErr(out, 404, "Invite not found.");
-        if (invite->expiresAt > 0 && invite->expiresAt <= nowMs())
-          return featErr(out, 403, "That invite has expired.");
-        if (invite->maxUses > 0 && invite->uses >= invite->maxUses)
-          return featErr(out, 403, "That invite has been used up.");
-        Channel* channel = findChannelMutLocked(invite->channelId);
-        if (!channel) return featErr(out, 404, "Channel not found.");
-        bool wasMember = isChannelMemberLocked(*channel, user.id);
-        materializeMembersLocked(*channel);
-        if (!containsId(channel->members, user.id)) {
-          channel->members.push_back(user.id);
+        Channel* channel = invite->channelId.empty()
+            ? nullptr : findChannelMutLocked(invite->channelId);
+        if (!invite->channelId.empty() && !channel)
+          return featErr(out, 404, "Channel not found.");
+        bool alreadyUsed = false;
+        if (channel) {
+          alreadyUsed = containsId(channel->members, user.id);
+        } else {
+          for (auto& extra : g_db.extras)
+            if (extra.kind == "invite_use" &&
+                extra.ownerId == user.id && extra.targetId == code)
+              alreadyUsed = true;
+        }
+        if (!alreadyUsed) {
+          if (invite->expiresAt > 0 && invite->expiresAt <= nowMs())
+            return featErr(out, 403, "That invite has expired.");
+          if (invite->maxUses > 0 && invite->uses >= invite->maxUses)
+            return featErr(out, 403, "That invite has been used up.");
           invite->uses++;
-          if (!g_db.workspaceWelcome.empty()) {
-            welcomeMsg = botMessageLocked(channel->id, g_db.workspaceWelcome);
-            hasWelcome = true;
+          if (channel) {
+            materializeMembersLocked(*channel);
+            if (!containsId(channel->members, user.id)) {
+              channel->members.push_back(user.id);
+              if (!g_db.workspaceWelcome.empty()) {
+                welcomeMsg =
+                    botMessageLocked(channel->id, g_db.workspaceWelcome);
+                hasWelcome = true;
+              }
+            }
+          } else {
+            Extra used;
+            used.id = makeId("x");
+            used.kind = "invite_use";
+            used.ownerId = user.id;
+            used.targetId = code;
+            used.dataJson = "{}";
+            used.created = used.updated = nowMs();
+            g_db.extras.push_back(used);
           }
         }
-        (void)wasMember;
-        updated = *channel;
+        if (channel) updated = *channel;
         saveDbLocked();
         Json root = Json::object();
         root.set("ok", Json::boolean(true));
-        root.set("channel", channelJsonLocked(*channel, user));
+        if (channel)
+          root.set("channel", channelJsonLocked(*channel, user));
+        else
+          root.set("channel", Json());
         res = jsonResponse(200, root);
       }
       if (hasWelcome) {
         Json data = Json::object(); data.set("message", welcomeMsg);
         broadcastToRoom("message", data, updated.id);
       }
-      broadcastChannel("channel_updated", updated, user);
+      if (!updated.id.empty())
+        broadcastChannel("channel_updated", updated, user);
       out = res;
       return true;
     }
@@ -13157,6 +14240,8 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     return true;
   }
   if (route == "/api/call/config" && method == "GET") {
+    if (user.role == "guest")
+      return featErr(out, 403, "Guests cannot use call relay.");
     Json servers = Json::array();
     const char* stun = std::getenv("STUN_URL");
     Json stunEntry = Json::object();
@@ -13226,6 +14311,16 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
   if (route == "/api/call/signal" && method == "POST") {
     if (!rateAllow("call:" + user.id, 300, 60))
       return featErr(out, 429, "Slow down a bit.");
+    {
+      std::string earlyKind = body.getStr("kind");
+      std::string earlyTo = body.getStr("toUserId");
+      if ((earlyKind == "ring" || earlyKind == "offer") &&
+          (!rateAllow("call-ring:" + user.id, 20, 60) ||
+           (!earlyTo.empty() &&
+            !rateAllow("call-ring-pair:" + user.id + ":" + earlyTo,
+                       10, 60))))
+        return featErr(out, 429, "Slow down a bit.");
+    }
     std::string toUserId = body.getStr("toUserId");
     std::string kind = body.getStr("kind");
     std::string room = body.getStr("room");
@@ -13256,17 +14351,29 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
           return featErr(out, 403, "Not a member of that channel.");
         if (room.rfind("dm.", 0) == 0) {
           for (auto& id : dmAudience(room))
-            if (id != user.id) only.push_back(id);
+            if (id != user.id && !eitherBlockedLocked(user.id, id))
+              only.push_back(id);
+          if (only.empty())
+            return featErr(out, 403, "You cannot call this user.");
         } else {
           const Channel* c = findChannelLocked(room);
           if (!c) return featErr(out, 400, "Channel not found.");
           for (auto& id : effectiveMembersLocked(*c))
-            if (id != user.id) only.push_back(id);
+            if (id != user.id && !eitherBlockedLocked(user.id, id))
+              only.push_back(id);
         }
       } else {
         const User* target = findUserLocked(toUserId);
         if (!target || target->bot || toUserId == user.id)
           return featErr(out, 400, "User not found.");
+        if (target->banned)
+          return featErr(out, 403, "You cannot call this user.");
+        if (eitherBlockedLocked(user.id, toUserId))
+          return featErr(out, 403, "You cannot call this user.");
+        if (room.empty() &&
+            (user.role == "guest" || target->role == "guest"))
+          return featErr(out, 403,
+                         "Guests must call from a DM or channel.");
         // Group calls: both sides must be members of the channel.
         // DM calls: room, if given, must be the DM between the two users.
         if (!room.empty()) {
@@ -13278,6 +14385,19 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
             return featErr(out, 403, "Not a member of that channel.");
           }
         }
+        std::string pairKey = user.id < toUserId
+            ? user.id + "|" + toUserId : toUserId + "|" + user.id;
+        long long now = nowMs();
+        for (auto it = g_recentCallRings.begin();
+             it != g_recentCallRings.end();)
+          it = it->second < now ? g_recentCallRings.erase(it)
+                                : std::next(it);
+        if (room.empty() && kind != "ring" &&
+            !g_recentCallRings.count(pairKey))
+          return featErr(out, 403, "No recent call with that user.");
+        if (kind == "ring" || kind == "accept" || kind == "join" ||
+            kind == "offer")
+          g_recentCallRings[pairKey] = now + 10LL * 60 * 1000;
         only.push_back(toUserId);
       }
     }
@@ -13340,10 +14460,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
         return featErr(out, 400, "Data must be an object.");
       data = *dataField;
     }
-    for (const char* key : {"token", "tokenHash", "tokenEnc", "secret",
-         "secretHash", "codeHash", "privateKey", "privateKeyEnc", "xEnc",
-         "yEnc", "p256dhEnc", "authEnc"})
-      jsonRemoveKey(data, key);
+    stripSecretsRecursive(data);
     if (!validExtraDataObject(data))
       return featErr(out, 400, "Data is not valid or is too large.");
     std::string plainToken;
@@ -13365,6 +14482,50 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
         return featErr(out, 400, "Too many items.");
       if (extraScope(kind) == 1 && ownedKind >= 200)
         return featErr(out, 400, "Too many items of that kind.");
+      if (kind == "join_request") {
+        for (auto& extra : g_db.extras) {
+          if (extra.kind != "join_request" || extra.room != room ||
+              extra.ownerId != user.id) continue;
+          Json existing;
+          extraData(extra, existing);
+          std::string status = existing.getStr("status");
+          if (status.empty() || status == "pending")
+            return featErr(out, 409,
+                           "You already asked to join that channel.");
+        }
+        data.set("status", Json::string("pending"));
+        jsonRemoveKey(data, "approvedBy");
+        jsonRemoveKey(data, "decidedBy");
+      }
+      if (kind == "api_token") {
+        Json scopes = Json::array();
+        for (auto& scope : sanitizeApiTokenScopes(data))
+          scopes.arr.push_back(Json::string(scope));
+        data.set("scopes", scopes);
+        jsonRemoveKey(data, "scope");
+        data.set("expiresAt", Json::number(static_cast<double>(
+            capFutureTimeMs(data.getInt("expiresAt"),
+                            90LL * 24 * 3600 * 1000,
+                            365LL * 24 * 3600 * 1000))));
+      }
+      if (kind == "external_invite") {
+        data.set("status", Json::string("pending"));
+        long long expiresAt = data.getInt("expiresAt");
+        if (expiresAt <= 0 && data.getInt("expiresHours") > 0)
+          expiresAt = nowMs() + data.getInt("expiresHours") * 3600000LL;
+        data.set("expiresAt", Json::number(static_cast<double>(
+            capFutureTimeMs(expiresAt, 7LL * 24 * 3600 * 1000,
+                            30LL * 24 * 3600 * 1000))));
+        long long maxUses = data.getInt("maxUses");
+        if (maxUses <= 0) maxUses = 1;
+        if (maxUses > 25) maxUses = 25;
+        data.set("maxUses", Json::number(static_cast<double>(maxUses)));
+        data.set("uses", Json::number(0));
+        data.set("usedByIds", Json::array());
+        jsonRemoveKey(data, "usedAt");
+        jsonRemoveKey(data, "usedBy");
+        jsonRemoveKey(data, "acceptedBy");
+      }
       if (tokenKind) {
         plainToken = randomHex(32);
         data.set("tokenHash", Json::string(toHex(sha256(plainToken))));
@@ -13403,7 +14564,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       for (auto& item : g_db.extras)
         if (item.id == id) extra = &item;
       if (!extra) return featErr(out, 404, "Item not found.");
-      if (!canModifyExtraLocked(user, *extra))
+      if (!canModifyExtraLocked(user, *extra, method == "DELETE"))
         return featErr(out, 403, "You cannot do that.");
       if (method == "DELETE") {
         g_db.extras.erase(std::remove_if(g_db.extras.begin(), g_db.extras.end(),
@@ -13424,8 +14585,10 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
         return featErr(out, 400, "Room is not valid.");
       if (!validExtraTargetId(newTarget))
         return featErr(out, 400, "Target is not valid.");
-      if (newRoom != extra->room && extraScope(extra->kind) == 2 &&
-          !isModOrAbove(user)) {
+      if (extra->kind == "join_request" && newRoom != extra->room)
+        return featErr(out, 403,
+                       "A join request cannot be moved to another channel.");
+      if (newRoom != extra->room && extraScope(extra->kind) == 2) {
         int status = 403;
         std::string error;
         if (!canCreateExtraLocked(user, extra->kind, newRoom, status, error))
@@ -13433,32 +14596,97 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       }
       Json data;
       extraData(*extra, data);
+      Json oldData = data;
       std::string savedTokenHash = data.getStr("tokenHash");
       if (body.find("data")) {
         const Json* dataField = body.find("data");
         if (dataField->type != Json::Obj)
           return featErr(out, 400, "Data must be an object.");
-        data = *dataField;
-        for (const char* key : {"token", "tokenHash", "tokenEnc", "secret",
-             "secretHash", "codeHash", "privateKey", "privateKeyEnc", "xEnc",
-             "yEnc", "p256dhEnc", "authEnc"})
-          jsonRemoveKey(data, key);
+        Json patch = *dataField;
+        stripSecretsRecursive(patch);
+        if (extra->kind == "join_request" ||
+            extra->kind == "api_token" ||
+            extra->kind == "external_invite") {
+          for (auto& kv : patch.obj) data.set(kv.first, kv.second);
+        } else {
+          data = patch;
+        }
         if (!validExtraDataObject(data))
           return featErr(out, 400, "Data is not valid or is too large.");
         if (!savedTokenHash.empty())
           data.set("tokenHash", Json::string(savedTokenHash));
       }
-      bool approving = extra->kind == "join_request" &&
-                       data.getStr("status") == "approved";
-      if (approving && !isModOrAbove(user))
-        return featErr(out, 403, "Only mods can approve join requests.");
+      if (extra->kind == "api_token") {
+        Json scopes = Json::array();
+        for (auto& scope : sanitizeApiTokenScopes(data))
+          scopes.arr.push_back(Json::string(scope));
+        data.set("scopes", scopes);
+        jsonRemoveKey(data, "scope");
+        data.set("expiresAt", Json::number(static_cast<double>(
+            capFutureTimeMs(data.getInt("expiresAt"),
+                            90LL * 24 * 3600 * 1000,
+                            365LL * 24 * 3600 * 1000))));
+      }
+      if (extra->kind == "external_invite") {
+        data.set("uses", Json::number(
+            static_cast<double>(oldData.getInt("uses"))));
+        const Json* usedByIds = oldData.find("usedByIds");
+        data.set("usedByIds", usedByIds ? *usedByIds : Json::array());
+        if (!oldData.getStr("usedBy").empty())
+          data.set("usedBy", Json::string(oldData.getStr("usedBy")));
+        if (oldData.getInt("usedAt") > 0)
+          data.set("usedAt", Json::number(
+              static_cast<double>(oldData.getInt("usedAt"))));
+        std::string oldStatus = oldData.getStr("status");
+        if (data.getStr("status") != oldStatus &&
+            data.getStr("status") != "revoked")
+          data.set("status", Json::string(
+              oldStatus.empty() ? "pending" : oldStatus));
+        long long maxUses = data.getInt("maxUses");
+        if (maxUses <= 0) maxUses = 1;
+        if (maxUses > 25) maxUses = 25;
+        data.set("maxUses", Json::number(static_cast<double>(maxUses)));
+        data.set("expiresAt", Json::number(static_cast<double>(
+            capFutureTimeMs(data.getInt("expiresAt"),
+                            7LL * 24 * 3600 * 1000,
+                            30LL * 24 * 3600 * 1000))));
+      }
+      bool approving = false;
+      if (extra->kind == "join_request") {
+        std::string current = oldData.getStr("status");
+        if (current.empty()) current = "pending";
+        std::string next = data.getStr("status");
+        if (next.empty()) {
+          next = current;
+          data.set("status", Json::string(next));
+        }
+        if (extra->ownerId == user.id) {
+          if (next != current &&
+              !(current == "pending" &&
+                (next == "cancelled" || next == "withdrawn")))
+            return featErr(out, 403,
+                "Only a mod, admin or the channel creator of that "
+                "channel can decide join requests.");
+        } else {
+          if (!joinApproverLocked(user, extra->room))
+            return featErr(out, 403, "No access to that request.");
+          if (next != "pending" && next != "approved" &&
+              next != "rejected" && next != "cancelled" &&
+              next != "withdrawn")
+            return featErr(out, 400, "That status is not valid.");
+        }
+        approving = next == "approved" && current == "pending";
+        if (next == "approved" && extra->ownerId == user.id)
+          return featErr(out, 403, "You cannot approve your own request.");
+      }
       extra->room = newRoom;
       extra->targetId = newTarget;
       extra->dataJson = jsonStringify(data);
       extra->updated = nowMs();
       if (approving) {
         Channel* channel = findChannelMutLocked(extra->room);
-        if (channel) {
+        const User* requester = findUserLocked(extra->ownerId);
+        if (channel && requester && !requester->banned) {
           materializeMembersLocked(*channel);
           if (!containsId(channel->members, extra->ownerId))
             channel->members.push_back(extra->ownerId);
@@ -13500,19 +14728,44 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
         }
       }
       if (!invite) return featErr(out, 404, "Invite not found.");
-      long long expiresAt = inviteData.getInt("expiresAt");
-      if (!inviteData.getStr("usedBy").empty() ||
-          (expiresAt > 0 && expiresAt <= nowMs()))
-        return featErr(out, 404, "Invite not found.");
       Channel* channel = findChannelMutLocked(invite->room);
       if (!channel) return featErr(out, 404, "Invite not found.");
+      std::vector<std::string> usedByIds;
+      const Json* usedField = inviteData.find("usedByIds");
+      if (usedField && usedField->type == Json::Arr)
+        for (auto& item : usedField->arr)
+          if (item.type == Json::Str) usedByIds.push_back(item.str);
+      bool alreadyUsed = containsId(usedByIds, user.id) ||
+                         inviteData.getStr("usedBy") == user.id;
+      long long maxUses = inviteData.getInt("maxUses");
+      if (maxUses <= 0) maxUses = 1;
+      if (maxUses > 25) maxUses = 25;
+      long long uses = inviteData.getInt("uses");
+      if (uses <= 0 && !inviteData.getStr("usedBy").empty()) uses = 1;
+      long long expiresAt = inviteData.getInt("expiresAt");
+      if (inviteData.getStr("status") == "revoked" ||
+          (!alreadyUsed && uses >= maxUses) ||
+          (!alreadyUsed && expiresAt > 0 && expiresAt <= nowMs()))
+        return featErr(out, 404, "Invite not found.");
       materializeMembersLocked(*channel);
       if (!containsId(channel->members, user.id))
         channel->members.push_back(user.id);
       joinedChannel = *channel;
       room = invite->room;
-      inviteData.set("usedBy", Json::string(user.id));
-      inviteData.set("usedAt", Json::number(static_cast<double>(nowMs())));
+      if (!alreadyUsed) {
+        usedByIds.push_back(user.id);
+        Json usedJson = Json::array();
+        for (auto& id : usedByIds) usedJson.arr.push_back(Json::string(id));
+        inviteData.set("usedByIds", usedJson);
+        inviteData.set("uses", Json::number(
+            static_cast<double>(uses + 1)));
+        inviteData.set("usedBy", Json::string(user.id));
+        inviteData.set("acceptedBy", Json::string(user.id));
+        inviteData.set("usedAt",
+            Json::number(static_cast<double>(nowMs())));
+        inviteData.set("status", Json::string(
+            uses + 1 >= maxUses ? "accepted" : "pending"));
+      }
       invite->dataJson = jsonStringify(inviteData);
       invite->updated = nowMs();
       saveDbLocked();
@@ -13560,6 +14813,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
         active.insert(u.id);
     for (auto& m : g_db.messages) {
       if (m.deleted) continue;
+      if (m.room.rfind("dm.", 0) == 0) continue;
       messages++;
       if (m.pinned) pins++;
       for (auto& kv : m.reactions)
@@ -13633,6 +14887,8 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     std::map<std::string, long long> searchCounts;
     for (auto& extra : g_db.extras) {
       if (extra.kind != "search_history") continue;
+      // Only the viewer's own search terms, never other users'.
+      if (extra.ownerId != user.id) continue;
       Json data;
       if (!extraData(extra, data)) continue;
       std::string q = trim(data.getStr("q", data.getStr(
@@ -13909,15 +15165,9 @@ static std::string sqlViewCurrentDb() {
                                     : g_dbPath.substr(slash + 1);
 }
 static std::vector<std::string> sqlViewDatabases() {
-  std::vector<std::string> out;
-  if (g_useMysql) {
-    Stmt st("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA "
-            "ORDER BY SCHEMA_NAME");
-    while (st.stepRow()) out.push_back(st.text(0));
-  } else {
-    out.push_back(sqlViewCurrentDb());
-  }
-  return out;
+  // Only the configured Hacko database, never other schemas on the
+  // same MySQL server.
+  return {sqlViewCurrentDb()};
 }
 static std::vector<std::string> sqlViewTableNames(
     const std::string& dbName) {
@@ -13954,10 +15204,12 @@ static bool handleSqlViewer(const User& user,
     return false;
   if (method != "GET") {
     out = errorResponse(405, "Read only.");
+    out.cacheOverride = "no-store";
     return true;
   }
-  if (!isAdminOrAbove(user)) {
-    out = errorResponse(403, "Admins only.");
+  if (!isOwner(user)) {
+    out = errorResponse(403, "Only the owner can do that.");
+    out.cacheOverride = "no-store";
     return true;
   }
   std::lock_guard<std::mutex> lock(g_dbMutex);
@@ -13967,8 +15219,9 @@ static bool handleSqlViewer(const User& user,
       ? sqlViewCurrentDb() : wanted->second;
   bool knownDb = false;
   for (auto& name : databases) if (name == dbName) knownDb = true;
-  if (!knownDb) {
+  if (!knownDb || dbName != sqlViewCurrentDb()) {
     out = errorResponse(404, "No such database.");
+    out.cacheOverride = "no-store";
     return true;
   }
   if (route == "/api/admin/sql") {
@@ -13990,6 +15243,8 @@ static bool handleSqlViewer(const User& user,
     }
     root.set("tables", tables);
     out = jsonResponse(200, root);
+    out.cacheOverride = "no-store";
+    out.headers.push_back({"Pragma", "no-cache"});
     return true;
   }
   auto wantedTable = query.find("name");
@@ -13999,6 +15254,7 @@ static bool handleSqlViewer(const User& user,
     if (name == table) knownTable = true;
   if (!knownTable) {
     out = errorResponse(404, "No such table.");
+    out.cacheOverride = "no-store";
     return true;
   }
   auditDetail("sql_view_table", "user=" + user.username + " db=" + dbName +
@@ -14033,7 +15289,19 @@ static bool handleSqlViewer(const User& user,
       : sqlViewQuote(table);
   Json rows = Json::array();
   {
-    Stmt st(("SELECT * FROM " + from + " LIMIT 50").c_str());
+    // Newest first so fresh rows are on the first page instead of
+    // being hidden past the limit in insertion order.
+    std::string orderBy;
+    for (const char* wanted : {"ts", "created", "updated", "id"}) {
+      for (auto& col : columnNames)
+        if (col == wanted) orderBy = wanted;
+      if (!orderBy.empty()) break;
+    }
+    std::string selectSql = "SELECT * FROM " + from;
+    if (!orderBy.empty())
+      selectSql += " ORDER BY " + sqlViewQuote(orderBy) + " DESC";
+    selectSql += " LIMIT 50";
+    Stmt st(selectSql.c_str());
     auto lowerName = [](const std::string& s) {
       std::string out;
       for (char c : s)
@@ -14093,6 +15361,8 @@ static bool handleSqlViewer(const User& user,
   long long total = sqlViewCount(dbName, table);
   root.set("total", Json::number(static_cast<double>(total < 0 ? 0 : total)));
   out = jsonResponse(200, root);
+  out.cacheOverride = "no-store";
+  out.headers.push_back({"Pragma", "no-cache"});
   return true;
 }
 
@@ -14141,20 +15411,15 @@ static Response handleApi(const Request& req) {
           if (!extraData(extra, data)) continue;
           std::string stored = data.getStr("tokenHash");
           if (stored.empty() || !constantTimeEqual(stored, hash)) continue;
-          bool scopeOk = true;
-          const Json* scopes = data.find("scopes");
-          if (scopes && scopes->type == Json::Arr && !scopes->arr.empty()) {
-            scopeOk = false;
-            for (auto& scope : scopes->arr)
-              if (scope.type == Json::Str && scope.str == "read")
-                scopeOk = true;
-          } else if (scopes && scopes->type == Json::Str &&
-                     !scopes->str.empty()) {
-            scopeOk = scopes->str.find("read") != std::string::npos;
-          }
+          if (data.getInt("expiresAt") > 0 &&
+              data.getInt("expiresAt") <= nowMs())
+            break;
+          bool scopeOk = containsId(sanitizeApiTokenScopes(data),
+                                    "read");
           if (!scopeOk) break;
           const User* owner = findUserLocked(extra.ownerId);
-          if (owner && !owner->bot) {
+          if (owner && !owner->bot && !owner->banned &&
+              owner->role != "guest") {
             auth.user = *owner;
             auth.ok = true;
             bearerAuthed = true;
@@ -14553,12 +15818,23 @@ static Response handleApi(const Request& req) {
         std::lock_guard<std::mutex> lock(g_dbMutex);
         Channel* channel = findChannelMutLocked(channelId);
         if (!channel) return errorResponse(404, "Channel not found.");
-        if (!isChannelMemberLocked(*channel, user.id) && !user.admin)
+        if (user.role == "guest")
+          return errorResponse(403, "Guests cannot invite people.");
+        if (channel->isPrivate && !isModOrAbove(user) &&
+            channel->createdBy != user.id)
+          return errorResponse(403,
+              "Only a mod, admin or the channel creator can invite "
+              "people to a private channel.");
+        if (!channel->isPrivate &&
+            !isChannelMemberLocked(*channel, user.id) &&
+            !isAdminOrAbove(user))
           return errorResponse(403, "Only members can invite people.");
         const User* found = targetId.empty() ? nullptr : findUserLocked(targetId);
         if (!found && !body.getStr("username").empty())
           found = findUsernameLocked(toLower(trim(body.getStr("username"))));
         if (!found || found->bot) return errorResponse(400, "User not found.");
+        if (found->banned)
+          return errorResponse(403, "That user is banned.");
         target = *found;
         materializeMembersLocked(*channel);
         if (!containsId(channel->members, target.id))
@@ -14602,8 +15878,10 @@ static Response handleApi(const Request& req) {
       std::lock_guard<std::mutex> lock(g_dbMutex);
       const Channel* channel = findChannelLocked(channelId);
       if (!channel) return errorResponse(404, "Channel not found.");
-      if (!isChannelMemberLocked(*channel, user.id) && !user.admin)
-        return errorResponse(403, "Only members can see webhooks.");
+      if (user.role == "guest" ||
+          (!isModOrAbove(user) && channel->createdBy != user.id))
+        return errorResponse(403,
+            "Only a mod, admin or the channel creator can see webhooks.");
       Json list = Json::array();
       for (auto& w : g_db.webhooks) {
         if (w.channelId != channelId) continue;
@@ -14635,8 +15913,11 @@ static Response handleApi(const Request& req) {
         std::lock_guard<std::mutex> lock(g_dbMutex);
         const Channel* channel = findChannelLocked(channelId);
         if (!channel) return errorResponse(404, "Channel not found.");
-        if (!isChannelMemberLocked(*channel, user.id) && !user.admin)
-          return errorResponse(403, "Only members can add webhooks.");
+        if (user.role == "guest" ||
+            (!isModOrAbove(user) && channel->createdBy != user.id))
+          return errorResponse(403,
+              "Only a mod, admin or the channel creator can add "
+              "webhooks.");
         g_db.webhooks.push_back(hook);
         saveDbLocked();
       }
@@ -14663,8 +15944,12 @@ static Response handleApi(const Request& req) {
       auto it = std::find_if(g_db.webhooks.begin(), g_db.webhooks.end(),
                              [&](const Webhook& w) { return w.id == webhookId; });
       if (it == g_db.webhooks.end()) return errorResponse(404, "Webhook not found.");
-      if (it->createdBy != user.id && !user.admin)
-        return errorResponse(403, "Only the webhook creator or an admin can do that.");
+      const Channel* hookChannel = findChannelLocked(it->channelId);
+      if (user.role == "guest" ||
+          (!isModOrAbove(user) &&
+           !(hookChannel && hookChannel->createdBy == user.id)))
+        return errorResponse(403,
+            "Only a mod, admin or the channel creator can do that.");
       g_db.webhooks.erase(it);
       saveDbLocked();
     }
@@ -14890,7 +16175,8 @@ static Response handleApi(const Request& req) {
         scheduled.repeatSec = repeatSec;
         scheduled.attachments = attachments;
         g_db.scheduled.push_back(scheduled);
-        saveDbLocked();
+        if (!saveDbLocked())
+          return errorResponse(500, "Could not save. Try again.");
       } else {
         g_db.messages.push_back(msg);
         g_db.reads[user.id][room] = msg.ts;
@@ -14922,7 +16208,9 @@ static Response handleApi(const Request& req) {
             if (alert.userId == user.id) continue;
             if (lower.find(toLower(alert.keyword)) == std::string::npos) continue;
             const User* target = findUserLocked(alert.userId);
-            if (!target || !canAccessRoomLocked(*target, room)) continue;
+            if (!target || target->banned ||
+                authorHiddenLocked(alert.userId, user.id) ||
+                !canAccessRoomLocked(*target, room)) continue;
             Json data = Json::object();
             data.set("keyword", Json::string(alert.keyword));
             data.set("room", Json::string(room));
@@ -14949,7 +16237,9 @@ static Response handleApi(const Request& req) {
             for (auto& member : members->arr) {
               if (member.type != Json::Str || member.str == user.id) continue;
               const User* target = findUserLocked(member.str);
-              if (target && canAccessRoomLocked(*target, room) &&
+              if (target && !target->banned &&
+                  !authorHiddenLocked(member.str, user.id) &&
+                  canAccessRoomLocked(*target, room) &&
                   !containsId(audience, member.str))
                 audience.push_back(member.str);
             }
@@ -15003,7 +16293,8 @@ static Response handleApi(const Request& req) {
             }
           }
         }
-        saveDbLocked();
+        if (!saveDbLocked())
+          return errorResponse(500, "Could not save. Try again.");
         for (auto& m : g_db.messages)
           if (m.id == msg.id) decorated = decorateMessageLocked(m, user.id);
         if (hasParent) {
@@ -15286,6 +16577,8 @@ static Response handleApi(const Request& req) {
         if (it != list.end()) list.erase(it); else list.push_back(user.id);
         if (list.empty()) msg->reactions.erase(emoji);
       } else if (sub.empty() && method == "PATCH") {
+        if (msg->deleted)
+          return errorResponse(400, "Message is deleted.");
         if (msg->authorId != user.id)
           return errorResponse(403, "You can only edit your own messages.");
         if (msg->type != "text")
@@ -15301,13 +16594,13 @@ static Response handleApi(const Request& req) {
           msg->editHistory.push_back({nowMs(), msg->text});
         msg->text = text;
         msg->edited = true;
-        msg->deleted = false;
       } else if (sub.empty() && method == "DELETE") {
         if (msg->authorId != user.id && !isModOrAbove(user))
           return errorResponse(403, "You can only delete your own messages.");
         adminDelete = msg->authorId != user.id;
         msg->deleted = true;
         msg->text.clear();
+        msg->editHistory.clear();
         msg->pinned = false;
       } else {
         return errorResponse(405, "Method not allowed.");
@@ -15824,12 +17117,22 @@ static void serveSse(int fd, const Request& req, const std::string& userId) {
   head << "\r\n";
   head << "event: hello\ndata: {}\n\n";
   {
-    std::lock_guard<std::mutex> lock(client->writeMutex);
-    if (!sendAllFd(fd, head.str(), false)) return;
-  }
-  {
-    std::lock_guard<std::mutex> lock(g_sseMutex);
-    g_sseClients.push_back(client);
+    // Register before the hello goes out, holding the write lock,
+    // so a message broadcast during connect is queued behind the
+    // headers instead of being missed until a manual refresh.
+    std::lock_guard<std::mutex> wlock(client->writeMutex);
+    {
+      std::lock_guard<std::mutex> lock(g_sseMutex);
+      g_sseClients.push_back(client);
+    }
+    if (!sendAllFd(fd, head.str(), false)) {
+      client->dead = true;
+      std::lock_guard<std::mutex> lock(g_sseMutex);
+      g_sseClients.erase(
+          std::remove(g_sseClients.begin(), g_sseClients.end(), client),
+          g_sseClients.end());
+      return;
+    }
   }
   {
     std::lock_guard<std::mutex> lock(g_dbMutex);
@@ -15848,10 +17151,12 @@ static void serveSse(int fd, const Request& req, const std::string& userId) {
       ssize_t n = recv(fd, tmp, sizeof(tmp), MSG_DONTWAIT);
       if (n <= 0) break;
     }
-    if (nowMs() - lastPing >= 25000) {
+    if (nowMs() - lastPing >= 15000) {
       lastPing = nowMs();
       std::lock_guard<std::mutex> lock(client->writeMutex);
-      if (!sendAllFd(fd, ": ping\n\n", true)) break;
+      std::string ping = "event: ping\ndata: {\"ts\":" +
+          std::to_string(nowMs()) + "}\n\n";
+      if (!sendAllFd(fd, ping, true)) break;
     }
   }
   client->dead = true;

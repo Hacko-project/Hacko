@@ -265,6 +265,7 @@
     ]);
   }
   async function consumeMagic(token) {
+    delete H.pendingMagic;
     var body = { token: token, magic: token, remember: rememberPref,
       deviceId: deviceId, deviceName: deviceName };
     var data = await apiTry([
@@ -480,7 +481,9 @@
     registerServiceWorker();
 
     var params = new URLSearchParams(location.search);
-    var magic = params.get('magic') || params.get('magic_token');
+    // api.js already stripped ?magic= from the URL; read it from memory.
+    var magic = H.pendingMagic || params.get('magic') || params.get('magic_token');
+    delete H.pendingMagic;
     if (magic) {
       setMoreOpen(true);
       note('Logging in with your magic link...');

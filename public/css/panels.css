@@ -17,7 +17,7 @@ body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after 
 }
 body.underline-links .msg-text a, body.underline-links a { text-decoration: underline; }
 body.strong-focus :focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
-.presence-dot.away { background: #888888; border-color: #888888; }
+.presence-dot.away { background: var(--faint); border-color: var(--faint); }
 .presence-dot.invisible, .presence-dot.offline { background: transparent; border-color: var(--faint); }
 .room-group {
   list-style: none; font-size: 11px; font-weight: bold; letter-spacing: 1.2px;
@@ -175,7 +175,7 @@ body.strong-focus :focus-visible { outline: 3px solid var(--text); outline-offse
   gap: 10px; margin: 12px 0 16px;
 }
 .call-tile {
-  position: relative; background: #111111; color: #ffffff;
+  position: relative; background: var(--rail); color: var(--rail-text);
   border: 1px solid var(--border-strong); border-radius: 8px;
   overflow: hidden; aspect-ratio: 16 / 10; min-height: 130px;
   display: flex; align-items: center; justify-content: center;
@@ -183,17 +183,17 @@ body.strong-focus :focus-visible { outline: 3px solid var(--text); outline-offse
 .call-tile-large { grid-column: 1 / -1; aspect-ratio: 16 / 8; }
 .call-tile video {
   position: absolute; inset: 0; width: 100%; height: 100%;
-  object-fit: cover; background: #111111;
+  object-fit: cover; background: var(--rail);
 }
 .call-tile video.call-mirror { transform: scaleX(-1); }
-.call-tile-initial { font-size: 44px; font-weight: bold; color: #888888; }
+.call-tile-initial { font-size: 44px; font-weight: bold; color: var(--faint); }
 .call-tile-label {
   position: absolute; left: 0; right: 0; bottom: 0; z-index: 1;
   display: flex; justify-content: space-between; gap: 8px;
   padding: 6px 10px; background: rgba(0, 0, 0, 0.65);
-  color: #ffffff; font-size: 13px; text-align: left;
+  color: var(--rail-text); font-size: 13px; text-align: left;
 }
-.call-tile-state { color: #cccccc; }
+.call-tile-state { color: var(--rail-text); opacity: 0.8; }
 .call-actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
 .call-banner {
   border: 1px solid var(--border-strong); border-radius: 6px;

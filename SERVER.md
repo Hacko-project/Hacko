@@ -119,7 +119,7 @@ Hacko runs on http://localhost:3000, data lives in MariaDB in the
 `hacko-mysql-data` volume. Back up `.env` somewhere safe. Losing
 the encryption key loses the encrypted data.
 
-Hacko has a built in SQL viewer: log in as admin and open
+Hacko has a built in SQL viewer: log in as the owner and open
 http://localhost:3000/sql. It lists databases and tables with row
 counts and shows columns plus the first 50 rows of a table, values
 as stored, so encrypted columns look like random text. Password
@@ -487,3 +487,20 @@ expiry, approved signup email domains and allowed upload file types.
 The owner is exempt from some lockout rules so the workspace cannot
 lock itself out. Slack export import takes the parsed export from the
 browser import tool. Workspace export is JSON or a zip.
+
+## Security notes
+
+- DMs and private channels are membership checked on read, send,
+  react, pin, forward, search, files and call signaling. Curl without
+  a session gets 401, a logged in outsider gets 403.
+- Workspace export, database backup, SQL viewer, SCIM tokens, OIDC
+  config and Slack import are owner only, not any admin. The SQL
+  viewer only shows the configured Hacko database, hides credential
+  values, is read only, sends no-store headers and reads live rows.
+- Magic sign in links are stored as hashes only and are never listed
+  or logged. There is no email sender yet, so a requested link cannot
+  be read back from the server. Use password reset codes for support.
+- Banning revokes sessions, API tokens and live streams at once.
+- Set `HACKO_INVITE_ONLY=1` to require an invite code for new
+  signups after the first account. New passwords need 8+ characters.
+- Keep MySQL on localhost or a private network. Never open 3306.

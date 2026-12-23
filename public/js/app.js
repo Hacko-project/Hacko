@@ -3,12 +3,45 @@
   var state = H.state;
   var $ = H.$;
 
-  H.applyTheme = function (theme) {
+  H.THEMES = [
+    ['light', 'Light'], ['dark', 'Dark'], ['black', 'Black'],
+    ['contrast', 'High contrast'], ['paper', 'Paper'], ['sand', 'Sand'],
+    ['ocean', 'Ocean'], ['mint', 'Mint'], ['rose', 'Rose'],
+    ['midnight', 'Midnight'], ['forest', 'Forest'], ['plum', 'Plum'],
+    ['slate', 'Slate'], ['sunset', 'Sunset']
+  ];
+  H.themeValid = function (theme) {
+    return H.THEMES.some(function (t) { return t[0] === theme; });
+  };
+  function themeKey() {
+    var id = state.me && state.me.id;
+    return id ? 'hacko-theme-' + id : 'hacko-theme';
+  }
+  H.applyTheme = function (theme, save) {
+    if (!H.themeValid(theme)) theme = 'light';
     document.documentElement.dataset.theme = theme;
-    try { localStorage.setItem('hacko-theme', theme); } catch (e) {}
-    $('theme-light').classList.toggle('active', theme === 'light');
-    $('theme-dark').classList.toggle('active', theme === 'dark');
-    $('theme-btn').innerHTML = theme === 'light' ? '&#9789;' : '&#9728;';
+    if (save !== false) {
+      try {
+        localStorage.setItem(themeKey(), theme);
+        localStorage.setItem('hacko-theme', theme);
+      } catch (e) {}
+    }
+    var l = $('theme-light'), d = $('theme-dark'), b = $('theme-btn');
+    if (l) l.classList.toggle('active', theme === 'light');
+    if (d) d.classList.toggle('active', theme === 'dark');
+    if (b) b.innerHTML = theme === 'light' ? '&#9789;' : '&#9728;';
+    document.querySelectorAll('.theme-choice').forEach(function (el) {
+      el.classList.toggle('active', el.dataset.themeChoice === theme);
+      el.setAttribute('aria-pressed', el.dataset.themeChoice === theme ? 'true' : 'false');
+    });
+    var sel = document.querySelector('#set-theme');
+    if (sel) sel.value = theme;
+  };
+  H.initAccountTheme = function () {
+    try {
+      var t = localStorage.getItem(themeKey());
+      if (t && H.themeValid(t)) H.applyTheme(t, false);
+    } catch (e) {}
   };
   function initTheme() {
     var theme = 'light';
@@ -16,16 +49,18 @@
       theme = localStorage.getItem('hacko-theme') ||
         (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
     } catch (e) {}
-    H.applyTheme(['dark', 'contrast'].indexOf(theme) >= 0 ? theme : 'light');
+    H.applyTheme(H.themeValid(theme) ? theme : 'light', false);
     if (H.applyAppearance) H.applyAppearance();
   }
   function toggleTheme() {
-    H.applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+    var cur = document.documentElement.dataset.theme;
+    H.applyTheme(cur === 'light' || cur === 'paper' || cur === 'sand' ||
+      cur === 'ocean' || cur === 'mint' || cur === 'rose' ? 'dark' : 'light');
   }
 
   // Heavy app files load after login, in the old script order.
   // Bump the version with the links in index.html and sw.js.
-  var ASSET_V = '2';
+  var ASSET_V = '4';
   var HEAVY = ['render', 'messages', 'composer', 'modals', 'search',
     'panels', 'settings', 'call', 'slack', 'memory'];
   var heavyPromise = null;
@@ -152,7 +187,51 @@
     return ok;
   }
 
+  // On logout, drop this account's offline queue and local drafts,
+  // shared text and recent rooms so the next login on this device
+  // cannot see or send them. Theme and device settings stay.
+  H.clearLocalAccountData = function () {
+    ['hacko-drafts', 'hacko-shared-text', 'hacko-recent'].forEach(function (key) {
+      try { localStorage.removeItem(key); } catch (e) {}
+    });
+    state.drafts = {};
+    try {
+      if ('serviceWorker' in navigator) {
+        var msg = { type: 'hacko-clear-queue' };
+        if (navigator.serviceWorker.controller) {
+          navigator.serviceWorker.controller.postMessage(msg);
+        }
+        if (navigator.serviceWorker.ready) {
+          navigator.serviceWorker.ready.then(function (reg) {
+            var worker = reg.active || reg.waiting || reg.installing;
+            if (worker && worker !== navigator.serviceWorker.controller) {
+              worker.postMessage(msg);
+            }
+          }).catch(function () {});
+        }
+      }
+    } catch (e) {}
+    // Also clear IndexedDB directly, in case no worker is controlling.
+    try {
+      var req = indexedDB.open('hacko-offline');
+      req.onsuccess = function () {
+        var db = req.result;
+        try {
+          var stores = [];
+          if (db.objectStoreNames.contains('queue')) stores.push('queue');
+          if (db.objectStoreNames.contains('meta')) stores.push('meta');
+          if (!stores.length) { db.close(); return; }
+          var tx = db.transaction(stores, 'readwrite');
+          if (stores.indexOf('queue') >= 0) tx.objectStore('queue').clear();
+          if (stores.indexOf('meta') >= 0) tx.objectStore('meta').delete('accountId');
+          tx.oncomplete = tx.onerror = function () { db.close(); };
+        } catch (e) { db.close(); }
+      };
+    } catch (e) {}
+  };
+
   function initApp() {
+    H.initAccountTheme();
     if (H.applyAppearance) H.applyAppearance();
     H.buildEmojiPicker();
     var isMac = /Mac|iPhone|iPad/.test(navigator.platform || '');
@@ -179,8 +258,10 @@
     });
 
     $('logout-btn').addEventListener('click', async function () {
+      H.clearLocalAccountData();
       try { await H.api('/api/logout', { method: 'POST', body: {} }); } catch (e) {}
-      if (state.events) state.events.close();
+      if (H.disconnectEvents) H.disconnectEvents();
+      else if (state.events) state.events.close();
       state.me = null;
       state.room = null;
       H.closeOverlays();

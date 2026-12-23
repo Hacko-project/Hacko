@@ -108,8 +108,7 @@
   background: var(--bg); color: var(--text); border: none;
   padding: 8px 16px; font-size: 14px; font-weight: bold;
 }
-.theme-toggle button.active { background: #111113; color: #ffffff; }
-[data-theme="dark"] .theme-toggle button.active { background: #f4f4f5; color: #111113; }
+.theme-toggle button.active { background: var(--accent); color: var(--on-accent); }
 .shortcuts { padding: 15px 0 4px; border-top: 1px solid var(--border); }
 .shortcuts ul { list-style: none; margin-top: 9px; }
 .shortcuts li { font-size: 13px; color: var(--muted); padding: 4px 0; display: flex; gap: 10px; align-items: center; }
@@ -131,11 +130,10 @@
   pointer-events: none; width: max-content; max-width: 92vw;
 }
 .toast {
-  background: #111113; color: #ffffff; border-left: 3px solid #888888;
+  background: var(--accent); color: var(--on-accent); border-left: 3px solid var(--border-strong);
   border-radius: 7px; padding: 11px 17px;
   font-size: 14px; box-shadow: var(--shadow); text-align: center;
 }
-[data-theme="dark"] .toast { background: #f4f4f5; color: #111113; }
 
 @media (max-width: 760px) {
   .modal-card { padding: 20px 16px; }
