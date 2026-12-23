@@ -9,12 +9,55 @@ hacko-turn
 .hacko-turn-secret
 .env
 hacko.env
+
+# Local environment and credentials
+.env.*
+!.env.example
+!**/.env.example
+*.env
+.envrc
 *.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.sqlitedb
 *.db.key
 *.key
+*.pem
+*.p12
+*.pfx
+*.p8
+*.jks
+*.keystore
+*.secret
+*.token
+*.credentials
+credentials.json
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+secrets/
 data/
 tunnel.log
 cloudflared
+
+# Local chat histories, logs, and backups
+chat-history/
+chat_histories/
+chathistory/
+*chat-history*
+*chat_history*
+*.chatlog
+*.transcript
+*.log
+*.log.*
+*.bak
+*.backup
+*.dump
+*.sql.gz
 
 # Swarm Shield build output and secrets
 swarm-shield/swarm-shield/swarm-shield-bin
