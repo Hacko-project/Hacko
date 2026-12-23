@@ -538,16 +538,26 @@ GitHub Actions has no inbound UDP and the tunnel only carries
 HTTP, so TURN there is local to the runner and cannot relay
 for outside users over WebRTC. Calls still connect there, and
 between different networks anywhere, through the tunnel media
-relay: if ICE is not connected in a few seconds the page switches
-to a WebSocket on the same Hacko origin (`/api/call/relay`) and
-audio (16kHz PCM) plus video and screen (JPEG frames, 8 a second,
-max 480 wide) travel browser to Hacko to browser. Status shows
-Connecting through Hacko, then Connected. It is authenticated,
-room checked, Swarm Shield blocked addresses are refused, guests
-are denied, and per call, per user and byte rate caps apply. No
-setup and no outside service. Quality is lower than WebRTC and
-it uses Hacko bandwidth for every person in the call, so direct
-WebRTC and TURN stay first choice and the relay is the fallback.
+relay: the page opens a WebSocket on the same Hacko origin
+(`/api/call/relay`) in parallel with WebRTC as soon as the call
+rings or is accepted, so there is no waiting for an ICE timeout.
+First path that connects wins; a direct WebRTC connection stops
+the relay. Audio (16kHz PCM), video (JPEG frames, 8 a second, max
+480 wide) and screen share (JPEG frames, max 960 wide) travel
+browser to Hacko to browser, with a presence frame every second
+so Connected does not depend on mic frames. Status shows
+Connecting through Hacko, then Connected. The C++ backend fans
+frames out directly and drops video for slow receivers instead
+of blocking audio. It is authenticated, room checked, Swarm
+Shield blocked addresses are refused, guests are denied, and
+per call, per user, frame size and byte rate caps apply. Frames
+are relayed in memory only, never recorded or stored. Screen
+capture only starts from the browser picker after Share screen
+is tapped, and stops on Stop sharing or hang up. Calls and
+huddles can be minimised to a small bar so messaging keeps
+working during the call. No setup and no outside service.
+Quality is lower than WebRTC and it uses Hacko bandwidth for
+every person in the call.
 For best outside call quality, use a real server with
 TURN_PUBLIC_IP and the ports below open.
 

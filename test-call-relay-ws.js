@@ -207,6 +207,19 @@ async function main() {
       gotAudio.slice(2, 2 + gotAudio[1]).toString() === idA &&
       gotAudio.slice(2 + gotAudio[1]).equals(pcm));
 
+    // Presence frame kind 0 relayed (connected without mic frames).
+    wsSend(wsA, Buffer.from([0]));
+    check('presence frame relayed A to B', await waitFor(() =>
+      wsB.frames.some(f => f[0] === 0), 2000));
+
+    // Screen frame kind 3, bigger than old 128KB cap, relayed intact.
+    const screen = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]),
+      Buffer.alloc(180000, 250), Buffer.from([0xff, 0xd9])]);
+    wsSend(wsA, Buffer.concat([Buffer.from([3]), screen]));
+    check('screen frame relayed A to B intact', await waitFor(() =>
+      wsB.frames.some(f => f[0] === 3 &&
+        f.slice(2 + f[1]).equals(screen)), 3000));
+
     // Video frame B -> A.
     const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]),
       crypto.randomBytes(20000), Buffer.from([0xff, 0xd9])]);
@@ -261,7 +274,7 @@ async function main() {
     const wsBig = await wsConnect(pport, route, cookieA);
     clients.push(wsBig);
     wsSend(wsBig, Buffer.concat([Buffer.from([2]),
-      Buffer.alloc(140000, 7)]));
+      Buffer.alloc(280000, 7)]));
     check('oversized frame socket closed',
       await waitFor(() => wsBig.closed, 3000));
     wsSend(wsA, Buffer.concat([Buffer.from([1]), pcm]));

@@ -353,7 +353,7 @@ function swarmRequest(method, pathName, body, done) {
       data ? { 'Content-Length': Buffer.byteLength(data) } : {})
   }, (res) => {
     let text = '';
-    res.on('data', d => { text += d; if (text.length > 262144) req.destroy(); });
+    res.on('data', d => { text += d; if (text.length > 131072) req.destroy(); });
     res.on('end', () => {
       let json = null;
       try { json = JSON.parse(text); } catch (e) {}
@@ -2397,7 +2397,7 @@ function broadcast(event, data, onlyUsers) {
       // Backpressure: a slow client queues up to a cap, then gets
       // dropped to reconnect and catch up, instead of holding
       // memory for everyone else.
-      if (res.writableLength > 262144) {
+      if (res.writableLength > 131072) {
         try { res.destroy(); } catch (e) {}
         continue;
       }
@@ -2549,7 +2549,7 @@ function handleCallRelayUpgrade(req, socket, head) {
   const client = { socket, userId: user.id, room, callId, ip,
     dead: false, buf: head && head.length ? Buffer.from(head) : Buffer.alloc(0),
     fragOp: 0, frags: [], fragLen: 0,
-    tokens: 800000, tokenAt: Date.now(), strikes: 0 };
+    tokens: 1600000, tokenAt: Date.now(), strikes: 0 };
   relayClients.add(client);
   relayText(client, { type: 'hello',
     peers: relayPeers(client).map(c => c.userId) });
@@ -2569,10 +2569,10 @@ function handleCallRelayUpgrade(req, socket, head) {
       } else if (len === 127) {
         if (client.buf.length < off + 8) return;
         const big = client.buf.readBigUInt64BE(off); off += 8;
-        if (big > 131072n) { relayClose(client); return; }
+        if (big > 262144n) { relayClose(client); return; }
         len = Number(big);
       }
-      if (len > 131072 || !masked) { relayClose(client); return; }
+      if (len > 262144 || !masked) { relayClose(client); return; }
       if (client.buf.length < off + 4 + len) return;
       const mask = client.buf.slice(off, off + 4); off += 4;
       const payload = Buffer.from(client.buf.slice(off, off + len));
@@ -2587,7 +2587,7 @@ function handleCallRelayUpgrade(req, socket, head) {
       }
       if (opcode !== 0) { client.fragOp = opcode; client.frags = []; client.fragLen = 0; }
       client.frags.push(payload); client.fragLen += payload.length;
-      if (client.fragLen > 131072) { relayClose(client); return; }
+      if (client.fragLen > 262144) { relayClose(client); return; }
       if (!fin) continue;
       const full = Buffer.concat(client.frags);
       const op = client.fragOp;
@@ -2601,11 +2601,13 @@ function handleCallRelayUpgrade(req, socket, head) {
         } catch (e) {}
         continue;
       }
-      // Binary media: first byte is kind (1 audio, 2 video, 3 screen).
-      if (!full.length || full[0] < 1 || full[0] > 3) continue;
+      // Binary media: first byte is kind (0 presence, 1 audio,
+      // 2 video, 3 screen). Presence marks connected even when a
+      // peer is muted or has no mic and sends no audio frames.
+      if (!full.length || full[0] > 3) continue;
       const now = Date.now();
-      client.tokens = Math.min(800000,
-        client.tokens + (now - client.tokenAt) * 400);
+      client.tokens = Math.min(1600000,
+        client.tokens + (now - client.tokenAt) * 1200);
       client.tokenAt = now;
       if (full.length > client.tokens) {
         if (++client.strikes > 50) {
@@ -5413,7 +5415,7 @@ async function unfurlUrl(raw) {
     let html = '';
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
-    while (html.length < 262144) {
+    while (html.length < 131072) {
       const { value, done } = await reader.read();
       if (done) break;
       html += decoder.decode(value, { stream: true });
@@ -9477,7 +9479,7 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     return true;
   }
   if (passkeyRegisterVerify && method === 'POST') {
-    const body = await readBody(req, 262144);
+    const body = await readBody(req, 131072);
     const credential = body.credential && typeof body.credential === 'object'
       ? body.credential : body;
     const response = credential.response || {};
@@ -10057,7 +10059,7 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
       sendError(res, 403, 'Admins only.');
       return true;
     }
-    const body = await readBody(req, 262144);
+    const body = await readBody(req, 131072);
     const action = String(body.action || '').toLowerCase();
     const ids = (body.userIds || body.ids || body.targetIds ||
       body.channelIds || body.messageIds || []);
@@ -10264,7 +10266,7 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     return true;
   }
   if (route === '/api/workflows/v2/run' && method === 'POST') {
-    const body = await readBody(req, 262144);
+    const body = await readBody(req, 131072);
     const id = String(body.workflowId || body.id || '');
     let item = null;
     if (id) {
@@ -10370,7 +10372,7 @@ async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
     return true;
   }
   if (route === '/api/apps/action' && method === 'POST') {
-    const body = await readBody(req, 262144);
+    const body = await readBody(req, 131072);
     const appId = String(body.appId || body.botId || body.app || '');
     const actionId = String(body.actionId || body.action || body.id || '');
     const room = String(body.room || body.channelId || '');

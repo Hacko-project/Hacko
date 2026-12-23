@@ -32,7 +32,8 @@
     "test:gossip": "node test-gossip.js",
     "test:turn-shield": "node test-turn-shield.js",
     "test:call-inbox": "node test-call-inbox.js",
-    "test:call-relay-ws": "node test-call-relay-ws.js"
+    "test:call-relay-ws": "node test-call-relay-ws.js",
+    "test:call-relay-frontend": "node test-call-relay-frontend.js"
   },
   "version": "0.3.0"
 }

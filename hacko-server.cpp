@@ -982,7 +982,7 @@ static bool swarmRequest(const std::string& method,
   opts.allowPrivate = true;
   opts.timeoutSec = 2;
   opts.maxRedirects = 0;
-  opts.maxBodyBytes = 262144;
+  opts.maxBodyBytes = 131072;
   std::vector<std::pair<std::string, std::string>> headers = {
       {"Content-Type", "application/json"}};
   std::string secret = swarmEnv("HACKO_SHIELD_SECRET");
@@ -1255,7 +1255,7 @@ static int broadcast(const std::string& event, const Json& data,
         std::find(onlyUsers->begin(), onlyUsers->end(), c->userId) == onlyUsers->end())
       continue;
     std::lock_guard<std::mutex> wlock(c->writeMutex);
-    if (c->queue.size() + chunk.size() > 262144) {
+    if (c->queue.size() + chunk.size() > 131072) {
       c->dead = true;
       continue;
     }
@@ -3358,7 +3358,7 @@ struct RelayClient {
   std::string userId, room, callId, ip;
   std::mutex writeMutex;
   std::atomic<bool> dead{false};
-  double tokens = 800000;
+  double tokens = 1600000;
   long long tokenAt = 0;
   int strikes = 0;
 };
@@ -3394,6 +3394,11 @@ static bool relaySend(const std::shared_ptr<RelayClient>& client,
         frame.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (n > 0) { off += static_cast<size_t>(n); continue; }
     if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+        off == 0 && opcode == 2 && !payload.empty() &&
+        payload[0] != 1) {
+      return true;  // slow receiver: drop video/presence, keep audio
+    }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
         nowMs() < deadline) {
       pollfd pfd{}; pfd.fd = client->fd; pfd.events = POLLOUT;
@@ -3497,7 +3502,7 @@ static void serveCallRelay(int fd, const Request& req,
           len = (len << 8) | static_cast<unsigned char>(buf[off + i]);
         off += 8;
       }
-      if (len > 131072 || !masked) { client->dead = true; break; }
+      if (len > 262144 || !masked) { client->dead = true; break; }
       if (buf.size() < off + 4 + len) { needMore = true; break; }
       std::string mask = buf.substr(off, 4); off += 4;
       std::string payload = buf.substr(off, static_cast<size_t>(len));
@@ -3512,7 +3517,7 @@ static void serveCallRelay(int fd, const Request& req,
       }
       if (opcode != 0) { fragOp = opcode; frag.clear(); }
       frag += payload;
-      if (frag.size() > 131072) { client->dead = true; break; }
+      if (frag.size() > 262144) { client->dead = true; break; }
       if (!fin) continue;
       std::string full = frag;
       int op = fragOp;
@@ -3527,10 +3532,10 @@ static void serveCallRelay(int fd, const Request& req,
       }
       if (full.empty()) continue;
       unsigned char kind = static_cast<unsigned char>(full[0]);
-      if (kind < 1 || kind > 3) continue;
+      if (kind > 3) continue;  // 0 presence, 1 audio, 2 video, 3 screen
       long long now = nowMs();
-      client->tokens = std::min(800000.0,
-          client->tokens + (now - client->tokenAt) * 400.0);
+      client->tokens = std::min(1600000.0,
+          client->tokens + (now - client->tokenAt) * 1200.0);
       client->tokenAt = now;
       if (static_cast<double>(full.size()) > client->tokens) {
         if (++client->strikes > 50) {

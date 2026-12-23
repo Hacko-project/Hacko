@@ -853,15 +853,42 @@
   }
 
   // ---- Speaking level (WebAudio analyser on local and remote audio) ----
+  // One shared AudioContext for analyser, relay capture and relay
+  // playback. Browsers keep a context created or resumed outside a
+  // user gesture suspended: onaudioprocess never fires and scheduled
+  // playback never sounds. That is why relay calls sat on Connecting
+  // with no audio leaving either tab. unlockCallAudio runs inside
+  // the Call / Accept click, while the gesture still counts.
   var audioCtx = null;
+  function ensureAudioCtx() {
+    if (audioCtx && audioCtx.state !== 'closed') return audioCtx;
+    var AC = (typeof window !== 'undefined' &&
+      (window.AudioContext || window.webkitAudioContext)) || null;
+    if (!AC) return null;
+    try { audioCtx = new AC(); } catch (e) { audioCtx = null; }
+    return audioCtx;
+  }
+  function unlockCallAudio() {
+    var ctx = ensureAudioCtx();
+    if (!ctx) return null;
+    try {
+      if (ctx.state === 'suspended' && ctx.resume)
+        ctx.resume().catch(function () {});
+      // Silent blip inside the gesture, for mobile Safari.
+      var buffer = ctx.createBuffer(1, 1, 22050);
+      var src = ctx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch (e) {}
+    return ctx;
+  }
   function analyserFor(stream) {
     if (!stream || !stream.getAudioTracks || !stream.getAudioTracks().length) {
       return null;
     }
-    var AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;
     try {
-      if (!audioCtx) audioCtx = new AC();
+      if (!ensureAudioCtx()) return null;
       if (audioCtx.state === 'suspended' && audioCtx.resume) {
         audioCtx.resume().catch(function () {});
       }
@@ -913,6 +940,9 @@
     video.autoplay = true;
     video.playsInline = true;
     video.className = 'hidden';
+    var relayImg = document.createElement('img');
+    relayImg.className = 'call-relay-frame hidden';
+    relayImg.alt = '';
     var bar = document.createElement('div');
     bar.className = 'call-tile-label';
     var dot = document.createElement('span');
@@ -927,8 +957,10 @@
     bar.appendChild(note);
     tile.appendChild(initial);
     tile.appendChild(video);
+    tile.appendChild(relayImg);
     tile.appendChild(bar);
-    return { tile: tile, video: video, initial: initial, name: name, note: note, dot: dot };
+    return { tile: tile, video: video, relayImg: relayImg,
+      initial: initial, name: name, note: note, dot: dot };
   }
   function setTileVideo(parts, stream, show) {
     if (!parts || !parts.video) return;
@@ -958,6 +990,7 @@
     }
     if (els.name) els.name.textContent = call.title;
     overlay.classList.remove('hidden');
+    overlay.classList.toggle('call-mini', !!call.minimized);
     updateBanner();
     renderStatus();
     renderActions();
@@ -992,6 +1025,7 @@
     btn.className = className;
     btn.textContent = label;
     btn.onclick = function (event) {
+      unlockCallAudio();
       try {
         var result = onClick(event);
         if (result && result.catch) {
@@ -1027,6 +1061,9 @@
         retryPeer(failedPeer);
       }));
     }
+    box.appendChild(actionButton(
+      call.minimized ? 'Open call' : 'Minimise',
+      'btn-secondary', function () { setCallMinimized(!call.minimized); }));
     box.appendChild(actionButton(
       call.noMedia ? 'No mic' : (call.muted ? 'Unmute' : 'Mute'),
       'btn-secondary', toggleMute));
@@ -1073,9 +1110,21 @@
         : rec.state === 'declined' ? (rec.busy ? 'busy' : 'declined')
           : rec.state === 'no-answer' ? 'no answer'
             : rec.state === 'connecting' ? 'connecting'
-              : rec.hasVideo ? '' : 'camera off');
+              : rec.relayConnected && !rec.directConnected
+                ? 'connected through Hacko'
+                : rec.hasVideo ? '' : 'camera off');
+    // Relay audio plays through WebAudio; mute the tile so a late
+    // WebRTC connection does not double the voice.
+    parts.video.muted = !!(rec.relayConnected && !rec.directConnected);
     parts.tile.classList.toggle('call-tile-large', !!rec.screen);
-    setTileVideo(parts, rec.remoteStream, !!rec.hasVideo);
+    if (rec.relayFrameShown && parts.relayImg) {
+      parts.relayImg.classList.remove('hidden');
+      parts.video.classList.add('hidden');
+      parts.initial.classList.add('hidden');
+    } else {
+      if (parts.relayImg) parts.relayImg.classList.add('hidden');
+      setTileVideo(parts, rec.remoteStream, !!rec.hasVideo);
+    }
   }
   function ensurePeerTile(rec) {
     if (!rec.tile) {
@@ -1093,6 +1142,7 @@
       var rec = call.peers.values().next().value;
       if (call.phase === 'outgoing') setStatus('Calling...');
       else if (rec && rec.state === 'connected') setStatus('Connected');
+      else if (call.relay) setStatus('Connecting through Hacko...');
       else setStatus('Connecting...');
       return;
     }
@@ -1107,7 +1157,8 @@
     call.peers.forEach(function (rec) {
       if (rec.state === 'connected') anyConnected = true;
     });
-    var text = (anyConnected ? 'Connected - ' : 'Connecting... - ') +
+    var text = (anyConnected ? 'Connected - '
+      : call.relay ? 'Connecting through Hacko... - ' : 'Connecting... - ') +
       joined + (joined === 1 ? ' person' : ' people');
     if (ringing) text += ' - ringing ' + ringing;
     if (call.peers.size === 0 && !ringing) text = 'Waiting for people to join';
@@ -1313,6 +1364,7 @@
     });
   }
   async function toggleScreenShare() {
+    unlockCallAudio();
     if (!call) return;
     if (call.sharing) { stopScreenShare(true); return; }
     var md = nav().mediaDevices;
@@ -1341,6 +1393,7 @@
     if (!call.screenTrack) { toast('Could not share your screen.'); return; }
     call.sharing = true;
     call.screenTrack.onended = function () { stopScreenShare(true); };
+    startRelay(true);
     replaceVideoTrack(call.screenTrack);
     signalPeers('screen-start', {});
     refreshLocalTile();
@@ -1510,12 +1563,11 @@
   }
   function relayPeerStream(rec) {
     if (rec.relayStream) return rec.relayStream;
-    var AC = (typeof window !== 'undefined' &&
-      (window.AudioContext || window.webkitAudioContext)) || null;
     var MS = mediaStreamCtor();
-    if (!AC || !MS || typeof document === 'undefined') return null;
+    if (!MS || typeof document === 'undefined') return null;
     try {
-      rec.relayCtx = new AC();
+      rec.relayCtx = ensureAudioCtx();
+      if (!rec.relayCtx) return null;
       if (rec.relayCtx.resume) rec.relayCtx.resume().catch(function () {});
       rec.relayDest = rec.relayCtx.createMediaStreamDestination();
       rec.relayCanvas = document.createElement('canvas');
@@ -1556,39 +1608,45 @@
     } catch (e) {}
   }
   function relayShowFrame(rec, bytes, isScreen) {
-    var stream = relayPeerStream(rec);
-    if (!stream || !rec.relayCanvas) return;
     try {
       var blob = new Blob([bytes], { type: 'image/jpeg' });
       var url = URL.createObjectURL(blob);
-      var img = new Image();
-      img.onload = function () {
-        try {
-          var ctx = rec.relayCanvas.getContext('2d');
-          ctx.fillStyle = '#000';
-          ctx.fillRect(0, 0, 480, 270);
-          var scale = Math.min(480 / img.width, 270 / img.height);
-          var w = img.width * scale, h = img.height * scale;
-          ctx.drawImage(img, (480 - w) / 2, (270 - h) / 2, w, h);
-        } catch (e) {}
-        URL.revokeObjectURL(url);
-      };
-      img.onerror = function () { URL.revokeObjectURL(url); };
-      img.src = url;
       rec.hasVideo = true;
       rec.screen = !!isScreen;
+      if (rec.tile && rec.tile.relayImg) {
+        var img = rec.tile.relayImg;
+        var oldUrl = rec.relayFrameUrl;
+        rec.relayFrameUrl = url;
+        rec.relayFrameShown = true;
+        img.onload = function () {
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+        };
+        img.onerror = function () { URL.revokeObjectURL(url); };
+        img.src = url;
+      } else {
+        URL.revokeObjectURL(url);
+      }
       refreshPeerTile(rec);
     } catch (e) {}
   }
+  function relayClearFrame(rec) {
+    rec.relayFrameShown = false;
+    if (rec.relayFrameUrl) {
+      try { URL.revokeObjectURL(rec.relayFrameUrl); } catch (e) {}
+      rec.relayFrameUrl = null;
+    }
+    if (rec.tile && rec.tile.relayImg)
+      rec.tile.relayImg.classList.add('hidden');
+  }
   function relayMarkConnected(rec) {
     if (!call || call.peers.get(rec.id) !== rec) return;
+    if (call.relay) call.relay.peerSeen = true;
+    if (rec.directConnected) return;
     rec.relayConnected = true;
     rec.state = 'connected';
     rec.established = true;
     if (call.phase === 'outgoing') call.phase = 'active';
-    if (rec.tile) rec.tile.note.textContent = 'connected through Hacko';
     refreshPeerTile(rec);
-    if (rec.tile) rec.tile.note.textContent = 'connected through Hacko';
     peopleStatus();
     setStatus(call.mode === 'dm' ? 'Connected' : call.statusText);
     renderActions();
@@ -1605,26 +1663,31 @@
     var rec = call.peers.get(fromId);
     if (!rec) rec = createPeer(fromId, false);
     if (!rec) return;
+    if (call.relay) call.relay.peerSeen = true;
+    if (kind === 0) { relayMarkConnected(rec); return; }
     var payload = bytes.slice(2 + idLen);
     var stream = relayPeerStream(rec);
-    if (stream) rec.remoteStream = stream;
-    if (kind === 1) relayPlayAudio(rec, payload);
-    else relayShowFrame(rec, payload, kind === 3);
+    if (stream && !rec.directConnected) rec.remoteStream = stream;
+    if (kind === 1) {
+      if (!rec.directConnected) relayPlayAudio(rec, payload);
+    } else {
+      relayShowFrame(rec, payload, kind === 3);
+    }
     relayMarkConnected(rec);
   }
   function relayStartCapture(relay) {
     // Audio: mic to 16kHz PCM in 100ms chunks.
     try {
-      var AC = (typeof window !== 'undefined' &&
-        (window.AudioContext || window.webkitAudioContext)) || null;
-      if (AC && call.localStream && hasLocalAudio()) {
-        relay.audioCtx = new AC();
+      if (!relay.audioNode && call.localStream && hasLocalAudio()) {
+        relay.audioCtx = ensureAudioCtx();
+        if (!relay.audioCtx) throw new Error('No AudioContext');
         if (relay.audioCtx.resume) relay.audioCtx.resume().catch(function () {});
         relay.audioSrc = relay.audioCtx.createMediaStreamSource(call.localStream);
         relay.audioNode = relay.audioCtx.createScriptProcessor(4096, 1, 1);
         relay.pcm = [];
         relay.audioNode.onaudioprocess = function (e) {
           if (!call || call.relay !== relay || call.muted || call.noMedia) return;
+          if (!relay.peerSeen && call.phase !== 'active') return;
           var input = e.inputBuffer.getChannelData(0);
           var ratio = relay.audioCtx.sampleRate / 16000;
           for (var i = 0; i < input.length; i += ratio) {
@@ -1640,12 +1703,22 @@
           }
         };
         relay.audioSrc.connect(relay.audioNode);
-        relay.audioNode.connect(relay.audioCtx.destination);
+        var sink = relay.audioCtx.createGain ?
+          relay.audioCtx.createGain() : null;
+        if (sink) {
+          sink.gain.value = 0;
+          relay.audioNode.connect(sink);
+          sink.connect(relay.audioCtx.destination);
+        } else {
+          relay.audioNode.connect(relay.audioCtx.destination);
+        }
       }
     } catch (e) { recordError(e, 'relay audio capture'); }
     // Video and screen: JPEG frames, 8 a second, max 480 wide.
+    if (relay.videoTimer) return;
     relay.videoTimer = setInterval(function () {
       if (!call || call.relay !== relay) return;
+      if (!relay.peerSeen && call.phase !== 'active') return;
       var track = outgoingVideoTrack();
       if (!track || track.readyState !== 'live' || track.enabled === false)
         return;
@@ -1654,6 +1727,13 @@
           relay.capVideo = document.createElement('video');
           relay.capVideo.muted = true;
           relay.capVideo.playsInline = true;
+          relay.capVideo.autoplay = true;
+          // Attached (hidden) so Chrome actually decodes the screen
+          // track; a detached video element can stay black.
+          relay.capVideo.style.cssText =
+            'position:fixed;width:2px;height:2px;opacity:0;' +
+            'pointer-events:none;left:0;bottom:0';
+          if (document.body) document.body.appendChild(relay.capVideo);
           relay.capCanvas = document.createElement('canvas');
         }
         var MS = mediaStreamCtor();
@@ -1663,9 +1743,16 @@
           var p = relay.capVideo.play && relay.capVideo.play();
           if (p && p.catch) p.catch(function () {});
         }
+        if (relay.capVideo.paused && relay.capVideo.play) {
+          var pp = relay.capVideo.play();
+          if (pp && pp.catch) pp.catch(function () {});
+        }
+        if (relay.capVideo.readyState < 2) return;
         var vw = relay.capVideo.videoWidth, vh = relay.capVideo.videoHeight;
         if (!vw || !vh) return;
-        var scale = Math.min(1, 480 / vw, 270 / vh);
+        var maxW = call.sharing ? 960 : 480;
+        var maxH = call.sharing ? 540 : 270;
+        var scale = Math.min(1, maxW / vw, maxH / vh);
         relay.capCanvas.width = Math.max(2, Math.round(vw * scale));
         relay.capCanvas.height = Math.max(2, Math.round(vh * scale));
         relay.capCanvas.getContext('2d')
@@ -1676,7 +1763,7 @@
           blob.arrayBuffer().then(function (buf) {
             relaySend(kind, new Uint8Array(buf));
           }).catch(function () {});
-        }, 'image/jpeg', 0.55);
+        }, 'image/jpeg', call.sharing ? 0.72 : 0.55);
       } catch (e) {}
     }, 125);
   }
@@ -1685,27 +1772,35 @@
     var relay = call.relay;
     call.relay = null;
     clearInterval(relay.videoTimer);
+    clearInterval(relay.keepTimer);
     clearTimeout(relay.failTimer);
     try { if (relay.audioNode) relay.audioNode.disconnect(); } catch (e) {}
     try { if (relay.audioSrc) relay.audioSrc.disconnect(); } catch (e) {}
-    try { if (relay.audioCtx) relay.audioCtx.close(); } catch (e) {}
-    try { if (relay.capVideo) relay.capVideo.srcObject = null; } catch (e) {}
+    // Shared AudioContext stays open for the next call; closing it
+    // would need a fresh user gesture to ever run again.
+    try {
+      if (relay.capVideo) {
+        relay.capVideo.srcObject = null;
+        if (relay.capVideo.remove) relay.capVideo.remove();
+      }
+    } catch (e) {}
     if (relay.ws) {
       relay.ws.onopen = relay.ws.onmessage = null;
       relay.ws.onclose = relay.ws.onerror = null;
       try { relay.ws.close(); } catch (e) {}
     }
   }
-  function startRelay() {
+  function startRelay(force) {
     if (!call || call.relay || call.phase === 'incoming') return false;
     if (typeof WebSocket === 'undefined') return false;
     var anyUnconnected = false;
     call.peers.forEach(function (rec) {
-      if (rec.state !== 'connected') anyUnconnected = true;
+      if (!rec.directConnected) anyUnconnected = true;
     });
-    if (!anyUnconnected && call.peers.size) return false;
-    setStatus('Connecting through Hacko...');
-    var relay = { ws: null, retries: 0, videoTimer: null, failTimer: null };
+    if (!force && !anyUnconnected && call.peers.size) return false;
+    if (call.phase !== 'outgoing') setStatus('Connecting through Hacko...');
+    var relay = { ws: null, retries: 0, videoTimer: null,
+      keepTimer: null, failTimer: null, peerSeen: false };
     call.relay = relay;
     var connect = function () {
       if (!call || call.relay !== relay) return;
@@ -1716,29 +1811,51 @@
       ws.binaryType = 'arraybuffer';
       ws.onopen = function () {
         if (!call || call.relay !== relay) return;
-        setStatus('Connecting through Hacko...');
-        if (!relay.captureStarted) {
-          relay.captureStarted = true;
-          relayStartCapture(relay);
-        }
+        relay.retries = 0;
+        if (call.phase !== 'outgoing')
+          setStatus('Connecting through Hacko...');
+        relayStartCapture(relay);
+        // Presence frame straight away, then every second. Connected
+        // must not depend on mic frames: a muted or no-mic peer
+        // sends no audio, and a suspended capture sends nothing.
+        relaySend(0, new Uint8Array(0));
+        clearInterval(relay.keepTimer);
+        relay.keepTimer = setInterval(function () {
+          if (!call || call.relay !== relay) return;
+          relaySend(0, new Uint8Array(0));
+          var ctx = ensureAudioCtx();
+          if (ctx && ctx.state === 'suspended' && ctx.resume)
+            ctx.resume().catch(function () {});
+          if (hasLocalAudio() && !relay.audioNode)
+            relayStartCapture(relay);
+        }, 1000);
         clearTimeout(relay.failTimer);
         relay.failTimer = setTimeout(function () {
-          if (!call || call.relay !== relay) return;
+          if (!call || call.relay !== relay || relay.peerSeen) return;
           var stuck = null;
           call.peers.forEach(function (rec) {
             if (rec.state !== 'connected' && !stuck) stuck = rec;
           });
           if (stuck) markFailed(stuck);
-        }, 12000);
+        }, 20000);
       };
       ws.onmessage = function (e) {
         if (!call || call.relay !== relay) return;
         if (typeof e.data === 'string') {
           try {
             var msg = JSON.parse(e.data);
-            if ((msg.type === 'peer-join' ||
-                 (msg.type === 'hello' && msg.peers && msg.peers.length)) &&
-                call.phase === 'outgoing') call.phase = 'active';
+            var seenIds = [];
+            if (msg.type === 'peer-join' && msg.userId)
+              seenIds = [msg.userId];
+            if (msg.type === 'hello' && msg.peers) seenIds = msg.peers;
+            if (seenIds.length) {
+              relay.peerSeen = true;
+              if (call.phase === 'outgoing') call.phase = 'active';
+              seenIds.forEach(function (id) {
+                var rec = call.peers.get(id);
+                if (rec) relayMarkConnected(rec);
+              });
+            }
           } catch (err) {}
           return;
         }
@@ -1747,33 +1864,33 @@
       ws.onerror = function () {};
       ws.onclose = function () {
         if (!call || call.relay !== relay) return;
-        var connected = false;
+        clearInterval(relay.keepTimer);
+        var allDirect = call.peers.size > 0;
         call.peers.forEach(function (rec) {
-          if (rec.state === 'connected' && !rec.relayConnected)
-            connected = true;
+          if (!rec.directConnected) allDirect = false;
         });
-        if (connected) { stopRelay(); return; }
-        if (relay.retries < 3) {
-          relay.retries += 1;
-          setTimeout(connect, 1000 * relay.retries);
-        } else {
-          var stuck = null;
-          call.peers.forEach(function (rec) {
-            if (rec.state !== 'connected' && !stuck) stuck = rec;
-          });
-          if (stuck) markFailed(stuck);
-        }
+        if (allDirect) { stopRelay(); return; }
+        // Tunnel hiccup must not kill the call. Keep reconnecting
+        // with backoff while the call is up; presence frames mark
+        // connected again when the socket returns.
+        relay.retries += 1;
+        setTimeout(connect, Math.min(1000 * relay.retries, 5000));
       };
     };
     connect();
     return true;
   }
   function scheduleRelayFallback(rec) {
+    // Relay runs in parallel with WebRTC from the start. First path
+    // that connects wins; direct stops the relay, relay marks
+    // connected if ICE cannot cross networks. Waiting 6s first
+    // left Sami staring at Connecting, then failed anyway.
+    startRelay();
     clearTimeout(rec.connectTimer);
     rec.connectTimer = setTimeout(function () {
       if (!call || call.peers.get(rec.id) !== rec) return;
-      if (rec.state !== 'connected') startRelay();
-    }, 6000);
+      if (!rec.directConnected) startRelay();
+    }, 3000);
   }
   function createPeer(id, initiator) {
     if (!call || !id) return null;
@@ -1932,7 +2049,7 @@
     }
   }
   function markFailed(rec) {
-    if (rec.relayConnected && rec.state === 'connected') return;
+    if (rec.relayConnected || rec.directConnected) return;
     rec.state = 'failed';
     setStatus('Failed to connect. Check your connection, then Retry.');
     refreshPeerTile(rec);
@@ -1948,9 +2065,11 @@
       clearTimeout(rec.connectTimer);
       rec.state = 'connected';
       rec.established = true;
+      rec.directConnected = true;
+      rec.relayConnected = false;
       var allDirect = true;
       call.peers.forEach(function (r) {
-        if (r.state !== 'connected' || r.relayConnected) allDirect = false;
+        if (!r.directConnected) allDirect = false;
       });
       if (allDirect) stopRelay();
       rec.iceRestarts = 0;
@@ -1959,6 +2078,12 @@
       peopleStatus();
       renderActions();
     } else if (stateName === 'disconnected' || iceState === 'disconnected') {
+      rec.directConnected = false;
+      if (rec.relayConnected) {
+        rec.state = 'connected';
+        peopleStatus();
+        return;
+      }
       if (rec.state === 'connected' || rec.state === 'connecting') {
         setStatus('Reconnecting...');
       }
@@ -1981,7 +2106,15 @@
         }
       }, 5000);
     } else if (stateName === 'failed' || iceState === 'failed') {
+      rec.directConnected = false;
       clearTimeout(rec.dropTimer);
+      if (rec.relayConnected) {
+        rec.state = 'connected';
+        startRelay();
+        peopleStatus();
+        renderActions();
+        return;
+      }
       if (rec.iceRestarts < 3) {
         // Automatic ICE restarts before asking the user.
         rec.iceRestarts += 1;
@@ -2011,7 +2144,6 @@
     if (!call || call.peers.get(rec.id) !== rec) return;
     clearTimeout(rec.dropTimer);
     clearTimeout(rec.connectTimer);
-    try { if (rec.relayCtx) rec.relayCtx.close(); } catch (e) {}
     dropAnalyser(rec.analyser);
     rec.analyser = null;
     rec.speaking = false;
@@ -2070,6 +2202,19 @@
   }
 
   // ---- Call lifecycle --------------------------------------------------
+  // Minimised call is a small bar in the corner. The overlay stops
+  // covering the app, so channels, DMs and messaging work while the
+  // call or huddle keeps running.
+  function setCallMinimized(minimized) {
+    if (!call || call.phase === 'incoming') return false;
+    call.minimized = !!minimized;
+    overlay.classList.toggle('call-mini', call.minimized);
+    renderActions();
+    return true;
+  }
+  H.minimizeCall = function () { return setCallMinimized(true); };
+  H.openCall = function () { return setCallMinimized(false); };
+  H.callMinimized = function () { return !!(call && call.minimized); };
   function beginCall(mode, room, title, phase) {
     diagOnly = false;
     call = {
@@ -2081,7 +2226,7 @@
       startedAt: Date.now(), statusText: '', timer: null, ringTimer: null,
       endTimer: null, broadcastRing: false,
       localTile: null, incoming: null, participants: [], callerId: null,
-      wantVideo: false, huddle: false, onEnded: null,
+      wantVideo: false, huddle: false, onEnded: null, minimized: false,
       localAnalyser: null, localSpeaking: false, speakingTimer: null, relay: null
     };
     attachOverlay();
@@ -2140,6 +2285,7 @@
     updateBanner();
     diagEl.classList.add('hidden');
     overlay.classList.add('hidden');
+    overlay.classList.remove('call-mini');
     if (old.onEnded) {
       var onEnded = old.onEnded;
       old.onEnded = null;
@@ -2281,6 +2427,7 @@
   }
 
   H.startCall = async function (userInput, opts) {
+    unlockCallAudio();
     refreshStateRef();
     try {
       if (!(await identityOk())) return false;
@@ -2306,6 +2453,7 @@
       setStatus('Starting call...');
       await acquireMedia(wantVideo);
       if (!call) return false;
+      startRelay();
       peopleStatus();
       var ringPayload = Object.assign({
         video: wantVideo, participants: [myId(), user.id],
@@ -2389,6 +2537,7 @@
   }
 
   H.startGroupCall = async function (channelInput, opts) {
+    unlockCallAudio();
     refreshStateRef();
     try {
       if (!(await identityOk())) return false;
@@ -2408,6 +2557,7 @@
       setStatus('Starting call...');
       await acquireMedia(wantVideo);
       if (!call) return false;
+      startRelay();
       var ids = await channelMemberIds(channel);
       if (!call) return false;
       ids = ids.filter(function (id, i) {
@@ -2504,6 +2654,8 @@
       ? '#' + (channelName || 'channel')
       : nameOf(fromId, payload.fromName);
     beginCall(isGroup ? 'group' : 'dm', room, title, 'incoming');
+    call.minimized = false;
+    overlay.classList.remove('call-mini');
     call.callId = payload.callId || call.callId;
     call.callerId = fromId;
     call.wantVideo = !!payload.video;
@@ -2528,6 +2680,7 @@
     }, RING_TIMEOUT_MS + 15000);
   }
   async function acceptIncoming() {
+    unlockCallAudio();
     if (!call || call.phase !== 'incoming') return false;
     var owner = call;
     var incoming = call.incoming || {};
@@ -2541,6 +2694,7 @@
       // just because the mic is denied, missing or insecure.
       await acquireMedia(wantVideo);
       if (call !== owner) return false;
+      startRelay();
       if (incoming.offer) {
         var rec = createPeer(incoming.fromId, false);
         if (rec) {
@@ -2690,6 +2844,7 @@
     if (kind === 'ring-ack') {
       if (call && (!callId || call.callId === callId)) {
         call.ringAcked = true;
+        startRelay();
         clearTimeout(call.ackTimer);
         if (call.phase === 'outgoing')
           setStatus('Ringing ' + nameOf(fromId) + '...');
@@ -2717,6 +2872,15 @@
           // Their side is down and asking us to offer again (Retry).
           existing.wantIceRestart = true;
           negotiate(existing);
+        } else if (!existing.initiator && !existing.established) {
+          // Peer was created by a relay presence frame before the
+          // accept landed. Nobody has offered yet, so we do.
+          existing.initiator = true;
+          if (call.phase === 'outgoing') call.phase = 'active';
+          existing.ready.then(function () {
+            if (call && call.peers.get(fromId) === existing)
+              negotiate(existing);
+          });
         }
         return;
       }
@@ -2811,6 +2975,10 @@
       var screenPeer = call.peers.get(fromId);
       if (screenPeer) {
         screenPeer.screen = kind === 'screen-start';
+        if (kind === 'screen-stop') {
+          relayClearFrame(screenPeer);
+          screenPeer.hasVideo = false;
+        }
         refreshPeerTile(screenPeer);
       }
       return;
@@ -2841,6 +3009,7 @@
   // Join huddle media: mesh to the people already in the huddle.
   // No ringing. Later joiners connect to us with the same call id.
   H.joinHuddleCall = async function (room, title, opts) {
+    unlockCallAudio();
     opts = opts || {};
     refreshStateRef();
     room = room || state.room || (deriveCallTarget() &&
@@ -2868,6 +3037,7 @@
       if (call === owner) setNoMedia(plainError(err, 'Microphone'));
     }
     if (call !== owner) return false;
+    startRelay();
     if (opts.muted) setMuted(true);
     var others = arr(opts.participants).map(function (id) {
       return id && typeof id === 'object' ? (id.id || id.userId) : id;
@@ -3145,6 +3315,11 @@
     }, true);
   }
   installProfileDelegation();
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('click', function () {
+      if (call) unlockCallAudio();
+    }, true);
+  }
 
   // Keep buttons correct when DOM/state change without a re-render:
   // header recreated, profile modal rebuilt, dmUser cleared, and so on.
