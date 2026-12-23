@@ -8,6 +8,10 @@
 //   password = base64(HMAC-SHA1(secret, username))
 // No outside STUN or TURN service is used. No TLS, no IPv6 relay, and
 // no TCP relay to peers. TURN over TCP still relays UDP to the peer.
+// Allocation control routes through Swarm Shield: blocked addresses
+// get no relay, TURN abuse is reported to it, reputation blocks
+// gossip across servers. Media relay stays here for speed. If Swarm
+// Shield is down, TURN fails open on auth and quotas, never open relay.
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
@@ -20,6 +24,11 @@
 #include <fcntl.h>
 #include <iostream>
 #include <map>
+#include <netdb.h>
+#include <atomic>
+#include <thread>
+#include <set>
+#include <mutex>
 #include <netinet/in.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -525,6 +534,155 @@ static bool consumeRelay(Allocation& a, size_t bytes) {
   return true;
 }
 
+
+// ---------- Swarm Shield client ----------
+// Same env as Hacko. Polls the blocked list, reports TURN abuse.
+// Down service: empty block list, built in auth and quotas only.
+static std::mutex g_shieldMutex;
+static std::set<std::string> g_shieldBlocked;
+static std::map<std::string, long long> g_shieldReportAt;
+static std::atomic<int> g_shieldInFlight{0};
+static bool shieldOn() {
+  return envOr("HACKO_SWARM_SHIELD", nullptr, "") == "1" ||
+         !envOr("HACKO_SWARM_SHIELD_URL", nullptr, "").empty();
+}
+static std::string clientIpText(const Client& client) {
+  char buf[INET_ADDRSTRLEN] = {0};
+  inet_ntop(AF_INET, &client.addr.sin_addr, buf, sizeof(buf));
+  return buf;
+}
+static bool shieldBlocked(const Client& client) {
+  if (!shieldOn()) return false;
+  std::lock_guard<std::mutex> lock(g_shieldMutex);
+  return g_shieldBlocked.count(clientIpText(client)) > 0;
+}
+static bool shieldHttp(const std::string& method, const std::string& path,
+                       const std::string& body, std::string& out) {
+  std::string host = envOr("HACKO_SWARM_SHIELD_HOST", nullptr, "127.0.0.1");
+  int port = 8080;
+  std::string url = envOr("HACKO_SWARM_SHIELD_URL", nullptr, "");
+  if (!url.empty()) {
+    std::string rest = url;
+    size_t scheme = rest.find("://");
+    if (scheme != std::string::npos) {
+      if (rest.substr(0, scheme) != "http") return false;
+      rest = rest.substr(scheme + 3);
+    }
+    size_t slash = rest.find('/');
+    std::string hostPort = rest.substr(0, slash);
+    size_t colon = hostPort.rfind(':');
+    if (colon != std::string::npos) {
+      host = hostPort.substr(0, colon);
+      port = std::atoi(hostPort.substr(colon + 1).c_str());
+    } else host = hostPort;
+  } else {
+    std::string p = envOr("HACKO_SWARM_SHIELD_PORT", nullptr, "");
+    if (!p.empty()) port = std::atoi(p.c_str());
+  }
+  if (host.empty() || port < 1 || port > 65535) return false;
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* res = nullptr;
+  if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints,
+                  &res) != 0 || !res)
+    return false;
+  int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+  if (fd < 0) { freeaddrinfo(res); return false; }
+  timeval tv{2, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  bool ok = connect(fd, res->ai_addr, res->ai_addrlen) == 0;
+  freeaddrinfo(res);
+  if (!ok) { close(fd); return false; }
+  std::string secret = envOr("HACKO_SHIELD_SECRET",
+                             "HACKO_SWARM_SHIELD_SECRET", "");
+  std::string req = method + " " + path + " HTTP/1.1\r\nHost: " + host +
+      "\r\nContent-Type: application/json\r\nConnection: close\r\n";
+  if (!secret.empty())
+    req += "X-Hacko-Shield-Secret: " + secret + "\r\n";
+  if (!body.empty())
+    req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+  req += "\r\n" + body;
+  size_t sent = 0;
+  while (sent < req.size()) {
+    ssize_t n = send(fd, req.data() + sent, req.size() - sent, 0);
+    if (n <= 0) { close(fd); return false; }
+    sent += static_cast<size_t>(n);
+  }
+  std::string resp;
+  char buf[4096];
+  ssize_t n;
+  while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
+    resp.append(buf, static_cast<size_t>(n));
+    if (resp.size() > 262144) break;
+  }
+  close(fd);
+  if (resp.find(" 200 ") == std::string::npos &&
+      resp.rfind("HTTP/1.1 200", 0) != 0 &&
+      resp.rfind("HTTP/1.0 200", 0) != 0)
+    return false;
+  size_t split = resp.find("\r\n\r\n");
+  out = split == std::string::npos ? "" : resp.substr(split + 4);
+  return true;
+}
+static void shieldPollBlocked() {
+  if (!shieldOn()) return;
+  std::string out;
+  std::set<std::string> blocked;
+  if (shieldHttp("GET", "/api/hacko/blocked", "", out)) {
+    // Pull quoted IPv4 strings out of {"blocked":[...]}.
+    for (size_t i = 0; i < out.size(); i++) {
+      if (out[i] != '"') continue;
+      size_t j = out.find('"', i + 1);
+      if (j == std::string::npos) break;
+      std::string v = out.substr(i + 1, j - i - 1);
+      in_addr a{};
+      if (inet_pton(AF_INET, v.c_str(), &a) == 1) blocked.insert(v);
+      i = j;
+    }
+    std::lock_guard<std::mutex> lock(g_shieldMutex);
+    g_shieldBlocked = blocked;
+  } else {
+    std::lock_guard<std::mutex> lock(g_shieldMutex);
+    g_shieldBlocked.clear();
+  }
+}
+static void shieldAbuse(const Client& client, const std::string& kind) {
+  if (!shieldOn() || g_shieldInFlight >= 16) return;
+  std::string ip = clientIpText(client);
+  long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  {
+    std::lock_guard<std::mutex> lock(g_shieldMutex);
+    std::string key = ip + "|" + kind;
+    if (now - g_shieldReportAt[key] < 200) return;
+    g_shieldReportAt[key] = now;
+    if (g_shieldReportAt.size() > 10000) g_shieldReportAt.clear();
+  }
+  g_shieldInFlight++;
+  std::thread([ip, kind]() {
+    std::string out;
+    shieldHttp("POST", "/api/hacko/abuse",
+               "{\"ip\":\"" + ip + "\",\"kind\":\"" + kind +
+                   "\",\"weight\":1}",
+               out);
+    shieldPollBlocked();
+    g_shieldInFlight--;
+  }).detach();
+}
+static void startShieldClient() {
+  if (!shieldOn()) return;
+  std::thread([]() {
+    while (!g_stop) {
+      shieldPollBlocked();
+      for (int i = 0; i < 20 && !g_stop; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }).detach();
+  std::cerr << "hacko-turn Swarm Shield protection on\n";
+}
+
 static void sendError(const Client& client, const Message& req, int code,
                       const std::string& reason, bool challenge,
                       const std::string& key = "") {
@@ -545,6 +703,7 @@ struct Auth {
   std::string quotaUser;
   std::string key;
   long long credentialExpiry = 0;  // REST only, 0 for static users
+  bool missing = false;  // no credentials at all, normal challenge
 };
 // Returns 0 ok, else an error code to send back as a challenge.
 static int checkAuth(const Message& msg, Auth& auth) {
@@ -552,7 +711,7 @@ static int checkAuth(const Message& msg, Auth& auth) {
   const Attribute* realm = msg.find(A_REALM);
   const Attribute* nonce = msg.find(A_NONCE);
   const Attribute* mi = msg.find(A_INTEGRITY);
-  if (!user || !mi) return 401;
+  if (!user || !mi) { auth.missing = true; return 401; }
   auth.username = user->value;
   auth.quotaUser = auth.username;
   auth.credentialExpiry = 0;
@@ -661,9 +820,15 @@ static void dropAllocation(const std::string& clientKey) {
 }
 
 static void handleAllocate(const Client& client, const Message& msg) {
+  if (shieldBlocked(client)) {
+    sendError(client, msg, 403, "Forbidden", false);
+    return;
+  }
   Auth authInfo;
   int auth = checkAuth(msg, authInfo);
   if (auth) {
+    if (!authInfo.missing && auth == 401)
+      shieldAbuse(client, "turn-bad-credential");
     sendError(client, msg, auth,
               auth == 438 ? "Stale Nonce" : "Unauthorized", true);
     return;
@@ -731,6 +896,7 @@ static void handleAllocate(const Client& client, const Message& msg) {
   if (static_cast<int>(g_allocs.size()) >= g_cfg.maxAllocations ||
       (g_cfg.maxPerUser > 0 && userCount >= g_cfg.maxPerUser) ||
       (g_cfg.maxPerIp > 0 && ipCount >= g_cfg.maxPerIp)) {
+    shieldAbuse(client, "turn-quota");
     sendError(client, msg, 486, "Allocation Quota Reached", false, key);
     return;
   }
@@ -796,8 +962,14 @@ static void handleAllocate(const Client& client, const Message& msg) {
 // Shared auth plus allocation lookup for refresh, permission, channel bind.
 static Allocation* authedAllocation(const Client& client, const Message& msg,
                                     Auth& authInfo) {
+  if (shieldBlocked(client)) {
+    sendError(client, msg, 403, "Forbidden", false);
+    return nullptr;
+  }
   int auth = checkAuth(msg, authInfo);
   if (auth) {
+    if (!authInfo.missing && auth == 401)
+      shieldAbuse(client, "turn-bad-credential");
     sendError(client, msg, auth,
               auth == 438 ? "Stale Nonce" : "Unauthorized", true);
     return nullptr;
@@ -894,6 +1066,7 @@ static void handleChannelBind(const Client& client, const Message& msg) {
   }
   if (a->channels.size() >= 64 &&
       a->channels.find(number) == a->channels.end()) {
+    shieldAbuse(client, "turn-quota");
     sendError(client, msg, 486, "Allocation Quota Reached", false, key);
     return;
   }
@@ -943,10 +1116,13 @@ static void handleSendIndication(const Client& client, const Message& msg) {
   if (!peerAttr || !data) return;
   sockaddr_in peer{};
   if (!readXorAddr(peerAttr->value, peer)) return;
-  if (it->second.expires <= std::time(nullptr) || !peerAllowed(peer) ||
-      !hasPermission(it->second, peer))
+  if (it->second.expires <= std::time(nullptr) || shieldBlocked(client) ||
+      !peerAllowed(peer) || !hasPermission(it->second, peer))
     return;
-  if (!consumeRelay(it->second, data->value.size())) return;
+  if (!consumeRelay(it->second, data->value.size())) {
+    shieldAbuse(client, "turn-relay-flood");
+    return;
+  }
   sendUdp(it->second.relayFd, peer, data->value);
 }
 
@@ -955,12 +1131,15 @@ static void handleChannelData(const Client& client, uint16_t number,
   auto it = g_allocs.find(client.key());
   if (it == g_allocs.end()) return;
   auto ch = it->second.channels.find(number);
-  if (it->second.expires <= std::time(nullptr) ||
+  if (it->second.expires <= std::time(nullptr) || shieldBlocked(client) ||
       ch == it->second.channels.end() ||
       ch->second.expires <= std::time(nullptr) ||
       !peerAllowed(ch->second.peer))
     return;
-  if (!consumeRelay(it->second, data.size())) return;
+  if (!consumeRelay(it->second, data.size())) {
+    shieldAbuse(client, "turn-relay-flood");
+    return;
+  }
   sendUdp(it->second.relayFd, ch->second.peer, data);
 }
 
@@ -979,7 +1158,10 @@ static void handleMessage(const Client& client, const std::string& raw) {
     return;
   }
   if (msg.cls != C_REQUEST) return;
-  if (!allowRequest(client)) return;
+  if (!allowRequest(client)) {
+    shieldAbuse(client, "turn-request-flood");
+    return;
+  }
   switch (msg.method) {
     case M_BINDING: {
       std::string attrs;
@@ -1019,10 +1201,13 @@ static bool handleRelayData(int relayFd) {
   ssize_t n = recvfrom(relayFd, buf.data(), buf.size(), 0,
                        reinterpret_cast<sockaddr*>(&peer), &plen);
   if (n < 0) return false;
-  if (a.expires <= std::time(nullptr) || !peerAllowed(peer) ||
-      !hasPermission(a, peer))
+  if (a.expires <= std::time(nullptr) || shieldBlocked(a.client) ||
+      !peerAllowed(peer) || !hasPermission(a, peer))
     return true;
-  if (!consumeRelay(a, static_cast<size_t>(n))) return true;
+  if (!consumeRelay(a, static_cast<size_t>(n))) {
+    shieldAbuse(a.client, "turn-relay-flood");
+    return true;
+  }
   std::string data(buf.data(), static_cast<size_t>(n));
 
   for (auto& kv : a.channels) {
@@ -1280,6 +1465,7 @@ int main(int argc, char** argv) {
   setNonBlocking(g_udpFd);
   setNonBlocking(g_tcpFd);
 
+  startShieldClient();
   std::cerr << "hacko-turn listening on " << g_cfg.listenIp << ":"
             << g_cfg.port << " udp/tcp realm " << g_cfg.realm << " relay "
             << g_cfg.relayMin << "-" << g_cfg.relayMax;

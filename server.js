@@ -144,7 +144,12 @@ function startNodeTurn(done) {
     turnSecret = crypto.randomBytes(32).toString('hex');
     turnSecretGenerated = true;
   }
-  const opts = envTurnOptions(process.env);
+  const opts = envTurnOptions(Object.assign({}, process.env,
+    { HACKO_SWARM_SHIELD: '0', HACKO_SWARM_SHIELD_URL: '' }));
+  // Allocation control through Swarm Shield, same blocked list and
+  // abuse reporting as Hacko routes. Media relay stays in TURN.
+  opts.isBlocked = ip => shieldBlockedIp(ip);
+  opts.onAbuse = (ip, kind) => shieldReportIp(ip, kind);
   opts.secret = turnSecret;
   opts.port = turnPort;
   // Advertise the address callers were told to use. When TURN_PUBLIC_IP
@@ -234,6 +239,8 @@ function startHackoTurn(done) {
       turnChild = spawn(bin, [], {
         cwd: __dirname,
         env: Object.assign({}, process.env, {
+          HACKO_SWARM_SHIELD: swarmClientOn() ? '1' : '0',
+          HACKO_SHIELD_SECRET: swarmSecret,
           HACKO_TURN_SECRET: turnSecret,
           TURN_PUBLIC_IP: turnPublicIp,
           HACKO_TURN_EXTERNAL_IP: turnPublicIp,
@@ -298,7 +305,8 @@ function stopHackoTurn() {
 function turnInfo() {
   const on = !!(turnHost && turnSecret && turnReady);
   return { on, host: on ? turnHost : '', port: turnPort,
-    scope: on ? turnScope : '' };
+    scope: on ? turnScope : '',
+    shield: { on: true, goService: swarmReady ? swarmPort : 0 } };
 }
 // The Swarm Shield Go service, vendored in swarm-shield, is
 // optional and runs beside Hacko. The protection itself is
@@ -388,20 +396,24 @@ function startSwarmClient() {
 // Called when a rate limit refuses a request. Only keys that
 // end in an address are reported, throttled per address, so a
 // flood cannot turn into a flood of reports.
-function shieldReportFromKey(key) {
-  if (!swarmClientOn()) return;
-  const m = String(key).match(
-    /(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]*:[0-9a-fA-F:]+)$/);
-  if (!m) return;
-  const ip = m[1].replace(/^::ffff:/, '');
+function shieldReportIp(ip, kind) {
+  if (!swarmClientOn() || !ip) return;
+  const clean = String(ip).replace(/^::ffff:/, '');
+  const throttleKey = clean + '|' + kind;
   const now = Date.now();
-  if (now - (swarmReportAt.get(ip) || 0) < 200) return;
-  swarmReportAt.set(ip, now);
+  if (now - (swarmReportAt.get(throttleKey) || 0) < 200) return;
+  swarmReportAt.set(throttleKey, now);
   if (swarmReportAt.size > 10000) swarmReportAt.clear();
   swarmReports++;
   swarmRequest('POST', '/api/hacko/abuse',
-    { ip, kind: String(key).split(':')[0], weight: 1 },
+    { ip: clean, kind: String(kind || 'rate-limit'), weight: 1 },
     () => swarmPollBlocked());
+}
+function shieldReportFromKey(key) {
+  const m = String(key).match(
+    /(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]*:[0-9a-fA-F:]+)$/);
+  if (!m) return;
+  shieldReportIp(m[1], String(key).split(':')[0]);
 }
 function shieldBlockedIp(ip) {
   return !!ip && swarmBlocked.has(String(ip).replace(/^::ffff:/, ''));
@@ -1157,7 +1169,7 @@ function shieldLimit(limit) {
 }
 // Token bucket: burst up to the limit, refill steady over the
 // window, idle buckets expire so the map cannot grow forever.
-function rateAllow(key, limit, windowSec) {
+function rateAllow(key, limit, windowSec, ip) {
   const now = Date.now();
   const effective = shieldLimit(limit);
   let bucket = rateMap.get(key);
@@ -1172,7 +1184,11 @@ function rateAllow(key, limit, windowSec) {
     for (const [k, b] of rateMap)
       if (now - b.last > 3600000) rateMap.delete(k);
   }
-  if (bucket.tokens < 1) { shieldReportFromKey(key); return false; }
+  if (bucket.tokens < 1) {
+    if (ip) shieldReportIp(ip, String(key).split(':')[0]);
+    else shieldReportFromKey(key);
+    return false;
+  }
   bucket.tokens -= 1;
   return true;
 }
@@ -5219,7 +5235,7 @@ async function unfurlUrl(raw) {
 }
 
 async function handleWebhookPost(req, res, webhookId) {
-  if (!rateAllow('webhook:' + webhookId, 60, 60))
+  if (!rateAllow('webhook:' + webhookId, 60, 60, clientIp(req)))
     return sendError(res, 429, 'Slow down a bit.');
   const body = await readBody(req);
   const text = String(body.text || '').trim();
@@ -11685,7 +11701,7 @@ async function handleApi(req, res, url) {
   if (route === '/api/orgs/join' && method === 'POST') {
     if (isGuest(user) || user.banned)
       return sendError(res, 403, 'Guests cannot join orgs.');
-    if (!rateAllow('org-join-user:' + user.id, 30, 600))
+    if (!rateAllow('org-join-user:' + user.id, 30, 600, clientIp(req)))
       return sendError(res, 429, 'Too many attempts. Try again later.');
     const body = await readBody(req);
     const code = String(body.code || '').trim();
@@ -12239,7 +12255,7 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
   if (route === '/api/upload' && method === 'POST') {
-    if (!rateAllow('upload:' + user.id, 60, 3600))
+    if (!rateAllow('upload:' + user.id, 60, 3600, clientIp(req)))
       return sendError(res, 429, 'Slow down a bit.');
     const body = await readBody(req, MAX_UPLOAD_BODY);
     const named = sanitizeUploadName(body.name);
@@ -12365,7 +12381,7 @@ async function handleApi(req, res, url) {
     });
   }
   if (route === '/api/messages' && method === 'POST') {
-    if (!rateAllow('msg:' + user.id, 120, 60))
+    if (!rateAllow('msg:' + user.id, 120, 60, clientIp(req)))
       return sendError(res, 429, 'Slow down a bit.');
     const body = await readBody(req);
     const room = String(body.room || '');
@@ -13156,7 +13172,7 @@ async function handleApi(req, res, url) {
   }
   if ((route === '/api/totp/verify' || route === '/api/auth/totp/verify') &&
       method === 'POST') {
-    if (!rateAllow('totp-verify:' + user.id, 10, 600))
+    if (!rateAllow('totp-verify:' + user.id, 10, 600, clientIp(req)))
       return sendError(res, 429, 'Slow down a bit.');
     const body = await readBody(req);
     const secret = getExtra('totppending:' + user.id, '');
@@ -13873,7 +13889,7 @@ async function handleApi(req, res, url) {
        (parts.length === 4 && parts[1] === 'invites' && parts[3] === 'join')) &&
       method === 'POST') {
     if (!rateAllow('invite-join-ip:' + ip, 30, 600) ||
-        !rateAllow('invite-join-user:' + user.id, 20, 600))
+        !rateAllow('invite-join-user:' + user.id, 20, 600, clientIp(req)))
       return sendError(res, 429, 'Too many attempts. Try again later.');
     const body = route === '/api/invites/join' ? await readBody(req) : {};
     const code = String(body.code || parts[2] || '');
@@ -14171,7 +14187,7 @@ async function handleApi(req, res, url) {
     };
   })) return;
   if (route === '/api/unfurl' && method === 'POST') {
-    if (!rateAllow('unfurl:' + user.id, 30, 60))
+    if (!rateAllow('unfurl:' + user.id, 30, 60, clientIp(req)))
       return sendError(res, 429, 'Slow down a bit.');
     const body = await readBody(req);
     const result = await unfurlUrl(body.url);
@@ -14182,12 +14198,12 @@ async function handleApi(req, res, url) {
   if (route === '/api/call/config' && method === 'GET') {
     if (isGuest(user))
       return sendError(res, 403, 'Guests cannot use call relay.');
-    if (!rateAllow('call-config:' + user.id, 60, 60))
+    if (!rateAllow('call-config:' + user.id, 60, 60, clientIp(req)))
       return sendError(res, 429, 'Slow down a bit.');
     // Own STUN and TURN only, on by default. turn says plainly where
     // it runs and whether people outside this network can reach it.
     return sendJson(res, 200, { iceServers: turnIceServers(user),
-      turn: turnInfo() });
+      turn: turnInfo(), swarmShield: swarmInfo() });
   }
   if ((route === '/api/call/signal' || route === '/api/calls/signal' ||
        route === '/api/call-signal') && method === 'POST') {
@@ -14199,8 +14215,8 @@ async function handleApi(req, res, url) {
     const kind = String(body.kind || body.type || '');
     if (!kinds.includes(kind))
       return sendError(res, 400, 'Call signal is not valid.');
-    if (!rateAllow('call-signal:' + user.id, 300, 60) ||
-        (kind === 'ring' && !rateAllow('call-ring:' + user.id, 30, 60)))
+    if (!rateAllow('call-signal:' + user.id, 300, 60, clientIp(req)) ||
+        (kind === 'ring' && !rateAllow('call-ring:' + user.id, 30, 60, clientIp(req))))
       return sendError(res, 429, 'Slow down a bit.');
     const room = String(body.room || '');
     const target = findUser(body.toUserId) || targetUser(body);

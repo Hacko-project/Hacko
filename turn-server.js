@@ -11,9 +11,16 @@
 //   password = base64(HMAC-SHA1(secret, username))
 // No outside STUN or TURN service is used. No TLS, no IPv6 relay, and
 // no TCP relay to peers. TURN over TCP still relays UDP to the peer.
+// Allocation control routes through Swarm Shield: blocked addresses
+// get no relay, TURN abuse is reported to it, and reputation blocks
+// gossip across servers. Media relay stays here for speed, it does
+// not go through the Go service. If Swarm Shield is down, TURN fails
+// open on its own auth and quotas, never as an open relay.
 const crypto = require('crypto');
 const dgram = require('dgram');
 const net = require('net');
+const http = require('http');
+const https = require('https');
 
 const MAGIC = 0x2112a442;
 const DEFAULT_LIFETIME = 600;
@@ -171,7 +178,8 @@ function intOr(value, fallback) {
 // requestsPerMinute, relayBytesPerSec, relayPacketsPerSec,
 // allowPrivatePeers (true/false, default: only when externalIp is
 // private or loopback), users ({name: password} static long term),
-// log (function, default console.error).
+// isBlocked (function ip -> bool, Swarm Shield block list),
+// onAbuse (function ip, kind), log (function, default console.error).
 function createTurnServer(opts) {
   opts = opts || {};
   const cfg = {
@@ -190,7 +198,9 @@ function createTurnServer(opts) {
     requestsPerMinute: intOr(opts.requestsPerMinute, 600),
     relayBytesPerSec: intOr(opts.relayBytesPerSec, 3000000),
     relayPacketsPerSec: intOr(opts.relayPacketsPerSec, 2000),
-    users: opts.users || {}
+    users: opts.users || {},
+    isBlocked: typeof opts.isBlocked === 'function' ? opts.isBlocked : null,
+    onAbuse: typeof opts.onAbuse === 'function' ? opts.onAbuse : null
   };
   // A public TURN must not relay into private networks. A local or LAN
   // TURN (advertised address is private or loopback) may, or calls
@@ -199,6 +209,13 @@ function createTurnServer(opts) {
     (opts.allowPrivatePeers !== false &&
      (!cfg.externalIp || isPrivateOrReserved(cfg.externalIp)));
   const log = opts.log || (line => console.error(line));
+  function shieldBlocked(ip) {
+    try { return !!(cfg.isBlocked && cfg.isBlocked(ip)); }
+    catch (e) { return false; }
+  }
+  function shieldAbuse(ip, kind) {
+    try { if (cfg.onAbuse) cfg.onAbuse(ip, kind); } catch (e) {}
+  }
   const nonceKey = crypto.randomBytes(32).toString('hex');
   const allocs = new Map();       // client key -> allocation
   const tcpClients = new Set();
@@ -329,7 +346,7 @@ function createTurnServer(opts) {
     const realm = findAttr(msg, A.REALM);
     const nonce = findAttr(msg, A.NONCE);
     const mi = findAttr(msg, A.INTEGRITY);
-    if (!user || !mi) return { error: 401 };
+    if (!user || !mi) return { error: 401, missing: true };
     const username = user.value.toString();
     if (!username || username.length > 512) return { error: 401 };
     if (!realm || realm.value.toString() !== cfg.realm)
@@ -412,8 +429,14 @@ function createTurnServer(opts) {
     ], key));
   }
   function handleAllocate(client, msg) {
+    if (shieldBlocked(client.ip)) {
+      sendError(client, msg, 403, 'Forbidden', false);
+      return;
+    }
     const checked = checkAuth(msg);
     if (checked.error) {
+      if (!checked.missing && checked.error === 401)
+        shieldAbuse(client.ip, 'turn-bad-credential');
       sendError(client, msg, checked.error,
         checked.error === 438 ? 'Stale Nonce' : 'Unauthorized', true);
       return;
@@ -468,6 +491,7 @@ function createTurnServer(opts) {
     if (allocs.size >= cfg.maxAllocations ||
         (cfg.maxPerUser > 0 && userCount >= cfg.maxPerUser) ||
         (cfg.maxPerIp > 0 && ipCount >= cfg.maxPerIp)) {
+      shieldAbuse(client.ip, 'turn-quota');
       sendError(client, msg, 486, 'Allocation Quota Reached',
         false, auth.key);
       return;
@@ -526,8 +550,14 @@ function createTurnServer(opts) {
   }
   // Shared auth plus allocation lookup for refresh, permission, bind.
   function authedAllocation(client, msg) {
+    if (shieldBlocked(client.ip)) {
+      sendError(client, msg, 403, 'Forbidden', false);
+      return null;
+    }
     const checked = checkAuth(msg);
     if (checked.error) {
+      if (!checked.missing && checked.error === 401)
+        shieldAbuse(client.ip, 'turn-bad-credential');
       sendError(client, msg, checked.error,
         checked.error === 438 ? 'Stale Nonce' : 'Unauthorized', true);
       return null;
@@ -604,6 +634,7 @@ function createTurnServer(opts) {
     }
     const a = found.a;
     if (a.channels.size >= 64 && !a.channels.has(number)) {
+      shieldAbuse(client.ip, 'turn-quota');
       sendError(client, msg, 486, 'Allocation Quota Reached',
         false, found.auth.key);
       return;
@@ -646,8 +677,11 @@ function createTurnServer(opts) {
     if (!peerAttr || !data) return;
     const peer = readXorAddr(peerAttr.value);
     if (!peer || a.expires <= Math.floor(Date.now() / 1000) ||
+        shieldBlocked(client.ip) ||
         !peerAllowed(peer) || !hasPermission(a, peer)) return;
-    if (!consumeRelay(a, data.value.length)) return;
+    if (!consumeRelay(a, data.value.length)) {
+      shieldAbuse(client.ip, 'turn-relay-flood'); return;
+    }
     sendUdp(a.relay, data.value, peer.port, peer.ip);
   }
   function handleChannelData(client, number, data) {
@@ -656,15 +690,19 @@ function createTurnServer(opts) {
     const ch = a.channels.get(number);
     const now = Math.floor(Date.now() / 1000);
     if (!ch || a.expires <= now || ch.expires <= now ||
-        !peerAllowed(ch.peer)) return;
-    if (!consumeRelay(a, data.length)) return;
+        shieldBlocked(client.ip) || !peerAllowed(ch.peer)) return;
+    if (!consumeRelay(a, data.length)) {
+      shieldAbuse(client.ip, 'turn-relay-flood'); return;
+    }
     sendUdp(a.relay, data, ch.peer.port, ch.peer.ip);
   }
   function handleRelayData(a, buf, peer) {
     const now = Math.floor(Date.now() / 1000);
-    if (a.expires <= now || !peerAllowed(peer) ||
-        !hasPermission(a, peer)) return;
-    if (!consumeRelay(a, buf.length)) return;
+    if (a.expires <= now || shieldBlocked(a.client.ip) ||
+        !peerAllowed(peer) || !hasPermission(a, peer)) return;
+    if (!consumeRelay(a, buf.length)) {
+      shieldAbuse(a.client.ip, 'turn-relay-flood'); return;
+    }
     for (const [number, ch] of a.channels) {
       if (ch.expires > now && ch.peer.ip === peer.ip &&
           ch.peer.port === peer.port) {
@@ -700,7 +738,9 @@ function createTurnServer(opts) {
       return;
     }
     if (msg.cls !== C.REQUEST) return;
-    if (!allowRequest(client.ip)) return;
+    if (!allowRequest(client.ip)) {
+      shieldAbuse(client.ip, 'turn-request-flood'); return;
+    }
     switch (msg.method) {
       case M.BINDING:
         sendToClient(client, buildMessage(msg.method, C.SUCCESS, msg.txn,
@@ -847,6 +887,75 @@ function createTurnServer(opts) {
   return api;
 }
 
+
+// Swarm Shield client for standalone TURN. Hacko passes its own hooks
+// when it starts TURN in process; a separate turn-server.js reads the
+// same env as Hacko and polls the blocked list itself. Down service
+// means empty block list and built in quotas only, never open relay.
+function shieldHooksFromEnv(env) {
+  env = env || process.env;
+  if (env.HACKO_SWARM_SHIELD !== '1' && !env.HACKO_SWARM_SHIELD_URL)
+    return {};
+  const base = String(env.HACKO_SWARM_SHIELD_URL ||
+    'http://' + (env.HACKO_SWARM_SHIELD_HOST || '127.0.0.1') + ':' +
+    (env.HACKO_SWARM_SHIELD_PORT || 8080)).replace(/\/$/, '');
+  const secret = env.HACKO_SHIELD_SECRET ||
+    env.HACKO_SWARM_SHIELD_SECRET || '';
+  const blocked = new Set();
+  const reportAt = new Map();
+  function request(method, pathName, body, done) {
+    let target;
+    try { target = new URL(base + pathName); }
+    catch (e) { if (done) done(null); return; }
+    const data = body ? JSON.stringify(body) : '';
+    const lib = target.protocol === 'https:' ? https : http;
+    const req = lib.request({
+      hostname: target.hostname, port: target.port,
+      path: target.pathname, method, timeout: 1500,
+      headers: Object.assign({ 'Content-Type': 'application/json' },
+        secret ? { 'X-Hacko-Shield-Secret': secret } : {},
+        data ? { 'Content-Length': Buffer.byteLength(data) } : {})
+    }, res => {
+      let text = '';
+      res.on('data', d => { text += d; });
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(text); } catch (e) {}
+        if (done) done(res.statusCode === 200 ? json : null);
+      });
+    });
+    req.on('error', () => { if (done) done(null); });
+    req.on('timeout', () => req.destroy());
+    if (data) req.write(data);
+    req.end();
+  }
+  function poll() {
+    request('GET', '/api/hacko/blocked', null, json => {
+      if (json && Array.isArray(json.blocked)) {
+        blocked.clear();
+        for (const ip of json.blocked.slice(0, 100000))
+          blocked.add(String(ip));
+      } else blocked.clear();
+    });
+  }
+  poll();
+  const timer = setInterval(poll, 2000);
+  timer.unref();
+  return {
+    isBlocked: ip => blocked.has(String(ip).replace(/^::ffff:/, '')),
+    onAbuse: (ip, kind) => {
+      const clean = String(ip).replace(/^::ffff:/, '');
+      const key = clean + '|' + kind;
+      const now = Date.now();
+      if (now - (reportAt.get(key) || 0) < 200) return;
+      reportAt.set(key, now);
+      if (reportAt.size > 10000) reportAt.clear();
+      request('POST', '/api/hacko/abuse',
+        { ip: clean, kind, weight: 1 }, () => poll());
+    }
+  };
+}
+
 function envTurnOptions(env) {
   env = env || process.env;
   const users = {};
@@ -868,7 +977,8 @@ function envTurnOptions(env) {
     relayPacketsPerSec: intOr(env.HACKO_TURN_RELAY_PACKETS_PER_SEC, 2000),
     allowPrivatePeers: env.HACKO_TURN_ALLOW_PRIVATE_PEERS === '1' ? true
       : env.HACKO_TURN_ALLOW_PRIVATE_PEERS === '0' ? false : undefined,
-    users
+    users,
+    ...shieldHooksFromEnv(env)
   };
 }
 
@@ -900,4 +1010,5 @@ if (require.main === module) {
   }
 }
 
-module.exports = { createTurnServer, envTurnOptions, isPrivateOrReserved };
+module.exports = { createTurnServer, envTurnOptions,
+  isPrivateOrReserved, shieldHooksFromEnv };

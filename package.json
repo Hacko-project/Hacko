@@ -29,7 +29,8 @@
     "build:swarm": "cd swarm-shield/swarm-shield && go build -o swarm-shield-bin .",
     "test:swarm": "node test-swarm-shield.js",
     "test:swarm-go": "cd swarm-shield/swarm-shield && go test ./...",
-    "test:gossip": "node test-gossip.js"
+    "test:gossip": "node test-gossip.js",
+    "test:turn-shield": "node test-turn-shield.js"
   },
   "version": "0.3.0"
 }

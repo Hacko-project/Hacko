@@ -22,6 +22,10 @@ Environment=HACKO_TURN_RELAY_MAX=49451
 Environment=HACKO_TURN_MAX_ALLOCATIONS=300
 Environment=HACKO_TURN_MAX_PER_USER=12
 Environment=HACKO_TURN_MAX_PER_IP=24
+# Allocation control through Swarm Shield on 127.0.0.1:8080.
+# Put the same HACKO_SHIELD_SECRET in hacko.env. If Swarm
+# Shield is down TURN keeps its own auth and quotas.
+Environment=HACKO_SWARM_SHIELD=1
 ExecStart=/opt/hacko/hacko-turn
 Restart=always
 RestartSec=3

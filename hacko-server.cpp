@@ -1035,6 +1035,8 @@ static bool shieldBlockedIp(const std::string& ip) {
   std::lock_guard<std::mutex> lock(g_swarmMutex);
   return g_swarmBlocked.count(clean) > 0;
 }
+static void shieldReportIp(const std::string& ipIn,
+                           const std::string& kindIn);
 static void shieldReportFromKey(const std::string& key) {
   if (!swarmClientOn()) return;
   std::string ip;
@@ -1054,16 +1056,47 @@ static void shieldReportFromKey(const std::string& key) {
               (c >= 'A' && c <= 'F') || c == '.' || c == ':';
     if (!ok) return;
   }
+  std::string kind = key.substr(0, key.find(':'));
   long long now = nowMs();
   {
     std::lock_guard<std::mutex> lock(g_swarmMutex);
-    if (now - g_swarmReportAt[ip] < 200) return;
-    g_swarmReportAt[ip] = now;
+    std::string throttleKey = ip + "|" + kind;
+    if (now - g_swarmReportAt[throttleKey] < 200) return;
+    g_swarmReportAt[throttleKey] = now;
     if (g_swarmReportAt.size() > 10000) g_swarmReportAt.clear();
   }
   if (g_swarmInFlight >= 32) return;
   g_swarmReports++;
-  std::string kind = key.substr(0, key.find(':'));
+  std::thread([ip, kind]() {
+    g_swarmInFlight++;
+    Json body = Json::object();
+    body.set("ip", Json::string(ip));
+    body.set("kind", Json::string(kind));
+    body.set("weight", Json::number(1));
+    Json out;
+    swarmRequest("POST", "/api/hacko/abuse",
+                 jsonStringify(body), out);
+    swarmPollBlocked();
+    g_swarmInFlight--;
+  }).detach();
+}
+
+static void shieldReportIp(const std::string& ipIn,
+                           const std::string& kindIn) {
+  if (!swarmClientOn() || ipIn.empty()) return;
+  std::string ip = ipIn;
+  if (ip.rfind("::ffff:", 0) == 0) ip = ip.substr(7);
+  std::string kind = kindIn.empty() ? "rate-limit" : kindIn;
+  long long now = nowMs();
+  {
+    std::lock_guard<std::mutex> lock(g_swarmMutex);
+    std::string throttleKey = ip + "|" + kind;
+    if (now - g_swarmReportAt[throttleKey] < 200) return;
+    g_swarmReportAt[throttleKey] = now;
+    if (g_swarmReportAt.size() > 10000) g_swarmReportAt.clear();
+  }
+  if (g_swarmInFlight >= 32) return;
+  g_swarmReports++;
   std::thread([ip, kind]() {
     g_swarmInFlight++;
     Json body = Json::object();
@@ -1079,7 +1112,8 @@ static void shieldReportFromKey(const std::string& key) {
 }
 
 // Token bucket: burst up to the limit, refill steady over the window.
-static bool rateAllow(const std::string& key, int limit, long long windowSec) {
+static bool rateAllow(const std::string& key, int limit, long long windowSec,
+                      const std::string& ip = "") {
   std::unique_lock<std::mutex> lock(g_rateMutex);
   rateEvictLocked();
   int effective = shieldLimitLocked(limit);
@@ -1099,7 +1133,10 @@ static bool rateAllow(const std::string& key, int limit, long long windowSec) {
     // Report after unlocking: shieldReportFromKey takes
     // g_swarmMutex, never g_rateMutex.
     lock.unlock();
-    shieldReportFromKey(key);
+    if (!ip.empty())
+      shieldReportIp(ip, key.substr(0, key.find(':')));
+    else
+      shieldReportFromKey(key);
     return false;
   }
   st.tokens -= 1;
@@ -15759,7 +15796,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
   if (route == "/api/call/config" && method == "GET") {
     if (user.role == "guest")
       return featErr(out, 403, "Guests cannot use call relay.");
-    if (!rateAllow("call-config:" + user.id, 60, 60))
+    if (!rateAllow("call-config:" + user.id, 60, 60, clientIp(req)))
       return featErr(out, 429, "Slow down a bit.");
     Json servers = Json::array();
     if (!g_turnHost.empty() && !g_turnSecret.empty() && g_turnReady) {
@@ -15810,18 +15847,29 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     turn.set("host", Json::string(turnOn ? g_turnHost : ""));
     turn.set("port", Json::number(g_turnPort));
     turn.set("scope", Json::string(turnOn ? g_turnScope : ""));
+    Json turnShield = Json::object();
+    turnShield.set("on", Json::boolean(true));
+    turnShield.set("goService", Json::number(
+        g_swarmReady ? swarmPortNum() : 0));
+    turn.set("shield", turnShield);
     root.set("turn", turn);
+    Json shield = Json::object();
+    shield.set("on", Json::boolean(true));
+    shield.set("level", Json::string(shieldLevel()));
+    shield.set("goService", Json::number(
+        g_swarmReady ? swarmPortNum() : 0));
+    root.set("swarmShield", shield);
     out = jsonResponse(200, root);
     return true;
   }
   if (route == "/api/call/signal" && method == "POST") {
-    if (!rateAllow("call:" + user.id, 300, 60))
+    if (!rateAllow("call:" + user.id, 300, 60, clientIp(req)))
       return featErr(out, 429, "Slow down a bit.");
     {
       std::string earlyKind = body.getStr("kind");
       std::string earlyTo = body.getStr("toUserId");
       if ((earlyKind == "ring" || earlyKind == "offer") &&
-          (!rateAllow("call-ring:" + user.id, 20, 60) ||
+          (!rateAllow("call-ring:" + user.id, 20, 60, clientIp(req)) ||
            (!earlyTo.empty() &&
             !rateAllow("call-ring-pair:" + user.id + ":" + earlyTo,
                        10, 60))))

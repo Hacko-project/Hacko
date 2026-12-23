@@ -524,6 +524,21 @@ Node (`turn-server.js`), so Windows works with no C++ binary and no
 compiler. Group calls are mesh, so they suit small groups, up to 8
 people.
 
+TURN allocation control routes through Swarm Shield, same as
+API, auth, signaling, uploads, webhooks, SCIM and OAuth abuse:
+blocked addresses get a plain TURN 403 and no relay, bad
+credentials, allocation quota hits, request floods and relay
+floods are reported to Swarm Shield, reputation drops, and
+blocks gossip to other servers. Call check shows TURN on with
+host and port, plus Swarm Shield on or off. Media relay itself
+stays in Hacko TURN for speed, packets do not go through the
+Go service. If Swarm Shield is down, TURN fails open on its
+own signed in credentials and quotas, never as an open relay.
+GitHub Actions has no inbound UDP and the tunnel only carries
+HTTP, so TURN there is local to the runner and cannot relay
+for outside users. Outside calls need a real server with
+TURN_PUBLIC_IP and the ports below open.
+
 ### Outside users, TURN on the same server
 
 For people outside this network, on a VPS or any server with a

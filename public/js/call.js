@@ -429,6 +429,9 @@
         servers = validIceServers(config && config.iceServers);
         if (config && config.turn && typeof config.turn === 'object')
           diag.iceServers.turn = config.turn;
+        if (config && config.swarmShield &&
+            typeof config.swarmShield === 'object')
+          diag.iceServers.swarmShield = config.swarmShield;
         diag.signaling.configTest = servers ? 'ok' : 'ok, no ICE servers in reply';
         diag.iceServers.source = '/api/call/config';
       } catch (e) {
@@ -581,6 +584,13 @@
       ? 'on at ' + turnLine.host + ':' + turnLine.port + ' (' +
         (turnLine.scope === 'public' ? 'public' : 'this network only') +
         ')'
+      : 'off'));
+    var shieldLine = (turnLine && turnLine.shield) ||
+      d.iceServers.swarmShield;
+    lines.push('Swarm Shield: ' + (shieldLine && shieldLine.on
+      ? 'on' + (shieldLine.goService
+          ? ' (Go service on port ' + shieldLine.goService + ')'
+          : ' (built in protection)')
       : 'off'));
     if (d.call && d.call.active) {
       lines.push('Call: ' + d.call.mode + ' ' + d.call.phase +

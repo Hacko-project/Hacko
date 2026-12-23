@@ -74,6 +74,19 @@ Proof of work stays in the Go service only, Hacko signups
 use the built in rate limits so real people are not slowed
 down.
 
+TURN is routed through it too. Allocation and refresh check
+the blocked list first, a blocked address gets TURN 403 and
+no relay. Bad TURN credentials, quota hits, request floods
+and relay floods are reported like Hacko route abuse, so
+reputation drops and gossip blocks the address on other
+servers. Credentials are only issued to signed in users,
+short lived and tied to the user. Call check shows TURN on
+with host and port, plus Swarm Shield on or off. Media relay
+stays in Hacko TURN for speed, packets do not go through
+the Go service. If the Go service is down, TURN fails open
+on its own auth and quotas, never as an open relay. Proven
+by npm run test:turn-shield with real TURN clients.
+
 ## Left out, and why
 
 Only the setup heavy parts of the repo are out:
