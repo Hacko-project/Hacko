@@ -385,7 +385,9 @@
     if (!('serviceWorker' in navigator)) return;
     if (location.protocol !== 'https:' && location.hostname !== 'localhost' &&
         location.hostname !== '127.0.0.1') return;
-    navigator.serviceWorker.register('/sw.js').then(function (reg) {
+    navigator.serviceWorker.register('/sw.js',
+      { updateViaCache: 'none' }).then(function (reg) {
+      if (reg.update) reg.update().catch(function () {});
       reg.addEventListener('updatefound', function () {
         var worker = reg.installing;
         if (!worker) return;

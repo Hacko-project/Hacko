@@ -2426,6 +2426,25 @@ function pendingRingAck(fromId, toId, callId) {
     if (r.toId === fromId && r.fromId === toId &&
         (!callId || r.callId === callId)) r.acked = true;
 }
+// Call signal inbox. SSE is the fast path, but a tunnel or proxy can
+// buffer the stream and a ring then never pops up. Every call signal
+// is also kept here briefly per recipient; the page polls it once a
+// second and dedupes by signalId, so ring and join land either way.
+let signalSeq = 0;
+const signalInbox = new Map();
+function signalInboxStore(payload, recipients) {
+  payload.signalId = ++signalSeq;
+  payload.ts = Date.now();
+  for (const id of recipients) {
+    let list = signalInbox.get(id);
+    if (!list) { list = []; signalInbox.set(id, list); }
+    list.push(payload);
+    const cutoff = Date.now() - 90000;
+    while (list.length && (list[0].ts < cutoff || list.length > 300))
+      list.shift();
+  }
+  return payload;
+}
 function pendingRingClear(a, b, callId) {
   for (let i = pendingRings.length - 1; i >= 0; i--) {
     const r = pendingRings[i];
@@ -14205,6 +14224,18 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { iceServers: turnIceServers(user),
       turn: turnInfo(), swarmShield: swarmInfo() });
   }
+  if (route === '/api/call/inbox' && method === 'GET') {
+    if (!rateAllow('call-inbox:' + user.id, 600, 60, clientIp(req)))
+      return sendError(res, 429, 'Slow down a bit.');
+    const after = Number(url.searchParams.get('after') || 0) || 0;
+    const cutoff = Date.now() - 90000;
+    const list = (signalInbox.get(user.id) || [])
+      .filter(s => s.ts >= cutoff);
+    signalInbox.set(user.id, list);
+    const fresh = list.filter(s => s.signalId > after);
+    return sendJson(res, 200, { signals: fresh,
+      latest: list.length ? list[list.length - 1].signalId : after });
+  }
   if ((route === '/api/call/signal' || route === '/api/calls/signal' ||
        route === '/api/call-signal') && method === 'POST') {
     const body = await readBody(req);
@@ -14224,22 +14255,24 @@ async function handleApi(req, res, url) {
       // Room-scoped signals (raise hand, reaction, call chat) have no
       // single target. Relay to the other room members only.
       const roomKinds = ['raise-hand', 'call-reaction', 'call-chat',
-        'huddle-join', 'huddle-leave'];
+        'huddle-join', 'huddle-leave', 'ring', 'end'];
       if (room && roomKinds.includes(kind) && isJoined(user, room)) {
         if (JSON.stringify(body.data || null).length > 64000)
           return sendError(res, 400, 'Call signal is too large.');
         if (!dmParts(room) && !findChannel(room))
           return sendError(res, 400, 'Channel not found.');
         const audience = roomAudience(room)
-          .filter(id => id !== user.id);
-        broadcast('call_signal', {
+          .filter(id => id !== user.id)
+          .filter(id => !blockedIds(id).includes(user.id) &&
+            !blockedIds(user.id).includes(id));
+        const roomPayload = signalInboxStore({
           fromUserId: user.id, toUserId: null, room, kind, type: kind,
           signal: body.signal !== undefined ? body.signal : null,
           data: body.data !== undefined ? body.data : null
-        }, audience.filter(id =>
-          !blockedIds(id).includes(user.id) &&
-          !blockedIds(user.id).includes(id)));
-        return sendJson(res, 200, { ok: true });
+        }, audience);
+        const deliveredRoom = broadcast('call_signal', roomPayload,
+          audience);
+        return sendJson(res, 200, { ok: true, delivered: deliveredRoom });
       }
       return sendError(res, 400, 'User not found.');
     }
@@ -14283,6 +14316,7 @@ async function handleApi(req, res, url) {
     };
     const callId = body.data && body.data.callId
       ? String(body.data.callId) : '';
+    signalInboxStore(signalPayload, [target.id]);
     if (kind === 'ring') {
       pendingRingStore(user.id, target.id, callId,
         'event: call_signal\ndata: ' +

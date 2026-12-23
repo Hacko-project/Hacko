@@ -746,6 +746,33 @@ async function main() {
     void A;
   }
 
+  // 13. Inbox poll dedupe: same signal via SSE and poll handled once,
+  // stale ring from the inbox never pops up.
+  {
+    const { A, B } = makePair({}, {});
+    const ring = {
+      fromUserId: 'u_alice', kind: 'ring', room: 'dm.u_alice.u_bob',
+      signalId: 4242, ts: Date.now(),
+      data: { room: 'dm.u_alice.u_bob', callId: 'dedupe1', video: false,
+        participants: ['u_alice', 'u_bob'], fromName: 'Alice' }
+    };
+    await B.H.onCallSignal(ring);
+    await B.H.onCallSignal(ring);
+    check('dedupe: ring popup once, one ring-ack',
+      B.H.inCall() && B.signals('ring-ack').length === 1);
+    B.H.leaveCall();
+    await sleep(20);
+    await B.H.onCallSignal({
+      fromUserId: 'u_alice', kind: 'ring', room: 'dm.u_alice.u_bob',
+      signalId: 4243, ts: Date.now() - 120000,
+      data: { room: 'dm.u_alice.u_bob', callId: 'stale1', video: false,
+        participants: ['u_alice', 'u_bob'], fromName: 'Alice' }
+    });
+    check('stale ring does not pop up', !B.H.inCall());
+    check('inbox poll wired', typeof B.H.pollSignalInbox === 'function');
+    void A;
+  }
+
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
 }

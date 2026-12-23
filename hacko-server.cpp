@@ -1311,6 +1311,30 @@ static void pendingRingAck(const std::string& fromId,
     if (r.toId == fromId && r.fromId == toId &&
         (callId.empty() || r.callId == callId)) r.acked = true;
 }
+// Call signal inbox, same as Node: SSE is the fast path, a tunnel
+// can buffer it, so every call signal is also kept briefly per
+// recipient and the page polls it once a second, deduping by
+// signalId. Ring and join land either way.
+struct InboxSignal { long long id = 0; long long ts = 0; Json payload; };
+static std::map<std::string, std::vector<InboxSignal>> g_signalInbox;
+static long long g_signalSeq = 0;
+static void signalInboxStore(Json& payload,
+    const std::vector<std::string>& recipients) {
+  std::lock_guard<std::mutex> lock(g_sseMutex);
+  long long id = ++g_signalSeq;
+  long long ts = nowMs();
+  payload.set("signalId", Json::number(static_cast<double>(id)));
+  payload.set("ts", Json::number(static_cast<double>(ts)));
+  for (auto& to : recipients) {
+    auto& list = g_signalInbox[to];
+    InboxSignal entry;
+    entry.id = id; entry.ts = ts; entry.payload = payload;
+    list.push_back(entry);
+    while (!list.empty() &&
+        (list.front().ts < ts - 90000 || list.size() > 300))
+      list.erase(list.begin());
+  }
+}
 static void pendingRingClear(const std::string& a, const std::string& b,
     const std::string& callId) {
   std::lock_guard<std::mutex> lock(g_sseMutex);
@@ -15862,6 +15886,31 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     out = jsonResponse(200, root);
     return true;
   }
+  if (route == "/api/call/inbox" && method == "GET") {
+    if (!rateAllow("call-inbox:" + user.id, 600, 60, clientIp(req)))
+      return featErr(out, 429, "Slow down a bit.");
+    long long after = query.count("after")
+        ? std::atoll(query.at("after").c_str()) : 0;
+    Json signals = Json::array();
+    long long latest = after;
+    {
+      std::lock_guard<std::mutex> lock(g_sseMutex);
+      long long cutoff = nowMs() - 90000;
+      auto& list = g_signalInbox[user.id];
+      list.erase(std::remove_if(list.begin(), list.end(),
+          [&](const InboxSignal& s) { return s.ts < cutoff; }),
+          list.end());
+      for (auto& s : list) {
+        if (s.id > latest) latest = s.id;
+        if (s.id > after) signals.arr.push_back(s.payload);
+      }
+    }
+    Json root = Json::object();
+    root.set("signals", signals);
+    root.set("latest", Json::number(static_cast<double>(latest)));
+    out = jsonResponse(200, root);
+    return true;
+  }
   if (route == "/api/call/signal" && method == "POST") {
     if (!rateAllow("call:" + user.id, 300, 60, clientIp(req)))
       return featErr(out, 429, "Slow down a bit.");
@@ -15898,7 +15947,8 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
         // members only, never outside a private channel.
         bool roomKind = kind == "raise-hand" || kind == "call-reaction" ||
                         kind == "call-chat" || kind == "huddle-join" ||
-                        kind == "huddle-leave";
+                        kind == "huddle-leave" || kind == "ring" ||
+                        kind == "end";
         if (!roomKind || room.empty())
           return featErr(out, 400, "User not found.");
         if (!isJoinedRoomLocked(user, room))
@@ -15962,6 +16012,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     payload.set("room", Json::string(room));
     payload.set("data", data ? *data : Json());
     std::string callId = data ? data->getStr("callId") : "";
+    signalInboxStore(payload, only);
     if (kind == "ring" && !toUserId.empty()) {
       std::string frame = "event: call_signal\ndata: " +
           jsonStringify(payload) + "\n\n";

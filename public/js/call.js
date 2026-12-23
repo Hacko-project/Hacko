@@ -2284,8 +2284,23 @@
   }
 
   // ---- Signal handling -------------------------------------------------
+  // Signals arrive twice by design: live over SSE, and from the
+  // inbox poll that covers a tunnel buffering the stream. Dedupe
+  // by the server signalId so each one is handled once.
+  var seenSignalIds = new Set();
   H.onCallSignal = async function (data) {
     try {
+      var sid = data && (data.signalId ||
+        (data.data && data.data.signalId));
+      if (sid) {
+        if (seenSignalIds.has(sid)) return;
+        seenSignalIds.add(sid);
+        if (seenSignalIds.size > 1000) seenSignalIds.clear();
+      }
+      // A ring found late in the inbox must not pop up after the
+      // caller already gave up.
+      if (data && data.kind === 'ring' && data.ts &&
+          Date.now() - data.ts > 45000) return;
       await handleCallSignal(data);
     } catch (err) {
       recordError(err, 'call signal ' + ((data && data.kind) || ''));
@@ -2579,6 +2594,41 @@
   };
   H.inCall = function () { return !!call; };
   H.leaveCall = leaveCall;
+
+  // Inbox poll: the guarantee behind SSE. A Cloudflare tunnel can
+  // buffer the event stream so a ring never pops up and accept or
+  // offer never lands. Polling the signal inbox once a second
+  // makes ring and join work through any proxy. Dedupe above
+  // keeps SSE plus poll from handling anything twice.
+  var inboxAfter = 0;
+  var inboxInFlight = false;
+  function pollSignalInbox() {
+    refreshStateRef();
+    if (inboxInFlight || !state.me) return;
+    inboxInFlight = true;
+    api('/api/call/inbox?after=' + inboxAfter)
+      .then(function (data) {
+        var signals = (data && data.signals) || [];
+        signals.forEach(function (sig) { H.onCallSignal(sig); });
+        if (data && typeof data.latest === 'number' &&
+            data.latest > inboxAfter) inboxAfter = data.latest;
+      })
+      .catch(function () {})
+      .then(function () { inboxInFlight = false; });
+  }
+  H.pollSignalInbox = pollSignalInbox;
+  if (typeof setInterval !== 'undefined') {
+    setInterval(pollSignalInbox, 1000);
+  }
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('focus', pollSignalInbox);
+    window.addEventListener('online', pollSignalInbox);
+  }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') pollSignalInbox();
+    });
+  }
 
   if (typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('beforeunload', function () {
