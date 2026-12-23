@@ -20,7 +20,10 @@
  * field saying where it runs (this network only, or public). Empty
  * means TURN failed to start and host candidates only. No outside
  * STUN or TURN service is used as a fallback.
- * Without TURN, calls between some NATs will not connect. A mesh also
+ * If ICE still cannot connect across networks, media falls back to
+ * a WebSocket relay through Hacko on this same origin (PCM audio,
+ * JPEG video), so calls connect through a tunnel with no UDP.
+ * A mesh also
  * means each person uploads their media once per other participant, so
  * group calls are capped at 8 people and ringing at 12 members.
  *
@@ -1482,6 +1485,296 @@
       try { await rec.pc.addIceCandidate(queued[i]); } catch (e) {}
     }
   }
+
+  // ---- Tunnel media relay fallback ------------------------------------
+  // Direct WebRTC and TURN first. If ICE is not connected in a few
+  // seconds (different networks, Actions plus quick tunnel), media
+  // goes through Hacko itself over a WebSocket on this same origin:
+  // audio as 16kHz PCM, video and screen as JPEG frames. Lower
+  // quality than WebRTC, but it connects through anything HTTPS can.
+  function relayWsUrl() {
+    var l = loc();
+    var proto = l.protocol === 'https:' ? 'wss:' : 'ws:';
+    return proto + '//' + l.host + '/api/call/relay?room=' +
+      encodeURIComponent(call.room) + '&callId=' +
+      encodeURIComponent(call.callId);
+  }
+  function relaySend(kind, bytes) {
+    var relay = call && call.relay;
+    if (!relay || !relay.ws || relay.ws.readyState !== 1) return false;
+    if (relay.ws.bufferedAmount > 1048576 && kind !== 1) return false;
+    var out = new Uint8Array(bytes.length + 1);
+    out[0] = kind;
+    out.set(bytes, 1);
+    try { relay.ws.send(out.buffer); return true; } catch (e) { return false; }
+  }
+  function relayPeerStream(rec) {
+    if (rec.relayStream) return rec.relayStream;
+    var AC = (typeof window !== 'undefined' &&
+      (window.AudioContext || window.webkitAudioContext)) || null;
+    var MS = mediaStreamCtor();
+    if (!AC || !MS || typeof document === 'undefined') return null;
+    try {
+      rec.relayCtx = new AC();
+      if (rec.relayCtx.resume) rec.relayCtx.resume().catch(function () {});
+      rec.relayDest = rec.relayCtx.createMediaStreamDestination();
+      rec.relayCanvas = document.createElement('canvas');
+      rec.relayCanvas.width = 480; rec.relayCanvas.height = 270;
+      var tracks = [];
+      if (rec.relayCanvas.captureStream) {
+        var vs = rec.relayCanvas.captureStream(10);
+        if (vs && vs.getVideoTracks) tracks = tracks.concat(vs.getVideoTracks());
+      }
+      if (rec.relayDest.stream && rec.relayDest.stream.getAudioTracks)
+        tracks = tracks.concat(rec.relayDest.stream.getAudioTracks());
+      rec.relayStream = new MS(tracks);
+      rec.relayNextAt = 0;
+      return rec.relayStream;
+    } catch (e) { recordError(e, 'relay playback'); return null; }
+  }
+  function relayPlayAudio(rec, bytes) {
+    var stream = relayPeerStream(rec);
+    if (!stream || !rec.relayCtx) return;
+    var samples = Math.floor(bytes.length / 2);
+    if (!samples) return;
+    try {
+      var buffer = rec.relayCtx.createBuffer(1, samples, 16000);
+      var data = buffer.getChannelData(0);
+      var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (var i = 0; i < samples; i++)
+        data[i] = view.getInt16(i * 2, true) / 32768;
+      var src = rec.relayCtx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(rec.relayCtx.destination);
+      if (rec.relayDest) src.connect(rec.relayDest);
+      var now = rec.relayCtx.currentTime;
+      if (!rec.relayNextAt || rec.relayNextAt < now + 0.03)
+        rec.relayNextAt = now + 0.08;
+      if (rec.relayNextAt > now + 0.6) return; // too far ahead, drop
+      src.start(rec.relayNextAt);
+      rec.relayNextAt += samples / 16000;
+    } catch (e) {}
+  }
+  function relayShowFrame(rec, bytes, isScreen) {
+    var stream = relayPeerStream(rec);
+    if (!stream || !rec.relayCanvas) return;
+    try {
+      var blob = new Blob([bytes], { type: 'image/jpeg' });
+      var url = URL.createObjectURL(blob);
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var ctx = rec.relayCanvas.getContext('2d');
+          ctx.fillStyle = '#000';
+          ctx.fillRect(0, 0, 480, 270);
+          var scale = Math.min(480 / img.width, 270 / img.height);
+          var w = img.width * scale, h = img.height * scale;
+          ctx.drawImage(img, (480 - w) / 2, (270 - h) / 2, w, h);
+        } catch (e) {}
+        URL.revokeObjectURL(url);
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); };
+      img.src = url;
+      rec.hasVideo = true;
+      rec.screen = !!isScreen;
+      refreshPeerTile(rec);
+    } catch (e) {}
+  }
+  function relayMarkConnected(rec) {
+    if (!call || call.peers.get(rec.id) !== rec) return;
+    rec.relayConnected = true;
+    rec.state = 'connected';
+    rec.established = true;
+    if (call.phase === 'outgoing') call.phase = 'active';
+    if (rec.tile) rec.tile.note.textContent = 'connected through Hacko';
+    refreshPeerTile(rec);
+    if (rec.tile) rec.tile.note.textContent = 'connected through Hacko';
+    peopleStatus();
+    setStatus(call.mode === 'dm' ? 'Connected' : call.statusText);
+    renderActions();
+  }
+  function relayOnFrame(data) {
+    if (!call || !data || data.byteLength < 3) return;
+    var bytes = new Uint8Array(data);
+    var kind = bytes[0];
+    var idLen = bytes[1];
+    if (bytes.length < 2 + idLen) return;
+    var fromId = '';
+    for (var i = 0; i < idLen; i++) fromId += String.fromCharCode(bytes[2 + i]);
+    if (!fromId || fromId === myId()) return;
+    var rec = call.peers.get(fromId);
+    if (!rec) rec = createPeer(fromId, false);
+    if (!rec) return;
+    var payload = bytes.slice(2 + idLen);
+    var stream = relayPeerStream(rec);
+    if (stream) rec.remoteStream = stream;
+    if (kind === 1) relayPlayAudio(rec, payload);
+    else relayShowFrame(rec, payload, kind === 3);
+    relayMarkConnected(rec);
+  }
+  function relayStartCapture(relay) {
+    // Audio: mic to 16kHz PCM in 100ms chunks.
+    try {
+      var AC = (typeof window !== 'undefined' &&
+        (window.AudioContext || window.webkitAudioContext)) || null;
+      if (AC && call.localStream && hasLocalAudio()) {
+        relay.audioCtx = new AC();
+        if (relay.audioCtx.resume) relay.audioCtx.resume().catch(function () {});
+        relay.audioSrc = relay.audioCtx.createMediaStreamSource(call.localStream);
+        relay.audioNode = relay.audioCtx.createScriptProcessor(4096, 1, 1);
+        relay.pcm = [];
+        relay.audioNode.onaudioprocess = function (e) {
+          if (!call || call.relay !== relay || call.muted || call.noMedia) return;
+          var input = e.inputBuffer.getChannelData(0);
+          var ratio = relay.audioCtx.sampleRate / 16000;
+          for (var i = 0; i < input.length; i += ratio) {
+            var v = Math.max(-1, Math.min(1, input[Math.floor(i)]));
+            relay.pcm.push(v < 0 ? v * 32768 : v * 32767);
+          }
+          while (relay.pcm.length >= 1600) {
+            var chunk = relay.pcm.splice(0, 1600);
+            var buf = new ArrayBuffer(3200);
+            var view = new DataView(buf);
+            for (var j = 0; j < 1600; j++) view.setInt16(j * 2, chunk[j], true);
+            relaySend(1, new Uint8Array(buf));
+          }
+        };
+        relay.audioSrc.connect(relay.audioNode);
+        relay.audioNode.connect(relay.audioCtx.destination);
+      }
+    } catch (e) { recordError(e, 'relay audio capture'); }
+    // Video and screen: JPEG frames, 8 a second, max 480 wide.
+    relay.videoTimer = setInterval(function () {
+      if (!call || call.relay !== relay) return;
+      var track = outgoingVideoTrack();
+      if (!track || track.readyState !== 'live' || track.enabled === false)
+        return;
+      try {
+        if (!relay.capVideo) {
+          relay.capVideo = document.createElement('video');
+          relay.capVideo.muted = true;
+          relay.capVideo.playsInline = true;
+          relay.capCanvas = document.createElement('canvas');
+        }
+        var MS = mediaStreamCtor();
+        if (relay.capTrack !== track) {
+          relay.capTrack = track;
+          relay.capVideo.srcObject = MS ? new MS([track]) : null;
+          var p = relay.capVideo.play && relay.capVideo.play();
+          if (p && p.catch) p.catch(function () {});
+        }
+        var vw = relay.capVideo.videoWidth, vh = relay.capVideo.videoHeight;
+        if (!vw || !vh) return;
+        var scale = Math.min(1, 480 / vw, 270 / vh);
+        relay.capCanvas.width = Math.max(2, Math.round(vw * scale));
+        relay.capCanvas.height = Math.max(2, Math.round(vh * scale));
+        relay.capCanvas.getContext('2d')
+          .drawImage(relay.capVideo, 0, 0, relay.capCanvas.width, relay.capCanvas.height);
+        var kind = call.sharing ? 3 : 2;
+        relay.capCanvas.toBlob(function (blob) {
+          if (!blob || !call || call.relay !== relay) return;
+          blob.arrayBuffer().then(function (buf) {
+            relaySend(kind, new Uint8Array(buf));
+          }).catch(function () {});
+        }, 'image/jpeg', 0.55);
+      } catch (e) {}
+    }, 125);
+  }
+  function stopRelay() {
+    if (!call || !call.relay) return;
+    var relay = call.relay;
+    call.relay = null;
+    clearInterval(relay.videoTimer);
+    clearTimeout(relay.failTimer);
+    try { if (relay.audioNode) relay.audioNode.disconnect(); } catch (e) {}
+    try { if (relay.audioSrc) relay.audioSrc.disconnect(); } catch (e) {}
+    try { if (relay.audioCtx) relay.audioCtx.close(); } catch (e) {}
+    try { if (relay.capVideo) relay.capVideo.srcObject = null; } catch (e) {}
+    if (relay.ws) {
+      relay.ws.onopen = relay.ws.onmessage = null;
+      relay.ws.onclose = relay.ws.onerror = null;
+      try { relay.ws.close(); } catch (e) {}
+    }
+  }
+  function startRelay() {
+    if (!call || call.relay || call.phase === 'incoming') return false;
+    if (typeof WebSocket === 'undefined') return false;
+    var anyUnconnected = false;
+    call.peers.forEach(function (rec) {
+      if (rec.state !== 'connected') anyUnconnected = true;
+    });
+    if (!anyUnconnected && call.peers.size) return false;
+    setStatus('Connecting through Hacko...');
+    var relay = { ws: null, retries: 0, videoTimer: null, failTimer: null };
+    call.relay = relay;
+    var connect = function () {
+      if (!call || call.relay !== relay) return;
+      var ws;
+      try { ws = new WebSocket(relayWsUrl()); }
+      catch (e) { recordError(e, 'relay connect'); return; }
+      relay.ws = ws;
+      ws.binaryType = 'arraybuffer';
+      ws.onopen = function () {
+        if (!call || call.relay !== relay) return;
+        setStatus('Connecting through Hacko...');
+        if (!relay.captureStarted) {
+          relay.captureStarted = true;
+          relayStartCapture(relay);
+        }
+        clearTimeout(relay.failTimer);
+        relay.failTimer = setTimeout(function () {
+          if (!call || call.relay !== relay) return;
+          var stuck = null;
+          call.peers.forEach(function (rec) {
+            if (rec.state !== 'connected' && !stuck) stuck = rec;
+          });
+          if (stuck) markFailed(stuck);
+        }, 12000);
+      };
+      ws.onmessage = function (e) {
+        if (!call || call.relay !== relay) return;
+        if (typeof e.data === 'string') {
+          try {
+            var msg = JSON.parse(e.data);
+            if ((msg.type === 'peer-join' ||
+                 (msg.type === 'hello' && msg.peers && msg.peers.length)) &&
+                call.phase === 'outgoing') call.phase = 'active';
+          } catch (err) {}
+          return;
+        }
+        relayOnFrame(e.data);
+      };
+      ws.onerror = function () {};
+      ws.onclose = function () {
+        if (!call || call.relay !== relay) return;
+        var connected = false;
+        call.peers.forEach(function (rec) {
+          if (rec.state === 'connected' && !rec.relayConnected)
+            connected = true;
+        });
+        if (connected) { stopRelay(); return; }
+        if (relay.retries < 3) {
+          relay.retries += 1;
+          setTimeout(connect, 1000 * relay.retries);
+        } else {
+          var stuck = null;
+          call.peers.forEach(function (rec) {
+            if (rec.state !== 'connected' && !stuck) stuck = rec;
+          });
+          if (stuck) markFailed(stuck);
+        }
+      };
+    };
+    connect();
+    return true;
+  }
+  function scheduleRelayFallback(rec) {
+    clearTimeout(rec.connectTimer);
+    rec.connectTimer = setTimeout(function () {
+      if (!call || call.peers.get(rec.id) !== rec) return;
+      if (rec.state !== 'connected') startRelay();
+    }, 6000);
+  }
   function createPeer(id, initiator) {
     if (!call || !id) return null;
     var existing = call.peers.get(id);
@@ -1496,7 +1789,7 @@
       pendingIce: ((call.earlyIce && call.earlyIce[id]) || []).slice(),
       remoteStream: remoteStream, videoSender: null,
       dataChannel: null, dataChannelState: 'none', wantDataChannel: false,
-      state: 'connecting', screen: false, hasVideo: false,
+      state: 'connecting', screen: false, hasVideo: false, relayConnected: false,
       tile: null, iceRestarts: 0, dropTimer: null, queuedOffer: null
     };
     delete call.earlyIce[id];
@@ -1506,6 +1799,7 @@
     clearTimeout(call.endTimer);
     call.peers.set(id, rec);
     ensurePeerTile(rec);
+    scheduleRelayFallback(rec);
     peopleStatus();
     renderActions();
     // ICE config may need a fetch; the peer is registered first so
@@ -1623,6 +1917,8 @@
     rec.state = 'connecting';
     rec.wantIceRestart = true;
     setStatus('Connecting...');
+    if (!automatic) { stopRelay(); startRelay(); }
+    scheduleRelayFallback(rec);
     refreshPeerTile(rec);
     renderActions();
     try { if (rec.pc.restartIce) rec.pc.restartIce(); } catch (e) {}
@@ -1636,6 +1932,7 @@
     }
   }
   function markFailed(rec) {
+    if (rec.relayConnected && rec.state === 'connected') return;
     rec.state = 'failed';
     setStatus('Failed to connect. Check your connection, then Retry.');
     refreshPeerTile(rec);
@@ -1648,8 +1945,14 @@
     if (stateName === 'connected' || iceState === 'connected' ||
         iceState === 'completed') {
       clearTimeout(rec.dropTimer);
+      clearTimeout(rec.connectTimer);
       rec.state = 'connected';
       rec.established = true;
+      var allDirect = true;
+      call.peers.forEach(function (r) {
+        if (r.state !== 'connected' || r.relayConnected) allDirect = false;
+      });
+      if (allDirect) stopRelay();
       rec.iceRestarts = 0;
       if (call.phase === 'outgoing') call.phase = 'active';
       refreshPeerTile(rec);
@@ -1665,6 +1968,7 @@
         if (rec.pc.connectionState === 'connected') return;
         // Still down after a grace period: restart ICE once, then
         // show Failed with a Retry button instead of dropping silently.
+        startRelay();
         if (rec.iceRestarts < 3) {
           rec.iceRestarts += 1;
           retryPeer(rec, true);
@@ -1685,12 +1989,17 @@
         rec.wantIceRestart = true;
         try { if (rec.pc.restartIce) rec.pc.restartIce(); } catch (e) {}
         if (rec.initiator || rec.established) negotiate(rec);
-        rec.dropTimer = setTimeout(function () {
-          if (call && rec.pc && rec.state !== 'connected') markFailed(rec);
-        }, 8000);
-        // Show Failed + Retry straight away too, so there is always a
-        // clear next step if the automatic restart does not land.
-        markFailed(rec);
+        if (startRelay()) {
+          setStatus('Connecting through Hacko...');
+          rec.state = 'connecting';
+          refreshPeerTile(rec);
+          renderActions();
+        } else {
+          rec.dropTimer = setTimeout(function () {
+            if (call && rec.pc && rec.state !== 'connected') markFailed(rec);
+          }, 8000);
+          markFailed(rec);
+        }
       } else {
         markFailed(rec);
       }
@@ -1701,6 +2010,8 @@
   function dropPeer(rec, announce) {
     if (!call || call.peers.get(rec.id) !== rec) return;
     clearTimeout(rec.dropTimer);
+    clearTimeout(rec.connectTimer);
+    try { if (rec.relayCtx) rec.relayCtx.close(); } catch (e) {}
     dropAnalyser(rec.analyser);
     rec.analyser = null;
     rec.speaking = false;
@@ -1771,7 +2082,7 @@
       endTimer: null, broadcastRing: false,
       localTile: null, incoming: null, participants: [], callerId: null,
       wantVideo: false, huddle: false, onEnded: null,
-      localAnalyser: null, localSpeaking: false, speakingTimer: null
+      localAnalyser: null, localSpeaking: false, speakingTimer: null, relay: null
     };
     attachOverlay();
     refreshEls();
@@ -1808,6 +2119,7 @@
     clearTimeout(old.ringTimer);
     clearTimeout(old.ackTimer);
     clearTimeout(old.endTimer);
+    var keepCall = call; call = old; stopRelay(); call = keepCall;
     if (old.peers) old.peers.forEach(function (rec) {
       clearTimeout(rec.dropTimer);
       dropAnalyser(rec.analyser);

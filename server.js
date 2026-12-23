@@ -2445,6 +2445,193 @@ function signalInboxStore(payload, recipients) {
   }
   return payload;
 }
+
+// Call media relay through Hacko itself. Direct WebRTC and TURN are
+// tried first. When ICE cannot connect across networks (GitHub
+// Actions plus a Cloudflare quick tunnel has no inbound UDP and the
+// TURN address is local to the runner), the page falls back to this
+// WebSocket on the same HTTPS origin, so audio and video travel
+// browser -> tunnel -> Hacko -> tunnel -> browser. Authenticated,
+// room checked, Swarm Shield blocked addresses refused, guests
+// denied, per call and per user caps, byte rate cap. No open relay.
+const relayClients = new Set();
+function relayFrame(opcode, payload) {
+  const len = payload.length;
+  let head;
+  if (len < 126) { head = Buffer.alloc(2); head[1] = len; }
+  else if (len < 65536) {
+    head = Buffer.alloc(4); head[1] = 126; head.writeUInt16BE(len, 2);
+  } else {
+    head = Buffer.alloc(10); head[1] = 127;
+    head.writeBigUInt64BE(BigInt(len), 2);
+  }
+  head[0] = 0x80 | opcode;
+  return Buffer.concat([head, payload]);
+}
+function relaySend(client, opcode, payload) {
+  if (client.dead) return false;
+  if (client.socket.writableLength > 2097152) {
+    relayClose(client); return false;
+  }
+  // Slow receiver: drop video frames, keep audio.
+  if (opcode === 2 && payload[0] !== 1 &&
+      client.socket.writableLength > 1048576) return false;
+  try { client.socket.write(relayFrame(opcode, payload)); return true; }
+  catch (e) { relayClose(client); return false; }
+}
+function relayText(client, obj) {
+  relaySend(client, 1, Buffer.from(JSON.stringify(obj)));
+}
+function relayPeers(client) {
+  return [...relayClients].filter(c => !c.dead && c !== client &&
+    c.room === client.room && c.callId === client.callId);
+}
+function relayClose(client) {
+  if (client.dead) return;
+  client.dead = true;
+  relayClients.delete(client);
+  try { client.socket.destroy(); } catch (e) {}
+  for (const peer of relayPeers(client))
+    relayText(peer, { type: 'peer-leave', userId: client.userId });
+}
+function handleCallRelayUpgrade(req, socket, head) {
+  const deny = (status, text) => {
+    try {
+      socket.write('HTTP/1.1 ' + status + ' ' + text +
+        '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      socket.destroy();
+    } catch (e) {}
+  };
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); }
+  catch (e) { return deny(400, 'Bad Request'); }
+  if (url.pathname !== '/api/call/relay') return deny(404, 'Not Found');
+  const ip = clientIp(req);
+  if (shieldBlockedIp(ip)) {
+    shieldReportIp(ip, 'call-relay');
+    return deny(429, 'Too Many Requests');
+  }
+  if (!checkOrigin(req)) return deny(403, 'Forbidden');
+  const auth = currentSession(req);
+  if (!auth) return deny(401, 'Unauthorized');
+  const user = auth.user;
+  if (isGuest(user) || user.banned) return deny(403, 'Forbidden');
+  const room = String(url.searchParams.get('room') || '');
+  const callId = String(url.searchParams.get('callId') || '');
+  if (!room || room.length > 80 || !callId || callId.length > 80 ||
+      /[^a-zA-Z0-9_.-]/.test(room) || /[^a-zA-Z0-9_.-]/.test(callId))
+    return deny(400, 'Bad Request');
+  if (!isJoined(user, room)) return deny(403, 'Forbidden');
+  const parts = dmParts(room);
+  if (parts) {
+    const other = parts[0] === user.id ? parts[1] : parts[0];
+    if (blockedIds(user.id).includes(other) ||
+        blockedIds(other).includes(user.id))
+      return deny(403, 'Forbidden');
+  }
+  if (!rateAllow('call-relay:' + user.id, 30, 60, ip))
+    return deny(429, 'Too Many Requests');
+  const key = String(req.headers['sec-websocket-key'] || '');
+  if (!key || String(req.headers.upgrade || '').toLowerCase() !== 'websocket')
+    return deny(400, 'Bad Request');
+  const inCall = [...relayClients].filter(c =>
+    c.room === room && c.callId === callId);
+  if (relayClients.size >= 2000 || inCall.length >= 12 ||
+      [...relayClients].filter(c => c.userId === user.id).length >= 4)
+    return deny(429, 'Too Many Requests');
+  const accept = crypto.createHash('sha1')
+    .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+    .digest('base64');
+  socket.write('HTTP/1.1 101 Switching Protocols\r\n' +
+    'Upgrade: websocket\r\nConnection: Upgrade\r\n' +
+    'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+  socket.setNoDelay(true);
+  const client = { socket, userId: user.id, room, callId, ip,
+    dead: false, buf: head && head.length ? Buffer.from(head) : Buffer.alloc(0),
+    fragOp: 0, frags: [], fragLen: 0,
+    tokens: 800000, tokenAt: Date.now(), strikes: 0 };
+  relayClients.add(client);
+  relayText(client, { type: 'hello',
+    peers: relayPeers(client).map(c => c.userId) });
+  for (const peer of relayPeers(client))
+    relayText(peer, { type: 'peer-join', userId: user.id });
+  const onData = chunk => {
+    client.buf = Buffer.concat([client.buf, chunk]);
+    while (true) {
+      if (client.buf.length < 2) return;
+      const b0 = client.buf[0], b1 = client.buf[1];
+      const fin = !!(b0 & 0x80), opcode = b0 & 0x0f;
+      const masked = !!(b1 & 0x80);
+      let len = b1 & 0x7f, off = 2;
+      if (len === 126) {
+        if (client.buf.length < off + 2) return;
+        len = client.buf.readUInt16BE(off); off += 2;
+      } else if (len === 127) {
+        if (client.buf.length < off + 8) return;
+        const big = client.buf.readBigUInt64BE(off); off += 8;
+        if (big > 131072n) { relayClose(client); return; }
+        len = Number(big);
+      }
+      if (len > 131072 || !masked) { relayClose(client); return; }
+      if (client.buf.length < off + 4 + len) return;
+      const mask = client.buf.slice(off, off + 4); off += 4;
+      const payload = Buffer.from(client.buf.slice(off, off + len));
+      client.buf = client.buf.slice(off + len);
+      for (let i = 0; i < payload.length; i++)
+        payload[i] ^= mask[i & 3];
+      if (opcode === 8) { relayClose(client); return; }
+      if (opcode === 9) { relaySend(client, 10, payload); continue; }
+      if (opcode === 10) continue;
+      if (opcode !== 0 && opcode !== 1 && opcode !== 2) {
+        relayClose(client); return;
+      }
+      if (opcode !== 0) { client.fragOp = opcode; client.frags = []; client.fragLen = 0; }
+      client.frags.push(payload); client.fragLen += payload.length;
+      if (client.fragLen > 131072) { relayClose(client); return; }
+      if (!fin) continue;
+      const full = Buffer.concat(client.frags);
+      const op = client.fragOp;
+      client.frags = []; client.fragLen = 0;
+      if (op === 1) {
+        // Text is control only. Answer ping, ignore the rest.
+        try {
+          const msg = JSON.parse(full.toString('utf8'));
+          if (msg && msg.type === 'ping')
+            relayText(client, { type: 'pong' });
+        } catch (e) {}
+        continue;
+      }
+      // Binary media: first byte is kind (1 audio, 2 video, 3 screen).
+      if (!full.length || full[0] < 1 || full[0] > 3) continue;
+      const now = Date.now();
+      client.tokens = Math.min(800000,
+        client.tokens + (now - client.tokenAt) * 400);
+      client.tokenAt = now;
+      if (full.length > client.tokens) {
+        if (++client.strikes > 50) {
+          shieldReportIp(ip, 'call-relay');
+          relayClose(client); return;
+        }
+        continue;
+      }
+      client.tokens -= full.length;
+      if (shieldBlockedIp(ip)) { relayClose(client); return; }
+      const idBuf = Buffer.from(user.id);
+      const out = Buffer.concat([
+        Buffer.from([full[0], idBuf.length]), idBuf, full.slice(1)]);
+      for (const peer of relayPeers(client)) {
+        if (blockedIds(user.id).includes(peer.userId) ||
+            blockedIds(peer.userId).includes(user.id)) continue;
+        relaySend(peer, 2, out);
+      }
+    }
+  };
+  socket.on('data', onData);
+  socket.on('close', () => relayClose(client));
+  socket.on('error', () => relayClose(client));
+  if (client.buf.length) { const b = client.buf; client.buf = Buffer.alloc(0); onData(b); }
+}
+
 function pendingRingClear(a, b, callId) {
   for (let i = pendingRings.length - 1; i >= 0; i--) {
     const r = pendingRings[i];
@@ -14222,7 +14409,8 @@ async function handleApi(req, res, url) {
     // Own STUN and TURN only, on by default. turn says plainly where
     // it runs and whether people outside this network can reach it.
     return sendJson(res, 200, { iceServers: turnIceServers(user),
-      turn: turnInfo(), swarmShield: swarmInfo() });
+      turn: turnInfo(), swarmShield: swarmInfo(),
+      relay: { on: true, path: '/api/call/relay' } });
   }
   if (route === '/api/call/inbox' && method === 'GET') {
     if (!rateAllow('call-inbox:' + user.id, 600, 60, clientIp(req)))
@@ -14481,6 +14669,8 @@ const server = http.createServer(async (req, res) => {
     }
   }
 });
+
+server.on('upgrade', handleCallRelayUpgrade);
 
 if (require.main === module) {
   oauthEnsureProvider();

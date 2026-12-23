@@ -31,7 +31,8 @@
     "test:swarm-go": "cd swarm-shield/swarm-shield && go test ./...",
     "test:gossip": "node test-gossip.js",
     "test:turn-shield": "node test-turn-shield.js",
-    "test:call-inbox": "node test-call-inbox.js"
+    "test:call-inbox": "node test-call-inbox.js",
+    "test:call-relay-ws": "node test-call-relay-ws.js"
   },
   "version": "0.3.0"
 }

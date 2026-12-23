@@ -536,7 +536,19 @@ Go service. If Swarm Shield is down, TURN fails open on its
 own signed in credentials and quotas, never as an open relay.
 GitHub Actions has no inbound UDP and the tunnel only carries
 HTTP, so TURN there is local to the runner and cannot relay
-for outside users. Outside calls need a real server with
+for outside users over WebRTC. Calls still connect there, and
+between different networks anywhere, through the tunnel media
+relay: if ICE is not connected in a few seconds the page switches
+to a WebSocket on the same Hacko origin (`/api/call/relay`) and
+audio (16kHz PCM) plus video and screen (JPEG frames, 8 a second,
+max 480 wide) travel browser to Hacko to browser. Status shows
+Connecting through Hacko, then Connected. It is authenticated,
+room checked, Swarm Shield blocked addresses are refused, guests
+are denied, and per call, per user and byte rate caps apply. No
+setup and no outside service. Quality is lower than WebRTC and
+it uses Hacko bandwidth for every person in the call, so direct
+WebRTC and TURN stay first choice and the relay is the fallback.
+For best outside call quality, use a real server with
 TURN_PUBLIC_IP and the ports below open.
 
 ### Outside users, TURN on the same server

@@ -2873,6 +2873,8 @@ struct Response {
   std::vector<std::pair<std::string, std::string>> headers;
   bool isSse = false;
   std::string sseUserId;
+  bool isWs = false;
+  std::string wsUserId, wsRoom, wsCallId;
   std::string cspOverride;
   std::string cacheOverride;
 };
@@ -3344,6 +3346,231 @@ static bool parseJsonBody(const Request& req, Json& out) {
   JsonParser parser(req.body);
   return parser.parse(out) && out.type == Json::Obj;
 }
+
+// Call media relay through Hacko itself, same as Node. Direct
+// WebRTC and TURN first; when ICE cannot connect across networks
+// (Actions plus quick tunnel: no inbound UDP, TURN local to the
+// runner) the page falls back to this WebSocket on the same HTTPS
+// origin. Authenticated, room checked, shield blocked refused,
+// guests denied, caps and byte rate cap. No open relay.
+struct RelayClient {
+  int fd = -1;
+  std::string userId, room, callId, ip;
+  std::mutex writeMutex;
+  std::atomic<bool> dead{false};
+  double tokens = 800000;
+  long long tokenAt = 0;
+  int strikes = 0;
+};
+static std::mutex g_relayMutex;
+static std::vector<std::shared_ptr<RelayClient>> g_relayClients;
+static std::string relayFrame(int opcode, const std::string& payload) {
+  std::string out;
+  out.push_back(static_cast<char>(0x80 | opcode));
+  size_t len = payload.size();
+  if (len < 126) {
+    out.push_back(static_cast<char>(len));
+  } else if (len < 65536) {
+    out.push_back(static_cast<char>(126));
+    out.push_back(static_cast<char>((len >> 8) & 255));
+    out.push_back(static_cast<char>(len & 255));
+  } else {
+    out.push_back(static_cast<char>(127));
+    for (int i = 7; i >= 0; i--)
+      out.push_back(static_cast<char>((len >> (i * 8)) & 255));
+  }
+  out += payload;
+  return out;
+}
+static bool relaySend(const std::shared_ptr<RelayClient>& client,
+                      int opcode, const std::string& payload) {
+  if (client->dead) return false;
+  std::string frame = relayFrame(opcode, payload);
+  std::lock_guard<std::mutex> lock(client->writeMutex);
+  size_t off = 0;
+  long long deadline = nowMs() + 2000;
+  while (off < frame.size()) {
+    ssize_t n = send(client->fd, frame.data() + off,
+        frame.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (n > 0) { off += static_cast<size_t>(n); continue; }
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+        nowMs() < deadline) {
+      pollfd pfd{}; pfd.fd = client->fd; pfd.events = POLLOUT;
+      poll(&pfd, 1, 50);
+      continue;
+    }
+    client->dead = true;
+    return false;
+  }
+  return true;
+}
+static void relayText(const std::shared_ptr<RelayClient>& client,
+                      const Json& obj) {
+  relaySend(client, 1, jsonStringify(obj));
+}
+static std::vector<std::shared_ptr<RelayClient>> relayPeers(
+    const std::shared_ptr<RelayClient>& client) {
+  std::lock_guard<std::mutex> lock(g_relayMutex);
+  std::vector<std::shared_ptr<RelayClient>> out;
+  for (auto& c : g_relayClients)
+    if (!c->dead && c != client && c->room == client->room &&
+        c->callId == client->callId) out.push_back(c);
+  return out;
+}
+static void relayRemove(const std::shared_ptr<RelayClient>& client) {
+  {
+    std::lock_guard<std::mutex> lock(g_relayMutex);
+    g_relayClients.erase(std::remove(g_relayClients.begin(),
+        g_relayClients.end(), client), g_relayClients.end());
+  }
+  Json leave = Json::object();
+  leave.set("type", Json::string("peer-leave"));
+  leave.set("userId", Json::string(client->userId));
+  for (auto& peer : relayPeers(client)) relayText(peer, leave);
+}
+static void serveCallRelay(int fd, const Request& req,
+                           const Response& res) {
+  std::string key = req.header("sec-websocket-key");
+  std::string magic = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int digestLen = 0;
+  EVP_Digest(magic.data(), magic.size(), digest, &digestLen,
+             EVP_sha1(), nullptr);
+  std::string accept = b64Encode(
+      std::string(reinterpret_cast<char*>(digest), digestLen));
+  std::string head = "HTTP/1.1 101 Switching Protocols\r\n"
+      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  timeval tv{10, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  if (!sendAllFd(fd, head, false)) return;
+  auto client = std::make_shared<RelayClient>();
+  client->fd = fd;
+  client->userId = res.wsUserId;
+  client->room = res.wsRoom;
+  client->callId = res.wsCallId;
+  client->ip = clientIp(req);
+  client->tokenAt = nowMs();
+  {
+    std::lock_guard<std::mutex> lock(g_relayMutex);
+    g_relayClients.push_back(client);
+  }
+  Json hello = Json::object();
+  hello.set("type", Json::string("hello"));
+  Json peers = Json::array();
+  for (auto& peer : relayPeers(client))
+    peers.arr.push_back(Json::string(peer->userId));
+  hello.set("peers", peers);
+  relayText(client, hello);
+  Json join = Json::object();
+  join.set("type", Json::string("peer-join"));
+  join.set("userId", Json::string(client->userId));
+  for (auto& peer : relayPeers(client)) relayText(peer, join);
+  std::string buf;
+  int fragOp = 0;
+  std::string frag;
+  while (!client->dead) {
+    // Parse every complete frame already buffered.
+    bool needMore = false;
+    while (!needMore && !client->dead) {
+      if (buf.size() < 2) { needMore = true; break; }
+      unsigned char b0 = static_cast<unsigned char>(buf[0]);
+      unsigned char b1 = static_cast<unsigned char>(buf[1]);
+      bool fin = (b0 & 0x80) != 0;
+      int opcode = b0 & 0x0f;
+      bool masked = (b1 & 0x80) != 0;
+      unsigned long long len = b1 & 0x7f;
+      size_t off = 2;
+      if (len == 126) {
+        if (buf.size() < off + 2) { needMore = true; break; }
+        len = (static_cast<unsigned char>(buf[off]) << 8) |
+              static_cast<unsigned char>(buf[off + 1]);
+        off += 2;
+      } else if (len == 127) {
+        if (buf.size() < off + 8) { needMore = true; break; }
+        len = 0;
+        for (int i = 0; i < 8; i++)
+          len = (len << 8) | static_cast<unsigned char>(buf[off + i]);
+        off += 8;
+      }
+      if (len > 131072 || !masked) { client->dead = true; break; }
+      if (buf.size() < off + 4 + len) { needMore = true; break; }
+      std::string mask = buf.substr(off, 4); off += 4;
+      std::string payload = buf.substr(off, static_cast<size_t>(len));
+      buf.erase(0, off + static_cast<size_t>(len));
+      for (size_t i = 0; i < payload.size(); i++)
+        payload[i] = static_cast<char>(payload[i] ^ mask[i & 3]);
+      if (opcode == 8) { client->dead = true; break; }
+      if (opcode == 9) { relaySend(client, 10, payload); continue; }
+      if (opcode == 10) continue;
+      if (opcode != 0 && opcode != 1 && opcode != 2) {
+        client->dead = true; break;
+      }
+      if (opcode != 0) { fragOp = opcode; frag.clear(); }
+      frag += payload;
+      if (frag.size() > 131072) { client->dead = true; break; }
+      if (!fin) continue;
+      std::string full = frag;
+      int op = fragOp;
+      frag.clear();
+      if (op == 1) {
+        if (full.find("\"ping\"") != std::string::npos) {
+          Json pong = Json::object();
+          pong.set("type", Json::string("pong"));
+          relayText(client, pong);
+        }
+        continue;
+      }
+      if (full.empty()) continue;
+      unsigned char kind = static_cast<unsigned char>(full[0]);
+      if (kind < 1 || kind > 3) continue;
+      long long now = nowMs();
+      client->tokens = std::min(800000.0,
+          client->tokens + (now - client->tokenAt) * 400.0);
+      client->tokenAt = now;
+      if (static_cast<double>(full.size()) > client->tokens) {
+        if (++client->strikes > 50) {
+          shieldReportIp(client->ip, "call-relay");
+          client->dead = true;
+        }
+        continue;
+      }
+      client->tokens -= static_cast<double>(full.size());
+      if (shieldBlockedIp(client->ip)) { client->dead = true; break; }
+      std::string out;
+      out.push_back(full[0]);
+      out.push_back(static_cast<char>(client->userId.size()));
+      out += client->userId;
+      out += full.substr(1);
+      for (auto& peer : relayPeers(client)) {
+        bool blocked = false;
+        {
+          std::lock_guard<std::mutex> lock(g_dbMutex);
+          blocked = eitherBlockedLocked(client->userId, peer->userId);
+        }
+        if (!blocked) relaySend(peer, 2, out);
+      }
+    }
+    if (client->dead) break;
+    pollfd pfd{}; pfd.fd = fd; pfd.events = POLLIN;
+    int ready = poll(&pfd, 1, 1000);
+    if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+      char tmp[65536];
+      ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+      if (n > 0) buf.append(tmp, static_cast<size_t>(n));
+      else if (n == 0) break;
+      else if (errno != EINTR && errno != EAGAIN &&
+               errno != EWOULDBLOCK) break;
+    }
+  }
+  client->dead = true;
+  relayRemove(client);
+}
+
 static void broadcastToRoom(const std::string& event, const Json& data,
                             const std::string& room) {
   if (room.rfind("dm.", 0) == 0) {
@@ -15883,7 +16110,63 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     shield.set("goService", Json::number(
         g_swarmReady ? swarmPortNum() : 0));
     root.set("swarmShield", shield);
+    Json relay = Json::object();
+    relay.set("on", Json::boolean(true));
+    relay.set("path", Json::string("/api/call/relay"));
+    root.set("relay", relay);
     out = jsonResponse(200, root);
+    return true;
+  }
+  if (route == "/api/call/relay" && method == "GET") {
+    if (user.role == "guest" || user.banned)
+      return featErr(out, 403, "Guests cannot use call relay.");
+    if (toLower(req.header("upgrade")) != "websocket" ||
+        req.header("sec-websocket-key").empty())
+      return featErr(out, 400, "Call relay needs a WebSocket.");
+    if (!checkOrigin(req))
+      return featErr(out, 403, "Bad request.");
+    std::string room = query.count("room") ? query.at("room") : "";
+    std::string callId = query.count("callId") ? query.at("callId") : "";
+    auto cleanId = [](const std::string& v) {
+      if (v.empty() || v.size() > 80) return false;
+      for (char c : v) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+        if (!ok) return false;
+      }
+      return true;
+    };
+    if (!cleanId(room) || !cleanId(callId))
+      return featErr(out, 400, "Call relay room is not valid.");
+    if (!rateAllow("call-relay:" + user.id, 30, 60, clientIp(req)))
+      return featErr(out, 429, "Slow down a bit.");
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      if (!isJoinedRoomLocked(user, room))
+        return featErr(out, 403, "Not a member of that channel.");
+      if (room.rfind("dm.", 0) == 0) {
+        auto parts = dmAudience(room);
+        std::string other = parts.size() == 2
+            ? (parts[0] == user.id ? parts[1] : parts[0]) : "";
+        if (other.empty() || eitherBlockedLocked(user.id, other))
+          return featErr(out, 403, "You cannot call this user.");
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(g_relayMutex);
+      int inCall = 0, mine = 0;
+      for (auto& c : g_relayClients) {
+        if (c->room == room && c->callId == callId) inCall++;
+        if (c->userId == user.id) mine++;
+      }
+      if (g_relayClients.size() >= 2000 || inCall >= 12 || mine >= 4)
+        return featErr(out, 429, "Call relay is full.");
+    }
+    out = Response();
+    out.isWs = true;
+    out.wsUserId = user.id;
+    out.wsRoom = room;
+    out.wsCallId = callId;
     return true;
   }
   if (route == "/api/call/inbox" && method == "GET") {
@@ -19035,7 +19318,9 @@ static void handleConnection(int fd, std::string ip) {
     std::cerr << "[hacko] handler error: " << e.what() << "\n";
     res = errorResponse(500, "Server error.");
   }
-  if (res.isSse) {
+  if (res.isWs) {
+    serveCallRelay(fd, req, res);
+  } else if (res.isSse) {
     serveSse(fd, req, res.sseUserId);
   } else {
     writeResponse(fd, req, res);
