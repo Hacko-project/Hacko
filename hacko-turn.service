@@ -1,6 +1,7 @@
 [Unit]
 Description=Hacko TURN server
-After=network.target
+After=network.target network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -11,6 +12,9 @@ WorkingDirectory=/opt/hacko
 # hacko-turn. If you use this unit on the Hacko machine, set
 # HACKO_TURN_AUTOSTART=0 in hacko.env or both fight for port 3478.
 # Needs TURN_PUBLIC_IP and HACKO_TURN_SECRET in hacko.env.
+# Install steps are in SERVER.md, Calls and TURN. Open 3478
+# udp/tcp and 49152-49451 udp in the firewall and any cloud
+# security group.
 EnvironmentFile=-/opt/hacko/hacko.env
 Environment=HACKO_TURN_PORT=3478
 Environment=HACKO_TURN_RELAY_MIN=49152

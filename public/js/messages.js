@@ -1049,7 +1049,13 @@
         if (idx >= 0) state.users[idx] = Object.assign({}, state.users[idx], user);
         else state.users.push(user);
         if (state.me && user.id === state.me.id) {
+          var myTheme = state.me.theme;
           state.me = Object.assign({}, state.me, user);
+          // Broadcasts to everyone carry no theme; keep ours. A
+          // theme sent to this account only applies straight away.
+          if (!H.themeValid(state.me.theme)) state.me.theme = myTheme;
+          else if (state.me.theme !== document.documentElement.dataset.theme)
+            H.applyTheme(state.me.theme, true, false);
         }
         if (state.dmUser && state.dmUser.id === user.id) state.dmUser = H.userById(user.id);
         H.renderSidebar();
@@ -1127,6 +1133,43 @@
       }
     });
     events.addEventListener('scheduled', function () { H.refreshStateSoon(); });
+    // Extras (canvas docs, lists, join requests and the rest) change
+    // under open panels. Refresh state, and let any open panel that
+    // cares re-read its items.
+    ['extra_created', 'extra_updated', 'extra_deleted'].forEach(function (name) {
+      events.addEventListener(name, function (e) {
+        var item = parse(e).item;
+        document.dispatchEvent(new CustomEvent('hacko-extra', {
+          detail: { event: name, item: item || null }
+        }));
+        H.refreshStateSoon();
+      });
+    });
+    events.addEventListener('users_updated', function () {
+      H.refreshStateSoon();
+    });
+    events.addEventListener('canvas_updated', function (e) {
+      var canvas = parse(e).canvas || {};
+      var box = document.querySelector('#canvas-text');
+      // Update an open canvas that is not being typed in.
+      if (box && document.activeElement !== box &&
+          typeof canvas.text === 'string')
+        box.value = canvas.text;
+      document.dispatchEvent(new CustomEvent('hacko-canvas', {
+        detail: { canvas: canvas }
+      }));
+    });
+    events.addEventListener('join_request_approved', function (e) {
+      var data = parse(e);
+      if (data.channel) {
+        var existing = H.channelById(data.channel.id);
+        if (existing)
+          Object.assign(existing, H.normalizeChannel(data.channel));
+        else state.channels.push(H.normalizeChannel(data.channel));
+        H.toast('You joined #' + data.channel.name);
+      }
+      H.refreshStateSoon();
+    });
     events.onerror = function () {
       // Manual reconnect with backoff, instead of the browser retrying
       // every few seconds forever. Stops after logout. Fallback

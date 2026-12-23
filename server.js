@@ -41,39 +41,85 @@ const MYSQL_CONFIG = {
 const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
 
-// Our own TURN for calls. Minimal setup on a VPS or public server:
-//   TURN_PUBLIC_IP=YOUR_PUBLIC_IP node server.js
-// Hacko starts ./hacko-turn itself and makes a shared secret for this
-// run when HACKO_TURN_SECRET is not set. Open 3478 udp/tcp and
+// Our own TURN for calls. It is on by default, no setup needed:
+// Hacko starts its own TURN server (turn-server.js, pure Node, so
+// Windows works with no C++ binary) and makes a shared secret for
+// this run when HACKO_TURN_SECRET is not set. With no TURN_PUBLIC_IP
+// it advertises this machine LAN address, so calls on this computer
+// and this network get a real relay. For people outside this network
+// set TURN_PUBLIC_IP=YOUR_PUBLIC_IP and open 3478 udp/tcp plus
 // 49152-49451 udp. No outside STUN or TURN service is used.
 // TURN on another server: set TURN_PUBLIC_IP, the same
 // HACKO_TURN_SECRET there and here, and HACKO_TURN_AUTOSTART=0 here.
 // HACKO_TURN_URL=turn:your-domain:3478 is optional, for a domain name.
+// HACKO_TURN_AUTOSTART=0 with no outside TURN turns TURN off.
+const os = require('os');
+const { createTurnServer, envTurnOptions,
+  isPrivateOrReserved } = require('./turn-server');
 const turnPublicIp = process.env.TURN_PUBLIC_IP ||
   process.env.HACKO_TURN_EXTERNAL_IP || '';
 const turnUrlRaw = process.env.HACKO_TURN_URL || '';
 let turnHost = '';
 let turnPort = Number(process.env.HACKO_TURN_PORT || 3478);
+let turnScope = 'lan';  // 'lan' this network only, 'public' outside too
+let turnConfigBad = false;
 if (turnUrlRaw) {
   const m = /^turn:(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::(\d+))?$/
     .exec(turnUrlRaw.trim());
   if (m) {
     turnHost = m[1];
     if (m[2]) turnPort = Number(m[2]);
+    turnScope = (net.isIPv4(turnHost) && isPrivateOrReserved(turnHost)) ||
+      turnHost === 'localhost' ? 'lan' : 'public';
   } else {
+    turnConfigBad = true;
     console.error('Hacko TURN: HACKO_TURN_URL must look like ' +
       'turn:your-domain:3478. TURN is off.');
   }
 }
 if (!turnHost && turnPublicIp) {
-  if (net.isIPv4(turnPublicIp)) turnHost = turnPublicIp;
-  else console.error('Hacko TURN: TURN_PUBLIC_IP must be an IPv4 ' +
-    'address, not a domain name. TURN is off.');
+  if (net.isIPv4(turnPublicIp)) {
+    turnHost = turnPublicIp;
+    turnScope = isPrivateOrReserved(turnPublicIp) ? 'lan' : 'public';
+  } else {
+    turnConfigBad = true;
+    console.error('Hacko TURN: TURN_PUBLIC_IP must be an IPv4 ' +
+      'address, not a domain name. TURN is off.');
+  }
+}
+function detectLanIp() {
+  const found = [];
+  const ifaces = os.networkInterfaces();
+  for (const name of Object.keys(ifaces)) {
+    for (const addr of ifaces[name] || []) {
+      if (addr.family !== 'IPv4' || addr.internal) continue;
+      if (addr.address.startsWith('169.254.')) continue;
+      found.push(addr.address);
+    }
+  }
+  // Real home and office networks first, then anything else.
+  const rank = ip => ip.startsWith('192.168.') ? 0
+    : ip.startsWith('10.') ? 1
+    : /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ? 2 : 3;
+  found.sort((a, b) => rank(a) - rank(b));
+  return found[0] || '127.0.0.1';
+}
+const turnExplicitHost = !!turnHost;
+if (!turnHost && !turnConfigBad) {
+  turnHost = detectLanIp();
+  turnScope = isPrivateOrReserved(turnHost) ? 'lan' : 'public';
 }
 if (!(turnPort >= 1 && turnPort <= 65535)) turnPort = 3478;
 let turnSecret = process.env.HACKO_TURN_SECRET || '';
+if (turnSecret && turnSecret.length < 16) {
+  console.error('Hacko TURN: HACKO_TURN_SECRET is too short, ' +
+    'use at least 16 characters. TURN is off.');
+  turnSecret = '';
+  turnConfigBad = true;
+}
 let turnSecretGenerated = false;
 let turnChild = null;
+let turnNodeServer = null;
 let turnReady = false;
 let turnStopping = false;
 let turnRestarts = 0;
@@ -84,37 +130,95 @@ function turnBinPath() {
   const exe = plain + '.exe';
   return fs.existsSync(exe) ? exe : plain;
 }
+function turnOnLog(how) {
+  console.error('Hacko TURN: on at ' + turnHost + ':' + turnPort +
+    ' (' + how + ', ' +
+    (turnScope === 'public' ? 'public' : 'this network only') + ').' +
+    (turnScope === 'public'
+      ? ' Open ' + turnPort + ' udp/tcp and 49152-49451 udp.'
+      : ' For people outside this network set TURN_PUBLIC_IP and ' +
+        'open ' + turnPort + ' udp/tcp and 49152-49451 udp.'));
+}
+function startNodeTurn(done) {
+  if (!turnSecret) {
+    turnSecret = crypto.randomBytes(32).toString('hex');
+    turnSecretGenerated = true;
+  }
+  const opts = envTurnOptions(process.env);
+  opts.secret = turnSecret;
+  opts.port = turnPort;
+  // Advertise the address callers were told to use. When TURN_PUBLIC_IP
+  // is a public address behind NAT, relayed addresses must carry it,
+  // not the LAN address the sockets bind to.
+  opts.externalIp = net.isIPv4(turnHost) ? turnHost : turnPublicIp;
+  turnNodeServer = createTurnServer(opts);
+  turnNodeServer.start().then(() => {
+    turnPort = turnNodeServer.boundPort();
+    turnReady = true;
+    turnOnLog('built in Node TURN');
+    done();
+  }).catch(err => {
+    // Port taken on this machine and nobody picked that port by
+    // hand: take a free one so there is still a TURN server. Call
+    // config and Call check show the real port.
+    if (err && err.code === 'EADDRINUSE' &&
+        !process.env.HACKO_TURN_PORT && turnScope === 'lan') {
+      console.error('Hacko TURN: port ' + turnPort + ' is in use, ' +
+        'taking a free port instead.');
+      opts.port = 0;
+      turnNodeServer = createTurnServer(opts);
+      turnNodeServer.start().then(() => {
+        turnPort = turnNodeServer.boundPort();
+        turnReady = true;
+        turnOnLog('built in Node TURN');
+        done();
+      }).catch(() => {
+        turnNodeServer = null;
+        turnReady = false;
+        console.error('Hacko TURN: could not start, so call config ' +
+          'will not include TURN.');
+        done();
+      });
+      return;
+    }
+    turnNodeServer = null;
+    turnReady = false;
+    if (err && err.code === 'EADDRINUSE' && !turnSecretGenerated) {
+      // A separate hacko-turn with the same secret may already run.
+      turnReady = true;
+      console.error('Hacko TURN: port ' + turnPort + ' is in use, ' +
+        'using the hacko-turn already at ' + turnHost + ':' +
+        turnPort + '.');
+    } else {
+      console.error('Hacko TURN: could not start on port ' + turnPort +
+        ' (' + (err && err.message ? err.message : err) + '), so ' +
+        'call config will not include TURN. Check the port is free.');
+    }
+    done();
+  });
+}
 function startHackoTurn(done) {
   const finish = () => { if (done) done(); };
-  if (!turnHost) {
-    console.error('Hacko TURN: off. Set TURN_PUBLIC_IP to this ' +
-      'server public IPv4 address to turn it on.');
-    return finish();
-  }
-  const autostart = process.env.HACKO_TURN_AUTOSTART !== '0' &&
-    net.isIPv4(turnPublicIp);
+  if (turnConfigBad || !turnHost) return finish();
+  const autostart = process.env.HACKO_TURN_AUTOSTART !== '0';
   if (!autostart) {
-    if (turnSecret) {
+    if (turnExplicitHost && turnSecret) {
       turnReady = true;
       console.error('Hacko TURN: using hacko-turn at ' + turnHost +
         ':' + turnPort + ' (not auto started here).');
     } else {
-      console.error('Hacko TURN: off. Set HACKO_TURN_SECRET to the ' +
-        'same secret as hacko-turn, or run TURN on this server.');
+      console.error('Hacko TURN: off ' +
+        '(HACKO_TURN_AUTOSTART=0 and no outside TURN set).');
     }
     return finish();
   }
+  // The C++ hacko-turn binary, when it exists and a public address is
+  // set, keeps working exactly as before. Everywhere else (Windows,
+  // no TURN_PUBLIC_IP, no binary) the built in Node TURN runs, so
+  // there is always a TURN server.
   const bin = turnBinPath();
-  if (!fs.existsSync(bin)) {
-    if (turnSecret) {
-      turnReady = true;
-      console.error('Hacko TURN: hacko-turn binary not found here, ' +
-        'using the one at ' + turnHost + ':' + turnPort + '.');
-    } else {
-      console.error('Hacko TURN: off. Build it with make hacko-turn, ' +
-        'then restart Hacko.');
-    }
-    return finish();
+  if (!net.isIPv4(turnPublicIp) || !fs.existsSync(bin)) {
+    return startNodeTurn(finish);
   }
   if (!turnSecret) {
     turnSecret = crypto.randomBytes(32).toString('hex');
@@ -138,26 +242,24 @@ function startHackoTurn(done) {
         stdio: ['ignore', 'inherit', 'inherit']
       });
     } catch (e) {
-      turnReady = false;
-      console.error('Hacko TURN: could not start hacko-turn.');
-      settle();
-      return;
+      turnChild = null;
+      return startNodeTurn(settle);
     }
     turnChild.on('error', () => {
-      turnReady = false;
-      console.error('Hacko TURN: could not start hacko-turn.');
-      settle();
+      turnChild = null;
+      if (!turnReady) startNodeTurn(settle);
     });
     turnChild.on('exit', (code) => {
       const wasReady = turnReady;
       turnChild = null;
       turnReady = false;
       if (turnStopping) return;
-      if (!wasReady && turnSecretGenerated) {
-        console.error('Hacko TURN: hacko-turn did not start, so ' +
-          'call config will not include TURN. Check port ' + turnPort +
-          ' udp/tcp is free.');
-        settle();
+      if (!wasReady) {
+        // Binary would not run here. Fall back to Node TURN so calls
+        // still get a relay instead of no TURN server at all.
+        console.error('Hacko TURN: hacko-turn did not start, ' +
+          'using the built in Node TURN instead.');
+        startNodeTurn(settle);
         return;
       }
       if (turnRestarts < 10) {
@@ -165,16 +267,16 @@ function startHackoTurn(done) {
         console.error('Hacko TURN: hacko-turn stopped, restarting it.');
         setTimeout(launch, 2000).unref();
       } else {
-        console.error('Hacko TURN: hacko-turn keeps stopping. ' +
-          'Calls that need TURN will not connect.');
+        console.error('Hacko TURN: hacko-turn keeps stopping, ' +
+          'using the built in Node TURN instead.');
+        startNodeTurn(() => {});
       }
       settle();
     });
     setTimeout(() => {
       if (turnChild && !turnChild.killed) {
         turnReady = true;
-        console.error('Hacko TURN: on at ' + turnHost + ':' + turnPort +
-          '. Open ' + turnPort + ' udp/tcp and 49152-49451 udp.');
+        turnOnLog('hacko-turn');
       }
       settle();
     }, 250);
@@ -187,6 +289,16 @@ function stopHackoTurn() {
     try { turnChild.kill('SIGTERM'); } catch (e) {}
     turnChild = null;
   }
+  if (turnNodeServer) {
+    try { turnNodeServer.stop(); } catch (e) {}
+    turnNodeServer = null;
+  }
+  turnReady = false;
+}
+function turnInfo() {
+  const on = !!(turnHost && turnSecret && turnReady);
+  return { on, host: on ? turnHost : '', port: turnPort,
+    scope: on ? turnScope : '' };
 }
 function turnIceServers(user) {
   if (!turnHost || !turnSecret || !turnReady) return [];
@@ -668,12 +780,124 @@ const auditRing = [];
 const auditListeners = new Set();
 const rateMap = new Map();
 
+// The 14 picker themes. The account copy lives in extras under
+// theme:<userId>, same key and value shape the C++ server uses, so a
+// theme picked on one device or backend follows the account.
+const THEME_NAMES = ['light', 'dark', 'black', 'contrast', 'paper',
+  'sand', 'ocean', 'mint', 'rose', 'midnight', 'forest', 'plum',
+  'slate', 'sunset'];
+// Page colours per theme for the server-rendered SSO page, matching
+// public/css/themes.css: bg, bg-soft, text, muted, border-strong,
+// accent, on-accent.
+const THEME_PAGE_COLORS = {
+  light: ['#ffffff', '#f4f4f5', '#18181b', '#5f5f66', '#b9b9c0',
+    '#111111', '#ffffff'],
+  dark: ['#161618', '#1f1f22', '#f4f4f5', '#b0b0b8', '#55555e',
+    '#ffffff', '#111111'],
+  black: ['#000000', '#0d0d0d', '#ffffff', '#c9c9c9', '#4d4d4d',
+    '#ffffff', '#000000'],
+  contrast: ['#ffffff', '#eeeeee', '#000000', '#222222', '#000000',
+    '#000000', '#ffffff'],
+  paper: ['#fcfcfa', '#f2f2ee', '#1e1e1c', '#595954', '#b5b5ac',
+    '#2b2b28', '#ffffff'],
+  sand: ['#faf6ee', '#f1e9d8', '#2e281a', '#655a41', '#bfae87',
+    '#7a5a14', '#ffffff'],
+  ocean: ['#f2f8fb', '#e2eff6', '#122e3d', '#3f6174', '#93b8cb',
+    '#0b5e84', '#ffffff'],
+  mint: ['#f2faf5', '#e0f2e6', '#122e1f', '#3f6450', '#8fbfa4',
+    '#0b6e3c', '#ffffff'],
+  rose: ['#fdf4f5', '#f9e3e7', '#3d1c26', '#74434f', '#cf9aa7',
+    '#a4133c', '#ffffff'],
+  midnight: ['#0f1626', '#16203a', '#eef3ff', '#b3c2e2', '#43598a',
+    '#7aa5ff', '#0a1224'],
+  forest: ['#101a13', '#18261c', '#edf7ee', '#b2ccb6', '#476b50',
+    '#7fc98a', '#0c1a0f'],
+  plum: ['#1b1224', '#261a36', '#f4ecfd', '#c9b3e3', '#5b4484',
+    '#c39bff', '#1b0f2e'],
+  slate: ['#1e242b', '#28303a', '#eef3f8', '#b6c3d1', '#5a6b7a',
+    '#d7e3ee', '#141a20'],
+  sunset: ['#221411', '#301d18', '#fdf0e8', '#e3bda6', '#75503f',
+    '#ffb37a', '#2a1408']
+};
+function validTheme(theme) { return THEME_NAMES.includes(theme); }
+function themeFor(userId) {
+  const theme = getExtra('theme:' + userId, '');
+  return validTheme(theme) ? theme : '';
+}
+
+// Audit details must never carry a usable secret. Same redaction the
+// C++ server applies, before stderr, the ring and the saved copy.
+function redactAuditDetail(detail) {
+  let out = String(detail || '');
+  const keys = ['magic=', 'token=', 'code=', 'secret=', 'password=',
+    'reset=', 'api_token=', 'refresh_token=', 'access_token='];
+  for (const key of keys) {
+    let lower = out.toLowerCase();
+    let pos = 0;
+    while (true) {
+      const at = lower.indexOf(key, pos);
+      if (at < 0) break;
+      const start = at + key.length;
+      let end = start;
+      while (end < out.length && !' &"\'\n'.includes(out[end])) end++;
+      if (end > start) {
+        out = out.slice(0, start) + '[redacted]' + out.slice(end);
+        lower = out.toLowerCase();
+      }
+      pos = start + 10;
+    }
+  }
+  return out;
+}
+// The ring is saved in extras under audit_log, an array of
+// {ts, event, detail} capped at 200, same shape the C++ server
+// writes, so it survives a restart and a backend switch. Each entry
+// writes just that one row, so an audited action that already saved
+// (or never saves) still keeps its entry.
+let auditReady = false;
+function persistAuditLog() {
+  if (!auditReady) return;
+  try {
+    const saved = auditRing.map(e =>
+      ({ ts: e.ts, event: e.event, detail: e.detail }));
+    setExtra('audit_log', saved);
+    if (USE_MYSQL) {
+      mysql.query('INSERT INTO extras (id, kind, owner_id, room, ' +
+        'target_id, data_enc, created, updated) VALUES (?, ?, ?, ?, ' +
+        '?, ?, ?, ?) ON DUPLICATE KEY UPDATE ' +
+        'data_enc = VALUES(data_enc), updated = VALUES(updated)',
+        ['audit_log', '__kv', '', '', '',
+          encJson('extras.value', saved), 0, Date.now()]);
+    } else if (sql) {
+      sql.prepare('INSERT INTO extras_kv (k, v_enc) VALUES (?, ?) ' +
+        'ON CONFLICT(k) DO UPDATE SET v_enc = excluded.v_enc')
+        .run('audit_log', encJson('extras.value', saved));
+    }
+  } catch (e) {}
+}
+function loadAuditLog() {
+  const saved = getExtra('audit_log', []);
+  if (Array.isArray(saved)) {
+    for (const e of saved) {
+      if (!e || typeof e !== 'object') continue;
+      const ts = Number(e.ts || 0);
+      const event = String(e.event || '');
+      if (!ts || !event) continue;
+      auditRing.push({ ts, event,
+        detail: redactAuditDetail(e.detail || '') });
+    }
+    while (auditRing.length > 200) auditRing.shift();
+  }
+  auditReady = true;
+}
 function audit(event, detail) {
-  const entry = { ts: Date.now(), event, detail: detail || '' };
+  const clean = redactAuditDetail(detail || '');
+  const entry = { ts: Date.now(), event, detail: clean };
   auditRing.push(entry);
   while (auditRing.length > 200) auditRing.shift();
   console.error('[hacko] ' + Math.floor(entry.ts / 1000) + ' ' + event +
-    (detail ? ' ' + detail : ''));
+    (clean ? ' ' + clean : ''));
+  persistAuditLog();
   for (const fn of auditListeners) { try { fn(entry); } catch (e) {} }
 }
 function rateExceeded(key, limit, windowSec) {
@@ -1384,6 +1608,7 @@ function loadDb() {
   return fresh;
 }
 let db = loadDb();
+loadAuditLog();
 // Persist by rewriting the tables in one transaction with prepared
 // statements. Simple and correct for a fallback server; the C++ server
 // is the one built for scale.
@@ -1579,7 +1804,9 @@ function publicUser(user, viewer) {
     presence: user.presence || 'online',
     role: owner ? 'owner' : (user.role || (user.admin ? 'admin' : 'member')),
     banned: !!user.banned, timeoutUntil: user.timeoutUntil || 0,
-    totpEnabled: self ? !!user.totpEnabled : false
+    totpEnabled: self ? !!user.totpEnabled : false,
+    // Only the account itself gets its saved theme.
+    theme: viewer && viewer.id === user.id ? themeFor(user.id) : ''
   };
 }
 function findUser(id) { return db.users.find(u => u.id === id); }
@@ -2642,7 +2869,9 @@ function totpMatchCounter(secret, code) {
 function totpOk(secret, code) { return totpMatchCounter(secret, code) >= 0; }
 // Replay and lockout aware check. A code at or before the last accepted
 // counter never works again; five wrong codes lock TOTP for five
-// minutes. Setup verify passes record=false and resets state itself.
+// minutes. Setup verify and disable pass record=false: setup resets
+// state itself, and disable runs in a signed-in session that may
+// have just used the same code to log in.
 function verifyTotp(user, code, opts) {
   const options = opts || {};
   const secret = options.secret || user.totpSecret;
@@ -4931,8 +5160,32 @@ function readForm(req) {
     req.on('error', reject);
   });
 }
-function oauthHtml(res, status, title, body, extraHeaders) {
-  const html = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">' +
+// Saved account theme wins on the consent page; the login page has
+// no account yet, so it uses the hacko_theme cookie the app sets
+// when a theme is picked. With neither, the page keeps the OS
+// light/dark choice below.
+function oauthPageTheme(req, user) {
+  const saved = user ? themeFor(user.id) : '';
+  if (saved) return saved;
+  const cookie = req ? parseCookies(req).hacko_theme || '' : '';
+  return validTheme(cookie) ? cookie : '';
+}
+function oauthHtml(res, status, title, body, extraHeaders, theme) {
+  const colors = validTheme(theme) ? THEME_PAGE_COLORS[theme] : null;
+  const themeCss = colors
+    ? 'body{background:' + colors[1] + ';color:' + colors[2] + '}' +
+      'main{background:' + colors[0] + ';border-color:' + colors[4] +
+      '}p{color:' + colors[3] + '}input{background:' + colors[0] +
+      ';color:' + colors[2] + ';border-color:' + colors[4] +
+      '}.primary{background:' + colors[5] + ';color:' + colors[6] +
+      ';border-color:' + colors[5] + '}.secondary{background:' +
+      colors[0] + ';color:' + colors[2] + ';border-color:' +
+      colors[4] + '}.scopes{background:' + colors[1] +
+      ';border-color:' + colors[4] + '}'
+    : '';
+  const html = '<!DOCTYPE html><html lang="en"' +
+    (colors ? ' data-theme="' + theme + '"' : '') +
+    '><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>' + oauthEscape(title) + ' - Hacko SSO</title><style>' +
     '*{box-sizing:border-box}body{margin:0;font-family:Arial,Helvetica,' +
@@ -4957,7 +5210,8 @@ function oauthHtml(res, status, title, body, extraHeaders) {
     'border-color:#52525b}.primary{background:#fff;color:#111;' +
     'border-color:#fff}.secondary{background:#1f1f22;color:#f4f4f5;' +
     'border-color:#52525b}.scopes{background:#161618;' +
-    'border-color:#3f3f46}}</style></head><body><main>' + body +
+    'border-color:#3f3f46}}' + themeCss +
+    '</style></head><body><main>' + body +
     '</main></body></html>';
   res.writeHead(status, Object.assign({
     'Content-Type': 'text/html; charset=utf-8',
@@ -5041,7 +5295,8 @@ function oauthLoginPage(req, res, params, client, error, status) {
     'autocomplete="new-password" required></label>' +
     '<div class="row"><button class="secondary" type="submit">' +
     'Create account</button></div></form>' +
-    '<p><a href="/">Back to log in</a></p>', headers);
+    '<p><a href="/">Back to log in</a></p>', headers,
+    oauthPageTheme(req, null));
 }
 function oauthConsentPage(req, res, params, client, user) {
   const headers = {};
@@ -5063,7 +5318,8 @@ function oauthConsentPage(req, res, params, client, user) {
     '<div class="row"><button class="secondary" type="submit" ' +
     'name="action" value="deny">Deny</button>' +
     '<button class="primary" type="submit" name="action" ' +
-    'value="consent">Allow</button></div></form>', headers);
+    'value="consent">Allow</button></div></form>', headers,
+    oauthPageTheme(req, user));
 }
 function oauthRedirect(res, location, cookies) {
   const headers = { Location: location, 'Cache-Control': 'no-store' };
@@ -10861,10 +11117,21 @@ async function handleApi(req, res, url) {
     }
     if ((next.pronouns || '').length > 40)
       return sendError(res, 400, 'Pronouns are not valid.');
+    if ('theme' in body && !validTheme(body.theme))
+      return sendError(res, 400, 'Theme is not valid.');
     Object.assign(user, next);
+    if ('theme' in body) setExtra('theme:' + user.id, body.theme);
     saveDb();
     broadcast('user_updated', { user: publicUser(user) });
-    return sendJson(res, 200, { me: publicUser(user, user) });
+    if ('theme' in body)
+      broadcast('user_updated', { user: publicUser(user, user) },
+        [user.id]);
+    const headers = 'theme' in body ? {
+      'Set-Cookie': 'hacko_theme=' + body.theme +
+        '; Path=/; SameSite=Lax; Max-Age=31536000' +
+        secureCookieSuffix(req)
+    } : undefined;
+    return sendJson(res, 200, { me: publicUser(user, user) }, headers);
   }
   if (route === '/api/channels' && method === 'GET') {
     return sendJson(res, 200, {
@@ -12189,11 +12456,11 @@ async function handleApi(req, res, url) {
     const secret = base32Encode(crypto.randomBytes(20));
     setExtra('totppending:' + user.id, secret);
     saveDb();
-    return sendJson(res, 200, {
-      secret,
-      otpauthUrl: 'otpauth://totp/Hacko:' + encodeURIComponent(user.username) +
-        '?secret=' + secret + '&issuer=Hacko'
-    });
+    const otpauth = 'otpauth://totp/Hacko:' +
+      encodeURIComponent(user.username) +
+      '?secret=' + secret + '&issuer=Hacko';
+    // Both keys: the UI reads otpauth, older callers read otpauthUrl.
+    return sendJson(res, 200, { secret, otpauth, otpauthUrl: otpauth });
   }
   if ((route === '/api/totp/verify' || route === '/api/auth/totp/verify') &&
       method === 'POST') {
@@ -12216,8 +12483,12 @@ async function handleApi(req, res, url) {
     if (!rateAllow('totp-disable:' + user.id, 10, 600))
       return sendError(res, 429, 'Slow down a bit.');
     const body = await readBody(req);
+    // Already signed in, so the code that just logged this session in
+    // may be reused here: verify it without recording the counter.
+    // Login still records and rejects replays, and a wrong code here
+    // still counts toward the lockout.
     const byCode = user.totpEnabled &&
-      verifyTotp(user, body.code || body.totp);
+      verifyTotp(user, body.code || body.totp, { record: false });
     const attempt = Buffer.from(
       hashPassword(String(body.password || ''), user.salt), 'hex');
     const expected = Buffer.from(user.passHash, 'hex');
@@ -13195,9 +13466,10 @@ async function handleApi(req, res, url) {
       return sendError(res, 403, 'Guests cannot use call relay.');
     if (!rateAllow('call-config:' + user.id, 60, 60))
       return sendError(res, 429, 'Slow down a bit.');
-    // Own STUN and TURN only. Empty when TURN is not set up, so the
-    // browser uses host candidates and no outside service.
-    return sendJson(res, 200, { iceServers: turnIceServers(user) });
+    // Own STUN and TURN only, on by default. turn says plainly where
+    // it runs and whether people outside this network can reach it.
+    return sendJson(res, 200, { iceServers: turnIceServers(user),
+      turn: turnInfo() });
   }
   if ((route === '/api/call/signal' || route === '/api/calls/signal' ||
        route === '/api/call-signal') && method === 'POST') {

@@ -662,8 +662,11 @@ async function main() {
   {
     const { A } = makePair({ signalFails: true }, {});
     await A.H.startCall({ id: 'u_bob', displayName: 'Bob' }, {});
+    // Ring and offer are retried before giving up, so wait for the
+    // retries to finish, then check the plain failure state.
+    await sleep(3000);
     check('signaling down: ring+offer attempted, UI kept, error stored',
-      A.H.inCall() && A.signals('ring').length === 1 &&
+      A.H.inCall() && A.signals('ring').length >= 1 &&
       /Could not start/.test(A.status()) &&
       A.H.lastCallError.message === 'signaling down' &&
       A.actionLabels().includes('Call check') &&

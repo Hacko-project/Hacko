@@ -6,7 +6,11 @@ rem Passwords are typed on this PC only. Nothing is sent anywhere.
 rem The MySQL root password is used once to create the hacko
 rem database and user, and is not saved. The hacko database
 rem password and the encryption key are saved in .env next to
-rem server.js. Keep .env private and use the same one every time.
+rem server.js. Keep .env private, use the same one every time,
+rem and back it up somewhere off this PC.
+rem Sign up first when Hacko opens, the first account is the
+rem owner, then turn on invite only in Settings. If Windows
+rem Firewall asks, allow Node through it, calls need it.
 
 echo Hacko setup with MySQL
 echo.
@@ -21,6 +25,30 @@ if errorlevel 1 (
 )
 for /f "delims=" %%V in ('node -v') do set "NODE_VERSION=%%V"
 echo Node found: !NODE_VERSION!
+for /f "tokens=1 delims=v." %%M in ("!NODE_VERSION!") do set "NODE_MAJOR=%%M"
+if not defined NODE_MAJOR set "NODE_MAJOR=0"
+if !NODE_MAJOR! LSS 18 (
+  echo Node !NODE_VERSION! is too old for Hacko.
+  echo Install Node 18 or newer from nodejs.org, then run this
+  echo file again. Nothing was changed.
+  pause
+  exit /b 1
+)
+
+rem ---- Refuse to run over an already running Hacko ----
+rem Checked first, before any update, password change or .env
+rem rewrite. A second server cannot use port 3000, and the browser
+rem would quietly talk to the old one.
+powershell -NoProfile -Command "if (Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"
+if errorlevel 1 (
+  echo.
+  echo Hacko is already running on port 3000.
+  echo Close the old Hacko window first ^(Ctrl+C in that window^),
+  echo then run this file again. Nothing was changed or started.
+  pause
+  exit /b 1
+)
+echo.
 
 rem ---- Find mysql.exe by full path, PATH is only a fallback ----
 set "MYSQL_EXE="
@@ -110,6 +138,16 @@ if exist "!ENV_FILE!" (
   )
 )
 
+rem ---- Keep any other .env lines on a rerun ----
+rem Lines this file does not manage, like TURN_PUBLIC_IP or
+rem HACKO_INVITE_ONLY, are saved now and put back after the new
+rem .env is written, so a rerun never drops them.
+set "PRESERVE_FILE=%TEMP%\hacko-env-keep-%RANDOM%%RANDOM%.txt"
+if exist "!PRESERVE_FILE!" del "!PRESERVE_FILE!" >nul 2>nul
+if exist "!ENV_FILE!" (
+  findstr /v /b /c:"HACKO_DB=" /c:"HACKO_MYSQL_HOST=" /c:"HACKO_MYSQL_PORT=" /c:"HACKO_MYSQL_USER=" /c:"HACKO_MYSQL_PASSWORD=" /c:"HACKO_MYSQL_DATABASE=" /c:"HACKO_ENCRYPTION_KEY=" /c:"PORT=" /c:"HOST=" /c:"# Hacko config" /c:"# Never share" "!ENV_FILE!" > "!PRESERVE_FILE!"
+)
+
 rem ---- Passwords, typed locally, hidden while typing ----
 echo Type your MySQL root password. It is only used to create the
 echo hacko database and user, and it is not saved anywhere.
@@ -146,6 +184,7 @@ set "MYSQL_PWD="
 set "ROOT_PW="
 del "!SQL_FILE!" >nul 2>nul
 if not "!MYSQL_RESULT!"=="0" (
+  if exist "!PRESERVE_FILE!" del "!PRESERVE_FILE!" >nul 2>nul
   echo.
   echo MySQL setup failed. Check the root password is right and the
   echo MySQL service is running, then run this file again.
@@ -177,32 +216,30 @@ rem ---- Write .env ----
 >> "!ENV_FILE!" echo HACKO_ENCRYPTION_KEY=!ENC_KEY!
 >> "!ENV_FILE!" echo PORT=3000
 >> "!ENV_FILE!" echo HOST=127.0.0.1
+if exist "!PRESERVE_FILE!" (
+  type "!PRESERVE_FILE!" >> "!ENV_FILE!"
+  del "!PRESERVE_FILE!" >nul 2>nul
+)
 echo Wrote !ENV_FILE!
+echo Back up .env somewhere off this PC. Losing the encryption
+echo key in it loses the encrypted data.
 echo.
 
-rem ---- Refuse to start over an already running Hacko ----
-rem A second server cannot use port 3000, and the browser would
-rem quietly talk to the old one, so updates and new signups would
-rem look like they never reached SQL.
-powershell -NoProfile -Command "if (Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"
-if errorlevel 1 (
-  echo.
-  echo Hacko is already running on port 3000.
-  echo Close the old Hacko window first ^(Ctrl+C in that window^),
-  echo then run this file again. Nothing was started.
-  pause
-  exit /b 1
-)
-
-rem ---- Start Hacko and open it ----
+rem ---- Start Hacko, wait for it to answer, then open it ----
 echo Starting Hacko. Keep this window open while you use it.
 echo Press Ctrl+C in this window to stop Hacko.
-echo Hacko will open at http://localhost:3000
-echo SQL viewer: http://localhost:3000/sql
-echo Log in first with your admin account, then open the SQL page
-echo to see the databases and tables.
 echo.
-start /b cmd /c "timeout /t 3 >nul & start http://localhost:3000 & timeout /t 2 >nul & start http://localhost:3000/sql"
+echo Sign up first at http://localhost:3000, the first account
+echo is the owner. Then turn on invite only in Settings, Admin,
+echo Workspace, so strangers cannot sign up.
+echo If you already have an account, log in as the owner. The
+echo SQL viewer at http://localhost:3000/sql is owner only.
+echo If Windows Firewall asks, allow Node through it. Calls
+echo will not connect if Node is blocked.
+echo.
+rem Poll localhost:3000 until Hacko answers, then open the tabs.
+rem If it never answers, say so plainly and open nothing.
+start /b powershell -NoProfile -Command "$ok = $false; for ($i = 0; $i -lt 30; $i++) { try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 1 http://localhost:3000/ | Out-Null; $ok = $true; break } catch { if ($_.Exception.Response) { $ok = $true; break } }; Start-Sleep -Seconds 1 }; if ($ok) { Start-Process 'http://localhost:3000'; Start-Process 'http://localhost:3000/sql' } else { Write-Host 'Hacko did not answer on http://localhost:3000 after about a minute, so no browser tabs were opened. Check the errors above, then press Ctrl+C, close this window and run this file again.' }"
 cd /d "!REPO_DIR!"
 node server.js
 echo.

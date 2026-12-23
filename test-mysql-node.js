@@ -404,9 +404,14 @@ function makeMock(mode) {
           });
           if (!state.tables.has(table)) state.tables.set(table, []);
           const ignore = sql.startsWith('INSERT IGNORE');
-          const dupe = state.tables.get(table).some(r =>
+          const dupeAt = state.tables.get(table).findIndex(r =>
             cols.length && r[0] === row[0] && row[0] !== '');
-          if (!(ignore && dupe)) state.tables.get(table).push(row);
+          if (/ON DUPLICATE KEY UPDATE/i.test(sql) && dupeAt >= 0) {
+            // Upsert: replace the row with the same primary key.
+            state.tables.get(table)[dupeAt] = row;
+          } else if (!(ignore && dupeAt >= 0)) {
+            state.tables.get(table).push(row);
+          }
           socket.write(packet(okPacket(), 1));
           return;
         }
@@ -443,8 +448,22 @@ function makeMock(mode) {
     socket.on('error', () => {});
   }
 
-  const server = net.createServer(handleConnection);
-  return { server, state };
+  const sockets = new Set();
+  const server = net.createServer(socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    handleConnection(socket);
+  });
+  // Close must not wait on a half-open client socket: destroy any
+  // leftovers, then wait for the listener with a cap.
+  async function close() {
+    for (const socket of sockets) socket.destroy();
+    await Promise.race([
+      new Promise(r => server.close(r)),
+      new Promise(r => setTimeout(r, 5000))
+    ]);
+  }
+  return { server, state, close };
 }
 
 // ---- tiny browser-like client ----
@@ -458,7 +477,8 @@ function makeClient() {
       headers['X-CSRF-Token'] = jar.hacko_csrf;
     }
     const res = await fetch(BASE + route, {
-      method, headers, body: body ? JSON.stringify(body) : undefined });
+      method, headers, body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(60000) });
     for (const sc of res.headers.getSetCookie()) {
       const pair = sc.split(';')[0];
       const eq = pair.indexOf('=');
@@ -477,11 +497,16 @@ function makeClient() {
 }
 async function waitForServer(child) {
   // 30s: schema creation is dozens of round trips and CI boxes can
-  // be slow; a server that exits still returns false at once.
+  // be slow; a server that exits still returns false at once. A
+  // signal-killed child has exitCode null and signalCode set, so
+  // check both or this polls a dead server for the full wait.
   for (let i = 0; i < 300; i++) {
-    if (child.exitCode !== null) return false;
-    try { await fetch(BASE + '/'); return true; }
-    catch (e) { await new Promise(r => setTimeout(r, 100)); }
+    if (child.exitCode !== null || child.signalCode !== null)
+      return false;
+    try {
+      await fetch(BASE + '/', { signal: AbortSignal.timeout(2000) });
+      return true;
+    } catch (e) { await new Promise(r => setTimeout(r, 100)); }
   }
   return false;
 }
@@ -490,13 +515,22 @@ function startServer(env) {
   child.log = '';
   child.stdout.on('data', d => { child.log += d; });
   child.stderr.on('data', d => { child.log += d; });
+  // Record exit from the start. Registering once('exit') later
+  // hangs forever if the child already died by signal, because
+  // exitCode stays null and the event has already fired. That was
+  // the cleanup hang: a second stopServer, or a server killed
+  // under load, waited on an exit that already happened.
+  child.exited = new Promise(r => child.once('exit', r));
   return child;
 }
 async function stopServer(child) {
-  if (child.exitCode === null) {
-    child.kill('SIGKILL');
-    await new Promise(r => child.once('exit', r));
-  }
+  if (!child || child.exitCode !== null || child.signalCode !== null)
+    return;
+  child.kill('SIGKILL');
+  await Promise.race([
+    child.exited,
+    new Promise(r => setTimeout(r, 10000))
+  ]);
 }
 
 async function runFlow(label, mysqlEnv, mockState) {
@@ -529,6 +563,10 @@ async function runFlow(label, mysqlEnv, mockState) {
         !mockState.queries.some(q =>
           /CREATE (UNIQUE )?INDEX IF NOT EXISTS/.test(q)));
     }
+    // A failed start is already recorded above. Bail out of this
+    // flow instead of throwing on the first client call, so the
+    // other modes still run and the suite prints its summary.
+    if (!started) return;
     const alice = makeClient();
     await alice.call('GET', '/');
     const signup = await alice.call('POST', '/api/signup', {
@@ -538,6 +576,7 @@ async function runFlow(label, mysqlEnv, mockState) {
     const created = await alice.call('POST', '/api/channels',
       { name: 'mysql-room', topic: 'mysql' });
     check(label + ': channel create works', created.status === 201);
+    if (!created.data.channel) return;
     const room = created.data.channel.id;
     const posted = await alice.call('POST', '/api/messages',
       { room, text: 'secret mysql message body' });
@@ -562,7 +601,8 @@ async function runFlow(label, mysqlEnv, mockState) {
     }
     const backup = await alice.call('GET', '/api/admin/backup');
     check(label + ': backup endpoint points at mysqldump',
-      backup.status === 501 && backup.data.error.includes('mysqldump'));
+      backup.status === 501 &&
+      String(backup.data.error || '').includes('mysqldump'));
 
     // Restart: duplicate index errors tolerated, data loads back.
     await stopServer(server);
@@ -570,16 +610,18 @@ async function runFlow(label, mysqlEnv, mockState) {
     const restarted = await waitForServer(server);
     if (!restarted) console.log(server.log);
     check(label + ': restart starts', restarted);
+    if (!restarted) return;
     const relogin = makeClient();
     await relogin.call('GET', '/');
     const login = await relogin.call('POST', '/api/login',
       { username: 'mysqlalice', password: 'alicepassword' });
     check(label + ': login after restart',
-      login.status === 200 && login.data.me.username === 'mysqlalice');
+      login.status === 200 && !!login.data.me &&
+      login.data.me.username === 'mysqlalice');
     const history = await relogin.call('GET',
       '/api/messages?room=' + encodeURIComponent(room));
     check(label + ': history survives restart',
-      history.data.messages.some(
+      (history.data.messages || []).some(
         m => m.text === 'secret mysql message body'));
 
     // Rotate the master key: data key is re-wrapped, login still works
@@ -593,6 +635,7 @@ async function runFlow(label, mysqlEnv, mockState) {
     const rotatedStarted = await waitForServer(server);
     if (!rotatedStarted) console.log(server.log);
     check(label + ': restart with rotated key', rotatedStarted);
+    if (!rotatedStarted) return;
     const relogin2 = makeClient();
     await relogin2.call('GET', '/');
     const login2 = await relogin2.call('POST', '/api/login',
@@ -636,11 +679,14 @@ async function main() {
             mock.state.fullAuthUsed);
         }
       } finally {
-        mock.server.close();
+        await mock.close();
       }
     }
   }
-  console.log(passed + ' passed, ' + failed + ' failed');
-  process.exit(failed ? 1 : 0);
 }
-main().catch(e => { console.error(e); process.exit(1); });
+main()
+  .catch(e => { failed++; console.error(e); })
+  .then(() => {
+    console.log(passed + ' passed, ' + failed + ' failed');
+    process.exit(failed ? 1 : 0);
+  });

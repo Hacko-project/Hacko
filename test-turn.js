@@ -684,8 +684,12 @@ async function callConfig(label, cmd, args, port, env, expect) {
     const ice = config.data.iceServers || [];
     const turn = ice.find(e => JSON.stringify(e.urls).includes('turn:'));
     if (expect === 'off') {
-      check(label + ' call config empty, no outside STUN or TURN',
-        config.status === 200 && Array.isArray(ice) && ice.length === 0 &&
+      // Nothing set: TURN is on by default on this machine LAN
+      // address. No outside STUN or TURN service.
+      check(label + ' call config has own TURN on by default',
+        config.status === 200 && Array.isArray(ice) && ice.length === 2 &&
+        !!turn && config.data.turn && config.data.turn.on === true &&
+        config.data.turn.scope === 'lan' &&
         !config.text.includes('google'));
       return;
     }
@@ -746,7 +750,7 @@ async function main() {
       { TURN_PUBLIC_IP: '127.0.0.1', HACKO_TURN_PORT: '13481' }, 'auto');
     await callConfig('cpp separate', './hacko-server', [], 13492,
       separateEnv, 'separate');
-    await callConfig('cpp off', './hacko-server', [], 13495, {}, 'off');
+    await callConfig('cpp default', './hacko-server', [], 13495, {}, 'off');
   } else {
     console.log('skip cpp call config, hacko-server not built');
   }
@@ -754,7 +758,7 @@ async function main() {
     { TURN_PUBLIC_IP: '127.0.0.1', HACKO_TURN_PORT: '13483' }, 'auto');
   await callConfig('node separate', 'node', ['server.js'], 13494,
     separateEnv, 'separate');
-  await callConfig('node off', 'node', ['server.js'], 13496, {}, 'off');
+  await callConfig('node default', 'node', ['server.js'], 13496, {}, 'off');
   console.log(passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
 }

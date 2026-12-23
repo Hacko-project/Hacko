@@ -15,10 +15,11 @@
  * signal with no toUserId, which only works if the server relays those.
  *
  * ICE / TURN config comes only from GET /api/call/config. Hacko
- * returns its own STUN and TURN when TURN_PUBLIC_IP is set on the
- * server, with a time limited credential for the signed in user.
- * Empty means host candidates only. No outside STUN or TURN service
- * is used as a fallback.
+ * starts its own TURN server by itself and returns its STUN and TURN
+ * with a time limited credential for the signed in user, plus a turn
+ * field saying where it runs (this network only, or public). Empty
+ * means TURN failed to start and host candidates only. No outside
+ * STUN or TURN service is used as a fallback.
  * Without TURN, calls between some NATs will not connect. A mesh also
  * means each person uploads their media once per other participant, so
  * group calls are capped at 8 people and ringing at 12 members.
@@ -147,6 +148,8 @@
   // The one call this client is in, ringing, or being rung by. Null idle.
   var call = null;
   var iceConfigPromise = null;
+  var iceConfigAt = 0;
+  var iceConfigExpiry = 0;
   var lastCallError = null;
   var diagOnly = false;
   var signalingInfo = { lastKind: null, lastOk: null, lastAt: null, lastError: null };
@@ -378,7 +381,7 @@
         lastSignalAt: signalingInfo.lastAt,
         lastSignalError: signalingInfo.lastError
       },
-      iceServers: { count: 0, types: [], source: 'unknown' },
+      iceServers: { count: 0, types: [], source: 'unknown', turn: null },
       call: null,
       buttons: {},
       lastError: lastCallError,
@@ -424,6 +427,8 @@
         }
         var config = await api('/api/call/config', configOpts);
         servers = validIceServers(config && config.iceServers);
+        if (config && config.turn && typeof config.turn === 'object')
+          diag.iceServers.turn = config.turn;
         diag.signaling.configTest = servers ? 'ok' : 'ok, no ICE servers in reply';
         diag.iceServers.source = '/api/call/config';
       } catch (e) {
@@ -441,7 +446,24 @@
     diag.iceServers.types = summary.types;
     if (call) {
       var peers = [];
-      call.peers.forEach(function (rec) {
+      for (const rec of call.peers.values()) {
+        var pairType = '';
+        if (rec.pc && rec.pc.getStats) {
+          try {
+            var stats = await rec.pc.getStats();
+            var local = {};
+            stats.forEach(function (st) {
+              if (st.type === 'local-candidate') local[st.id] = st;
+            });
+            stats.forEach(function (st) {
+              if (st.type === 'candidate-pair' &&
+                  (st.nominated || st.selected) &&
+                  st.state === 'succeeded' && local[st.localCandidateId]) {
+                pairType = local[st.localCandidateId].candidateType || '';
+              }
+            });
+          } catch (e) {}
+        }
         peers.push({
           id: rec.id, name: rec.name, state: rec.state,
           connectionState: rec.pc ? rec.pc.connectionState || '' : 'no peer',
@@ -449,9 +471,11 @@
           signalingState: rec.pc ? rec.pc.signalingState || '' : '',
           dataChannelState: rec.dataChannel
             ? rec.dataChannel.readyState || '' : 'none',
-          remoteTracks: trackSummary(rec.remoteStream)
+          remoteTracks: trackSummary(rec.remoteStream),
+          pairType: pairType,
+          iceError: rec.iceError || null
         });
-      });
+      }
       diag.call = {
         active: true, mode: call.mode, phase: call.phase, room: call.room,
         huddle: !!call.huddle, noMedia: !!call.noMedia,
@@ -491,12 +515,21 @@
       diag.hints.push('No microphone device was listed. Check the mic is ' +
         'plugged in and allowed, or join with no media.');
     }
-    if (diag.iceServers.types.indexOf('turn') < 0 &&
+    var turnInfo = diag.iceServers.turn;
+    if (turnInfo && turnInfo.on) {
+      diag.hints.push('TURN is on at ' + turnInfo.host + ':' +
+        turnInfo.port + (turnInfo.scope === 'public'
+          ? ' (public, outside users can reach it if 3478 udp/tcp ' +
+            'and 49152-49451 udp are open).'
+          : ' (this network only). Calls here get a relay. For ' +
+            'people outside this network, set TURN_PUBLIC_IP on ' +
+            'the server and open 3478 udp/tcp plus 49152-49451 udp.'));
+    } else if (diag.iceServers.types.indexOf('turn') < 0 &&
         diag.iceServers.types.indexOf('turns') < 0) {
-      diag.hints.push('No Hacko TURN server is configured. Set ' +
-        'TURN_PUBLIC_IP on the server and open 3478 udp/tcp plus ' +
-        '49152-49451 udp. Some networks (strict NAT) will ring but ' +
-        'never connect media.');
+      diag.hints.push('No TURN server is running. Hacko starts one ' +
+        'by itself, so check the server log for the Hacko TURN ' +
+        'line and restart Hacko. Some networks (strict NAT) will ' +
+        'ring but never connect media without TURN.');
     }
     if (diag.signaling.eventsState !== 'open') {
       diag.hints.push('Live events (SSE) are "' + diag.signaling.eventsState +
@@ -543,6 +576,12 @@
     lines.push('ICE servers: ' + d.iceServers.count + ' (' +
       (d.iceServers.types.join(', ') || 'none') + ') from ' +
       d.iceServers.source + ' (credentials not shown)');
+    var turnLine = d.iceServers.turn;
+    lines.push('TURN: ' + (turnLine && turnLine.on
+      ? 'on at ' + turnLine.host + ':' + turnLine.port + ' (' +
+        (turnLine.scope === 'public' ? 'public' : 'this network only') +
+        ')'
+      : 'off'));
     if (d.call && d.call.active) {
       lines.push('Call: ' + d.call.mode + ' ' + d.call.phase +
         ' room ' + d.call.room + (d.call.huddle ? ' (huddle)' : '') +
@@ -561,6 +600,9 @@
           ', ICE ' + p.iceConnectionState +
           ', signaling ' + p.signalingState +
           ', data channel ' + p.dataChannelState +
+          (p.pairType ? ', path ' + p.pairType : '') +
+          (p.iceError ? ', ICE error ' + p.iceError.code + ' ' +
+            p.iceError.text + ' (' + p.iceError.url + ')' : '') +
           ', remote tracks ' + (p.remoteTracks.length
             ? p.remoteTracks.map(function (t) { return t.kind; }).join(', ')
             : 'none'));
@@ -680,24 +722,67 @@
     });
     return ok ? list : null;
   }
-  function iceServers() {
-    if (iceConfigPromise) return iceConfigPromise;
-    iceConfigPromise = (async function () {
+  // TURN credentials expire (username is "expiry:userid"), so the
+  // config is cached only while it is fresh. A tab left open, or a
+  // long call, must never keep using dead credentials.
+  function iceExpiryOf(servers) {
+    var expiry = 0;
+    (servers || []).forEach(function (entry) {
+      var m = /^(\d+):/.exec(String((entry && entry.username) || ''));
+      if (m) expiry = Math.max(expiry, Number(m[1]) * 1000);
+    });
+    return expiry;
+  }
+  function iceServers(force) {
+    var now = Date.now();
+    if (!force && iceConfigPromise &&
+        now - iceConfigAt < 10 * 60 * 1000 &&
+        (!iceConfigExpiry || iceConfigExpiry - now > 5 * 60 * 1000)) {
+      return iceConfigPromise;
+    }
+    var promise = (async function () {
       try {
         var opts = {};
         var AC = typeof window !== 'undefined' && window.AbortController;
         if (AC) {
           var ctrl = new AC();
           opts.signal = ctrl.signal;
-          setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 2500);
+          setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 5000);
         }
         var data = await api('/api/call/config', opts);
         var fromServer = validIceServers(data && data.iceServers);
-        if (fromServer) return fromServer;
+        if (fromServer && fromServer.length) {
+          iceConfigAt = Date.now();
+          iceConfigExpiry = iceExpiryOf(fromServer);
+          return fromServer;
+        }
       } catch (e) { /* No config endpoint. Host candidates only. */ }
+      // Never cache an empty or failed result: the next call retries.
+      if (iceConfigPromise === promise) iceConfigPromise = null;
       return [];
     })();
-    return iceConfigPromise;
+    iceConfigPromise = promise;
+    return promise;
+  }
+  // During a call, refresh TURN credentials before they expire and
+  // hand the fresh servers to every live peer. setConfiguration
+  // alone does not move an existing allocation, so if the old
+  // credentials already expired, restart ICE with the new ones.
+  async function refreshIceForCall() {
+    if (!call) return;
+    var now = Date.now();
+    if (iceConfigExpiry && iceConfigExpiry - now > 10 * 60 * 1000) return;
+    var expired = !!(iceConfigExpiry && iceConfigExpiry <= now);
+    var servers = await iceServers(true);
+    if (!call || !servers.length) return;
+    call.peers.forEach(function (rec) {
+      if (!rec.pc || !rec.pc.setConfiguration) return;
+      try { rec.pc.setConfiguration({ iceServers: servers }); } catch (e) {}
+      if (expired && (rec.initiator || rec.established)) {
+        rec.wantIceRestart = true;
+        negotiate(rec);
+      }
+    });
   }
 
   // ---- Signaling -------------------------------------------------------
@@ -711,12 +796,26 @@
     if (callId) payload.callId = callId;
     if (toId) body.toUserId = toId;
     body.data = payload;
-    var result;
-    try {
-      result = api('/api/call/signal', { method: 'POST', body: body });
-    } catch (err) {
-      result = Promise.reject(err);
-    }
+    // Offer, answer, ring and join must land or the call hangs with
+    // no error. Retry those a few times. ICE candidates are many
+    // and each one is replaceable, so they are sent once.
+    var mustLand = kind === 'offer' || kind === 'answer' ||
+      kind === 'ring' || kind === 'accept' || kind === 'join';
+    var result = (async function () {
+      var lastErr = null;
+      for (var attempt = 0; attempt < (mustLand ? 4 : 1); attempt++) {
+        if (attempt) {
+          await new Promise(function (r) {
+            setTimeout(r, 400 * attempt);
+          });
+        }
+        try {
+          return await api('/api/call/signal',
+            { method: 'POST', body: body });
+        } catch (err) { lastErr = err; }
+      }
+      throw lastErr;
+    })();
     return Promise.resolve(result)
       .then(function () {
         signalingInfo.lastKind = kind;
@@ -1318,8 +1417,17 @@
   function negotiate(rec) {
     var pc = rec && rec.pc;
     if (!call || !pc) return Promise.resolve(false);
-    if (rec.makingOffer && rec.negotiatePromise) return rec.negotiatePromise;
-    if (pc.signalingState !== 'stable') return Promise.resolve(false);
+    if (rec.makingOffer && rec.negotiatePromise) {
+      rec.negotiationPending = true;
+      return rec.negotiatePromise;
+    }
+    if (pc.signalingState !== 'stable') {
+      // Do not drop the request (camera or screen added before the
+      // answer lands). Run it when signaling is stable again.
+      rec.negotiationPending = true;
+      return Promise.resolve(false);
+    }
+    rec.negotiationPending = false;
     rec.makingOffer = true;
     rec.negotiatePromise = (async function () {
       try {
@@ -1459,9 +1567,24 @@
               pc.iceConnectionState === 'completed') onPeerState(rec);
         };
         pc.onsignalingstatechange = function () {
+          if (pc.signalingState === 'stable') {
+            rec.ignoreOffer = false;
+            if (rec.negotiationPending) {
+              rec.negotiationPending = false;
+              negotiate(rec);
+            }
+          }
           if (!diagEl.classList.contains('hidden')) {
             showCallDiagnostics().catch(function () {});
           }
+        };
+        pc.onicecandidateerror = function (e) {
+          // TURN refused or unreachable shows up here (401, blocked
+          // ports). Keep the last one for Call check.
+          rec.iceError = {
+            url: (e && e.url) || '', code: (e && e.errorCode) || 0,
+            text: (e && e.errorText) || ''
+          };
         };
         addLocalTracks(rec);
         if (call.sharing) signal(id, 'screen-start', {}, { quiet: true });
@@ -1484,8 +1607,9 @@
     })();
     return rec;
   }
-  function retryPeer(rec) {
+  function retryPeer(rec, automatic) {
     if (!call || !rec.pc || call.peers.get(rec.id) !== rec) return;
+    if (!automatic) rec.iceRestarts = 0;
     rec.state = 'connecting';
     rec.wantIceRestart = true;
     setStatus('Connecting...');
@@ -1531,9 +1655,9 @@
         if (rec.pc.connectionState === 'connected') return;
         // Still down after a grace period: restart ICE once, then
         // show Failed with a Retry button instead of dropping silently.
-        if (rec.iceRestarts < 1) {
+        if (rec.iceRestarts < 3) {
           rec.iceRestarts += 1;
-          retryPeer(rec);
+          retryPeer(rec, true);
           rec.dropTimer = setTimeout(function () {
             if (call && rec.pc && rec.pc.connectionState !== 'connected' &&
                 rec.state !== 'connected') markFailed(rec);
@@ -1544,8 +1668,8 @@
       }, 5000);
     } else if (stateName === 'failed' || iceState === 'failed') {
       clearTimeout(rec.dropTimer);
-      if (rec.iceRestarts < 1) {
-        // One automatic ICE restart before asking the user.
+      if (rec.iceRestarts < 3) {
+        // Automatic ICE restarts before asking the user.
         rec.iceRestarts += 1;
         setStatus('Reconnecting...');
         rec.wantIceRestart = true;
@@ -1650,6 +1774,9 @@
     if (els.grid) els.grid.appendChild(call.localTile.tile);
     updateBanner();
     call.timer = setInterval(renderStatus, 1000);
+    call.iceTimer = setInterval(function () {
+      refreshIceForCall().catch(function () {});
+    }, 60000);
     call.speakingTimer = setInterval(pollSpeaking, 150);
     renderChrome();
     refreshLocalTile();
@@ -1665,6 +1792,7 @@
     var old = call;
     call = null;
     clearInterval(old.timer);
+    clearInterval(old.iceTimer);
     clearInterval(old.speakingTimer);
     dropAnalyser(old.localAnalyser);
     clearTimeout(old.ringTimer);
@@ -2178,6 +2306,11 @@
             sdp: existing.pc.localDescription.sdp, video: call.cameraOn,
             huddle: !!call.huddle
           }, mediaPayload()), { quiet: true });
+        } else if (existing.pc && existing.state !== 'connected' &&
+            (existing.initiator || existing.established)) {
+          // Their side is down and asking us to offer again (Retry).
+          existing.wantIceRestart = true;
+          negotiate(existing);
         }
         return;
       }
@@ -2222,7 +2355,8 @@
       var peer = call.peers.get(fromId);
       if (!peer) return;
       await peer.ready;
-      if (!call || !peer.pc || peer.ignoreOffer) return;
+      if (!call || !peer.pc) return;
+      peer.ignoreOffer = false;
       try {
         await peer.pc.setRemoteDescription(
           payload.sdp && payload.type
@@ -2230,6 +2364,10 @@
             : (payload.description || payload));
         peer.established = true;
         await flushIce(peer);
+        if (peer.negotiationPending) {
+          peer.negotiationPending = false;
+          negotiate(peer);
+        }
         if (peer.wantDataChannel && !peer.dataChannel) {
           ensureDataChannel(peer);
         }
@@ -2254,6 +2392,8 @@
       }
       await icePeer.ready;
       if (!call || !icePeer.pc) return;
+      // Candidates for an offer we ignored in glare do not apply.
+      if (icePeer.ignoreOffer && candidate) return;
       if (icePeer.pc.remoteDescription) {
         try { await icePeer.pc.addIceCandidate(candidate); } catch (e) {}
       } else if (icePeer.pendingIce.length < 50) {

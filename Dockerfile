@@ -17,7 +17,9 @@ RUN useradd -m hacko && chown -R hacko:hacko /app
 COPY --from=build /app/hacko-turn ./hacko-turn
 USER hacko
 ENV HACKO_TURN_PORT=3478 HACKO_TURN_RELAY_MIN=49152 HACKO_TURN_RELAY_MAX=49451
-EXPOSE 3478/udp 3478/tcp
+# Relay range 49152-49451/udp must be published too, EXPOSE is
+# only a note, the compose file or run command opens the ports.
+EXPOSE 3478/udp 3478/tcp 49152-49451/udp
 CMD ["./hacko-turn"]
 
 FROM debian:bookworm-slim AS hacko
@@ -30,5 +32,6 @@ COPY --from=build /app/hacko-turn ./hacko-turn
 COPY public ./public
 USER hacko
 ENV PORT=3000 DATA_FILE=/app/data/hacko.db UPLOAD_DIR=/app/data/uploads
-EXPOSE 3000 3478/udp 3478/tcp
+# Relay range 49152-49451/udp must be published too for calls.
+EXPOSE 3000 3478/udp 3478/tcp 49152-49451/udp
 CMD ["./hacko-server"]

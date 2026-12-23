@@ -1,16 +1,23 @@
 [Unit]
 Description=Hacko
-After=network.target
+After=network.target network-online.target mariadb.service mysql.service
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=hacko
 WorkingDirectory=/opt/hacko
+# Caddy is the public door, Hacko listens on localhost only.
+# Environment= lines in this unit override /opt/hacko/hacko.env
+# for the same name, so HOST, PORT, DATA_FILE, UPLOAD_DIR and
+# COOKIE_SECURE must be changed here, not in hacko.env.
+Environment=HOST=127.0.0.1
 Environment=PORT=3000
 Environment=DATA_FILE=/opt/hacko/data/hacko.db
 EnvironmentFile=-/opt/hacko/hacko.env
-# Calls TURN: put TURN_PUBLIC_IP=YOUR_PUBLIC_IP in hacko.env and
-# Hacko auto starts /opt/hacko/hacko-turn. Open 3478 udp/tcp and
+# Calls TURN is on by default: Hacko auto starts /opt/hacko/hacko-turn
+# on this machine LAN address. For outside users put
+# TURN_PUBLIC_IP=YOUR_PUBLIC_IP in hacko.env and open 3478 udp/tcp and
 # 49152-49451 udp. See SERVER.md, Calls and TURN.
 Environment=UPLOAD_DIR=/opt/hacko/data/uploads
 Environment=COOKIE_SECURE=1

@@ -1370,10 +1370,12 @@ async function main() {
       toUserId: bobId, kind: 'explode', data: {} });
     check('bad call kind rejected', badCall.status === 400);
     const callConfig = await alice.call('GET', '/api/call/config');
-    check('call config empty with no TURN set, no outside STUN',
+    check('call config has own TURN on by default, no outside STUN',
       callConfig.status === 200 &&
       Array.isArray(callConfig.data.iceServers) &&
-      callConfig.data.iceServers.length === 0);
+      callConfig.data.iceServers.length === 2 &&
+      callConfig.data.turn && callConfig.data.turn.on === true &&
+      !JSON.stringify(callConfig.data).includes('google'));
     for (const kind of ['accept', 'decline', 'join', 'leave', 'end',
                         'screen-start', 'screen-stop', 'offer', 'answer',
                         'ice', 'hangup']) {

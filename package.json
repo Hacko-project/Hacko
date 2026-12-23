@@ -6,7 +6,7 @@
   "name": "hacko",
   "scripts": {
     "build": "make",
-    "build:direct": "g++ -O2 -std=c++17 -pthread -Wall -Wextra -o hacko-server hacko-server.cpp",
+    "build:direct": "g++ -O2 -std=c++17 -pthread -Wall -Wextra -o hacko-server hacko-server.cpp -lcrypto -lssl -lz -lsqlite3",
     "start": "./hacko-server",
     "start:node": "node server.js",
     "test": "node test-cpp.js",
@@ -15,6 +15,8 @@
     "test:sso-proxy": "node test-sso-proxy.js",
     "test:call": "node test-call.js",
     "test:turn": "node test-turn.js",
+    "test:turn-node": "node test-turn-node.js",
+    "test:call-relay": "node test-call-relay.js",
     "test:mysql": "node test-mysql.js",
     "test:mysql-node": "node test-mysql-node.js",
     "test:sql": "node test-sql.js",

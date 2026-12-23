@@ -8,3 +8,10 @@ data.json.tmp.*
 hacko-turn
 .hacko-turn-secret
 .env
+hacko.env
+*.db
+*.db.key
+*.key
+data/
+tunnel.log
+cloudflared

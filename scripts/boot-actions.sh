@@ -8,23 +8,28 @@ mkdir -p data/uploads
 # Empty key from a workflow secret that is not set must not kill the server.
 if [ -z "${HACKO_ENCRYPTION_KEY:-}" ]; then unset HACKO_ENCRYPTION_KEY; fi
 
-# TURN for calls. Honest limit: a GitHub Actions runner has no inbound
-# UDP and the tunnel below only carries HTTP, so TURN cannot run here
-# for outside users. It must run on a real server or VPS with a public
-# IP and open UDP ports. If you have one, set TURN_PUBLIC_IP to its
-# address and HACKO_TURN_SECRET to the same secret that server uses.
-# Hacko then gives signed in users its own STUN and TURN config.
-export HACKO_TURN_AUTOSTART=0
+# TURN for calls. Hacko starts its own TURN server by itself, no
+# setup needed. Honest limit: a GitHub Actions runner has no inbound
+# UDP and the tunnel below only carries HTTP, so that TURN is local
+# to the runner and cannot relay for outside users. Calls from strict
+# networks may ring and never connect media here. For outside users
+# TURN must run on a real server or VPS with a public IP and open UDP
+# ports. If you have one, set TURN_PUBLIC_IP to its address and
+# HACKO_TURN_SECRET to the same secret that server uses, and call
+# config will point at that outside TURN instead.
 if [ -n "${TURN_PUBLIC_IP:-}" ] && [ -n "${HACKO_TURN_SECRET:-}" ]; then
+  export HACKO_TURN_AUTOSTART=0
   export HACKO_TURN_EXTERNAL_IP="$TURN_PUBLIC_IP"
   echo "Call config will include Hacko TURN at turn:$TURN_PUBLIC_IP:${HACKO_TURN_PORT:-3478}"
   echo "That must be a real server with 3478 udp/tcp and 49152-49451 udp open."
 elif [ -n "${TURN_PUBLIC_IP:-}" ]; then
-  echo "TURN_PUBLIC_IP is set but HACKO_TURN_SECRET is not, so TURN is off."
-  echo "Set the same secret as the outside hacko-turn server."
+  echo "TURN_PUBLIC_IP is set but HACKO_TURN_SECRET is not, so the outside TURN cannot be used."
+  echo "Hacko will start its own TURN local to this runner instead. It cannot relay for outside users."
+  unset TURN_PUBLIC_IP
+  unset HACKO_TURN_EXTERNAL_IP
 else
-  echo "No TURN_PUBLIC_IP set, so call config will not include TURN."
-  echo "Calls that need TURN will not connect from strict networks."
+  echo "Hacko will start its own TURN server local to this runner."
+  echo "Actions has no inbound UDP, so it cannot relay for outside users. Strict network calls may not connect here."
 fi
 
 PORT=3000 DATA_FILE="$PWD/data/hacko.db" UPLOAD_DIR="$PWD/data/uploads" ./hacko-server &

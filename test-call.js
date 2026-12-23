@@ -468,8 +468,10 @@ async function main() {
     // ICE config shape RTCPeerConnection expects.
     const config = await alice.client.call('GET', '/api/call/config');
     const ice = config.data.iceServers;
-    check('call config empty with no TURN set, no outside STUN',
-      config.status === 200 && Array.isArray(ice) && ice.length === 0);
+    check('call config has own TURN on by default, no outside STUN',
+      config.status === 200 && Array.isArray(ice) && ice.length === 2 &&
+      config.data.turn && config.data.turn.on === true &&
+      !JSON.stringify(config.data).includes('google'));
 
     const sseA = sseCollect(base, alice.client);
     const sseB = sseCollect(base, bob.client);

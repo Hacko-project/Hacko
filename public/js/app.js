@@ -17,7 +17,7 @@
     var id = state.me && state.me.id;
     return id ? 'hacko-theme-' + id : 'hacko-theme';
   }
-  H.applyTheme = function (theme, save) {
+  H.applyTheme = function (theme, save, sync) {
     if (!H.themeValid(theme)) theme = 'light';
     document.documentElement.dataset.theme = theme;
     if (save !== false) {
@@ -25,6 +25,19 @@
         localStorage.setItem(themeKey(), theme);
         localStorage.setItem('hacko-theme', theme);
       } catch (e) {}
+      // Cookie copy for the server-rendered SSO page, which cannot
+      // read localStorage.
+      try {
+        document.cookie = 'hacko_theme=' + theme +
+          '; Path=/; SameSite=Lax; Max-Age=31536000';
+      } catch (e) {}
+      // Save on the account so the theme follows the user to other
+      // devices. localStorage above is just the instant cache.
+      if (sync !== false && state.me && H.api) {
+        state.me.theme = theme;
+        H.api('/api/profile', { method: 'PATCH', body: { theme: theme } })
+          .catch(function () {});
+      }
     }
     var l = $('theme-light'), d = $('theme-dark'), b = $('theme-btn');
     if (l) l.classList.toggle('active', theme === 'light');
@@ -38,6 +51,12 @@
     if (sel) sel.value = theme;
   };
   H.initAccountTheme = function () {
+    // The account copy wins, so a theme picked on another device
+    // applies here on login. Refresh the local cache from it.
+    if (state.me && H.themeValid(state.me.theme)) {
+      H.applyTheme(state.me.theme, true, false);
+      return;
+    }
     try {
       var t = localStorage.getItem(themeKey());
       if (t && H.themeValid(t)) H.applyTheme(t, false);
@@ -97,6 +116,9 @@
       return;
     }
     if (!appWired) { appWired = true; initApp(); }
+    // Every login, not just the first: the saved account theme
+    // applies even after an account switch.
+    H.initAccountTheme();
     $('auth').classList.add('hidden');
     $('app').classList.remove('hidden');
     H.renderProfile();

@@ -75,12 +75,19 @@ HTTPS in public. Calls need HTTPS too, browsers block camera and
 microphone on plain HTTP except localhost.
 
 Node version also works: `node server.js`. Same idea, SQLite and
-encryption included. C++ is the main one.
+encryption included. C++ is the main one. Node with SQLite needs
+Node 22.5 or newer. The Windows MySQL setup needs Node 18 or
+newer. Default database file is `hacko.db` for the C++ server
+and `data.db` for Node, set `DATA_FILE` to the same file when
+switching between them.
 
-Calls TURN is built in, no outside STUN or TURN service. On a VPS
-set `TURN_PUBLIC_IP=YOUR_PUBLIC_IP`, open 3478 udp/tcp and
-49152-49451 udp, and Hacko starts its own `hacko-turn`. See
-SERVER.md, Calls and TURN.
+Calls TURN is built in and on by default, no outside STUN or TURN
+service and no setup. Hacko starts its own TURN server and uses this
+machine LAN address, so calls on this computer and this network get
+a relay. The Node server runs the pure Node TURN in `turn-server.js`,
+so Windows works with no C++ binary. For people outside this network,
+on a VPS set `TURN_PUBLIC_IP=YOUR_PUBLIC_IP` and open 3478 udp/tcp
+and 49152-49451 udp. See SERVER.md, Calls and TURN.
 
 ## Test
 
@@ -114,12 +121,13 @@ On Windows, `scripts\setup-windows-mysql.bat` does the whole setup
 and opens http://localhost:3000 plus the SQL viewer. Docker and
 phpMyAdmin setup is in SERVER.md.
 
-To see the databases, log in as admin and open
+To see the databases, log in as the owner and open
 http://localhost:3000/sql. It lists databases and tables with row
 counts and shows the first 50 rows of a table as stored, so
 encrypted fields look like random text. Password hashes, salts,
 token hashes and other credential values are hidden. Read only,
-admins only.
+owner only. Sign up first, the first account is the owner, then
+turn on invite only in Settings before anyone else can reach it.
 
 Lost password support: in Settings, Admin, People, Reset password
 makes a one time code and link for that person. It lasts one hour,

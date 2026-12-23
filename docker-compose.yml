@@ -6,9 +6,9 @@ services:
     container_name: hacko
     restart: unless-stopped
     ports:
-      - "3000:3000"
-      # Hacko TURN, used when TURN_PUBLIC_IP is set. Open the same
-      # ports in the host firewall.
+      - "127.0.0.1:3000:3000"
+      # Hacko TURN, on by default. Open the same ports in the host
+      # firewall for outside users.
       - "3478:3478/udp"
       - "3478:3478/tcp"
       - "49152-49451:49152-49451/udp"
@@ -16,9 +16,17 @@ services:
       PORT: 3000
       DATA_FILE: /app/data/hacko.db
       UPLOAD_DIR: /app/data/uploads
-      # HACKO_ENCRYPTION_KEY: set a 64 hex char key, see SERVER.md
-      # Calls TURN, easiest setup: TURN_PUBLIC_IP=YOUR_PUBLIC_IP
-      # docker compose up -d. Hacko starts its own hacko-turn.
+      # Required, set in .env next to this file. Make one with
+      # openssl rand -hex 32, same key every restart. If Hacko
+      # already ran, reuse the existing hacko.db.key value.
+      HACKO_ENCRYPTION_KEY: ${HACKO_ENCRYPTION_KEY:?set HACKO_ENCRYPTION_KEY in .env, see SERVER.md}
+      HACKO_INVITE_ONLY: ${HACKO_INVITE_ONLY:-}
+      HACKO_PUBLIC_URL: ${HACKO_PUBLIC_URL:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-}
+      # Calls TURN is on by default, Hacko starts its own TURN.
+      # TURN_PUBLIC_IP is required in Docker for calls, set it in
+      # .env to the host LAN or public IP. Never the container
+      # IP, callers cannot reach a container address.
       TURN_PUBLIC_IP: ${TURN_PUBLIC_IP:-}
       HACKO_TURN_URL: ${HACKO_TURN_URL:-}
       HACKO_TURN_SECRET: ${HACKO_TURN_SECRET:-}
@@ -31,6 +39,9 @@ services:
   #   HACKO_TURN_URL=turn:your-domain:3478 \
   #   docker compose --profile turn up -d
   # Host networking so relay UDP ports are real host ports. Linux only.
+  # Set HACKO_TURN_AUTOSTART=0 on the hacko service (in .env or
+  # the command) or both TURN servers fight for port 3478:
+  #   HACKO_TURN_AUTOSTART=0 docker compose --profile turn up -d
   # Open 3478 udp/tcp and 49152-49451 udp in the firewall.
   turn:
     profiles: ["turn"]
@@ -85,7 +96,7 @@ services:
       mysql:
         condition: service_healthy
     ports:
-      - "${HACKO_PORT:-3000}:3000"
+      - "127.0.0.1:${HACKO_PORT:-3000}:3000"
       - "3478:3478/udp"
       - "3478:3478/tcp"
       - "49152-49451:49152-49451/udp"
@@ -100,6 +111,9 @@ services:
       HACKO_MYSQL_PASSWORD: ${HACKO_MYSQL_PASSWORD:?set HACKO_MYSQL_PASSWORD}
       HACKO_MYSQL_DATABASE: ${HACKO_MYSQL_DATABASE:-hacko}
       HACKO_ENCRYPTION_KEY: ${HACKO_ENCRYPTION_KEY:?set HACKO_ENCRYPTION_KEY, see SERVER.md}
+      HACKO_INVITE_ONLY: ${HACKO_INVITE_ONLY:-}
+      HACKO_PUBLIC_URL: ${HACKO_PUBLIC_URL:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-}
       TURN_PUBLIC_IP: ${TURN_PUBLIC_IP:-}
       HACKO_TURN_URL: ${HACKO_TURN_URL:-}
       HACKO_TURN_SECRET: ${HACKO_TURN_SECRET:-}

@@ -1,26 +1,126 @@
 # Run Hacko by hand
 
-On a Linux server:
+On a Linux server (VPS). This sets up SQLite, which is the default
+and needs no database server. MySQL is further down.
+
+Install the packages, build Hacko, and copy both binaries and the
+web files into place:
 
 ```
-sudo apt install g++ make libssl-dev libsqlite3-0
-sudo useradd -m hacko
-sudo mkdir -p /opt/hacko/data/uploads
+sudo apt update && sudo apt install -y git curl g++ make libssl-dev libsqlite3-0 zlib1g-dev caddy
+id hacko || sudo useradd -m hacko
+sudo mkdir -p /opt/hacko/data/uploads /opt/hacko/public
 git clone https://github.com/Hacko-project/Hacko.git /tmp/hacko
 cd /tmp/hacko
 make
-sudo cp hacko-server /opt/hacko/
-sudo cp -r public /opt/hacko/
+sudo cp hacko-server hacko-turn /opt/hacko/
+sudo cp -r public/. /opt/hacko/public/
 sudo cp hacko.service /etc/systemd/system/
+```
+
+Before the first start, make the env file. Copy the template and
+fill in every value:
+
+```
+sudo cp hacko.env.example /opt/hacko/hacko.env
+openssl rand -hex 32
+sudo nano /opt/hacko/hacko.env
+sudo chmod 600 /opt/hacko/hacko.env
 sudo chown -R hacko:hacko /opt/hacko
+```
+
+Set these in `/opt/hacko/hacko.env` before Hacko ever runs:
+
+- `HACKO_ENCRYPTION_KEY` to the `openssl rand -hex 32` output.
+- `TURN_PUBLIC_IP` to the server public IPv4 address, for calls.
+- `HACKO_PUBLIC_URL` to `https://your-domain`, no path.
+- `HACKO_INVITE_ONLY=1`, so strangers cannot sign up.
+
+If Hacko has already started once on this database, do not make a
+new key. Reuse the value in the existing `hacko.db.key` file next
+to the database as `HACKO_ENCRYPTION_KEY`, or leave the key file
+where it is. A new key makes the existing encrypted data
+unreadable.
+
+Now start Hacko and check it answers on localhost only. Caddy is
+the public door, Hacko itself listens on 127.0.0.1:
+
+```
 sudo systemctl daemon-reload
 sudo systemctl enable --now hacko
 curl http://127.0.0.1:3000
+sudo journalctl -u hacko -n 50 --no-pager
 ```
+
+Sign up first, right away, before DNS and Caddy make it public.
+The first account is the owner. From your own computer, tunnel in
+over SSH and open http://localhost:3000 in your browser:
+
+```
+ssh -L 3000:127.0.0.1:3000 you@your-server
+```
+
+Create your account there. Invite only is already on from the env
+file, so after your account, new people need an invite link from
+Settings, Admin, Invite links.
+
+Then open the firewall. If the server is on a cloud host, open the
+same ports in the cloud security group too, or the rules below do
+nothing:
+
+```
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw allow 3478/udp
+sudo ufw allow 3478/tcp
+sudo ufw allow 49152:49451/udp
+sudo ufw deny 3000/tcp
+sudo ufw deny 3306/tcp
+sudo ufw enable
+sudo ufw status
+```
+
+Port 3000 stays closed to the internet, Caddy reaches it on
+localhost. Port 3306 stays closed too, MySQL is localhost only.
+
+Last, point your domain DNS at the server, put the domain in the
+Caddyfile, and start Caddy:
+
+```
+cd /tmp/hacko
+nano Caddyfile
+sudo cp Caddyfile /etc/caddy/Caddyfile
+sudo systemctl enable --now caddy
+```
+
+Caddy gets the HTTPS certificate on its own once DNS points at
+the server. After Caddy is running, later Caddyfile changes only
+need `sudo systemctl reload caddy`. Do not reload before the
+first start.
 
 Data is a SQLite file at `/opt/hacko/data/hacko.db` by default, or
 in MySQL/MariaDB if you turn that on below. Uploads are in
 `/opt/hacko/data/uploads` either way.
+
+Note on env vars: `Environment=` lines inside `hacko.service`
+override the same name in `/opt/hacko/hacko.env`. The unit sets
+`HOST`, `PORT`, `DATA_FILE`, `UPLOAD_DIR` and `COOKIE_SECURE`, so
+changing those in `hacko.env` does nothing. Change them in the
+unit, then `sudo systemctl daemon-reload` and restart Hacko.
+Everything else goes in `hacko.env`.
+
+Default database filename differs by server: the C++ server uses
+`hacko.db`, the Node server uses `data.db`. When switching
+between them, set `DATA_FILE` to the same file on both, for
+example `DATA_FILE=/opt/hacko/data/hacko.db`, or each one opens
+its own empty database. The key file follows the database name
+(`hacko.db.key` or `data.db.key`), which is another reason to set
+`HACKO_ENCRYPTION_KEY` in the env file instead.
+
+Node versions: the Node server with SQLite, and the
+SQLite to MySQL migration script, need Node 22.5 or newer. The
+Windows MySQL path below only needs Node 18 or newer, because it
+does not use the built in SQLite.
 
 ## Encryption key
 
@@ -32,21 +132,30 @@ hex characters or base64 for 32 bytes. Make one with:
 openssl rand -hex 32
 ```
 
-Put it in `/opt/hacko/hacko.env`:
+Put it in `/opt/hacko/hacko.env` before the first start, with
+`TURN_PUBLIC_IP`, `HACKO_PUBLIC_URL` and `HACKO_INVITE_ONLY=1`
+(see `hacko.env.example` in the repo):
 
 ```
 HACKO_ENCRYPTION_KEY=paste-the-key-here
+TURN_PUBLIC_IP=YOUR_PUBLIC_IP
+HACKO_PUBLIC_URL=https://your-domain
+HACKO_INVITE_ONLY=1
 ```
 
-Then `sudo chmod 600 /opt/hacko/hacko.env` and restart Hacko.
+Then `sudo chmod 600 /opt/hacko/hacko.env`. If Hacko already
+started once, reuse the existing `hacko.db.key` value. Never
+generate a new key for a database that already has data.
 
 If the env var is missing, Hacko makes a key file next to the
 database (`hacko.db.key`, mode 600) and warns in the log. That works,
 but keep a copy somewhere safe. No key means no data. If the key is
 wrong, Hacko refuses to start and leaves the database alone.
 
-Back up the database and the key together. Admin backup download in
-the app gives you the database file only, not the key.
+Back up the database and the key together. The backup download
+in the app gives you the database file only, not the key, and
+only for SQLite. On MySQL it returns 501, use mysqldump instead
+(see Backups below).
 
 The key you set is a master key. It only wraps a random data key that
 encrypts the fields. The wrapped data key and a key version sit in
@@ -77,15 +186,20 @@ and reads a `.env` file next to `server.js` if there is one.
 
 Install Node 18 or newer and MySQL Server (or MariaDB), make sure
 the MySQL service is running, then run
-`scripts\setup-windows-mysql.bat`. It finds `mysql.exe` by its full
-path under Program Files, asks for the MySQL root password on that
-PC only, creates the `hacko` database and user, writes `.env`,
-clones or updates Hacko if needed, starts the Node server and opens
-http://localhost:3000 and the SQL viewer at http://localhost:3000/sql.
-Log in with the admin account first, then the SQL page shows the
-databases and tables. The root password is not saved. Run the same
-file again to start Hacko later; it keeps the encryption key and
-database password already in `.env`.
+`scripts\setup-windows-mysql.bat`. It checks the Node version,
+refuses to run while Hacko is already on port 3000, finds
+`mysql.exe` by its full path under Program Files, asks for the
+MySQL root password on that PC only, creates the `hacko` database
+and user, writes `.env`, clones or updates Hacko if needed,
+starts the Node server, waits until http://localhost:3000 answers,
+then opens it and the SQL viewer at http://localhost:3000/sql.
+Sign up first, the first account is the owner, then turn on
+invite only in Settings, Admin, Workspace. The SQL viewer is
+owner only. The root password is not saved. Run the same file
+again to start Hacko later; it keeps the encryption key, the
+database password and any other lines already in `.env`, such as
+`TURN_PUBLIC_IP`. Back up `.env` somewhere off the PC. If Windows
+Firewall asks, allow Node through it or calls will not connect.
 
 Hacko talks to MySQL itself, no client library to install. It uses
 prepared statements for every value, and usernames, emails and
@@ -125,7 +239,7 @@ counts and shows columns plus the first 50 rows of a table, values
 as stored, so encrypted columns look like random text. Password
 hashes, salts, token hashes and other credential values are
 replaced with [hidden], so they cannot be read out through it. It
-is read only and admins only, with no SQL input box. It works on
+is read only and owner only, with no SQL input box. It works on
 MySQL and SQLite, on both servers.
 
 To look at the database in a browser with phpMyAdmin instead:
@@ -140,7 +254,18 @@ internet. Encrypted columns look like random text, that is normal.
 
 ### By hand
 
-Install MariaDB or MySQL 8, then make the database and user:
+Install MariaDB and make sure it is running, then make the
+database and user:
+
+```
+sudo apt update && sudo apt install -y mariadb-server
+sudo systemctl enable --now mariadb
+sudo systemctl status mariadb
+```
+
+MySQL 8 works too, the service is called `mysql` there instead of
+`mariadb`. Keep it bound to localhost and keep port 3306 closed
+in the firewall and any cloud security group.
 
 ```
 sudo mariadb
@@ -162,15 +287,18 @@ HACKO_MYSQL_DATABASE=hacko
 HACKO_ENCRYPTION_KEY=paste-the-key-here
 ```
 
-Restart Hacko. It creates the tables itself on first start. The
-schema is also in `scripts/mysql-schema.sql` if you want to look.
+Restart Hacko with `sudo systemctl restart hacko` and check
+`sudo journalctl -u hacko -n 50 --no-pager`. It creates the
+tables itself on first start. The schema is also in
+`scripts/mysql-schema.sql` if you want to look.
 
 The database connection is not TLS yet. Keep MySQL on localhost or
 a private network, do not open port 3306 to the internet.
 
 ### Moving from SQLite to MySQL
 
-Stop Hacko first, then:
+The migration script needs Node 22.5 or newer. Stop Hacko
+first, then:
 
 ```
 node scripts/migrate-sqlite-to-mysql.js /opt/hacko/data/hacko.db > hacko-mysql.sql
@@ -180,14 +308,37 @@ mysql -h 127.0.0.1 -u hacko -p hacko < hacko-mysql.sql
 Keep the same `HACKO_ENCRYPTION_KEY`, or keep the `hacko.db.key`
 file where it is. Then set `HACKO_DB=mysql` and start Hacko.
 
-### MySQL backup
+## Backups
 
-The admin backup download only works for SQLite. For MySQL use
-mysqldump, and back up the encryption key with it:
+A backup is the database, the encryption key (or `hacko.env`),
+and the uploads folder. One without the others is not a restore.
+
+SQLite: the backup download in the app gives the database file
+only. For a full copy, stop Hacko first so the WAL is folded in,
+or copy `hacko.db`, `hacko.db-wal` and `hacko.db-shm` together
+if the WAL files exist. Copying only `hacko.db` while Hacko is
+running can miss the newest messages sitting in the WAL.
+
+```
+sudo systemctl stop hacko
+sudo cp -a /opt/hacko/data /opt/hacko/hacko.env /path/to/backup/
+sudo systemctl start hacko
+```
+
+MySQL: the backup download in the app returns 501 on MySQL. Use
+mysqldump, and back up `hacko.env` and the uploads folder with it:
 
 ```
 mysqldump -h 127.0.0.1 -u hacko -p hacko > hacko-backup.sql
+sudo cp -a /opt/hacko/data/uploads /opt/hacko/hacko.env /path/to/backup/
 ```
+
+Run backups on a schedule, not by hand when you remember. A daily
+cron job or systemd timer that copies the backup off the server
+is enough. Test a restore before you trust it: restore into a
+spare folder or spare database, start Hacko against it on a
+different port, and log in. A backup nobody has restored is a
+guess.
 
 ## Single sign on (SSO)
 
@@ -323,28 +474,51 @@ not set them on a real server.
 
 ## HTTPS
 
-Edit Caddyfile, put your domain in, then:
+Sign up as the owner first (see the install steps at the top),
+then point your domain DNS at the server and open the firewall:
 
 ```
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw allow 3478/udp
+sudo ufw allow 3478/tcp
+sudo ufw allow 49152:49451/udp
+sudo ufw deny 3000/tcp
+sudo ufw deny 3306/tcp
+```
+
+Open the same ports in any cloud security group. Then put your
+domain in the Caddyfile and start Caddy:
+
+```
+cd /tmp/hacko
+nano Caddyfile
 sudo cp Caddyfile /etc/caddy/Caddyfile
-sudo systemctl reload caddy
+sudo systemctl enable --now caddy
 ```
 
-Caddy gets the certificate on its own. Point your domain DNS at the
-server first. Calls, camera, microphone and screen share need HTTPS.
+Caddy gets the certificate on its own once DNS points at the
+server. Only reload after Caddy is already running:
+`sudo systemctl reload caddy`. Calls, camera, microphone and
+screen share need HTTPS. The Caddyfile sets `flush_interval -1`
+so live updates (SSE) are not buffered.
 
 ## Calls and TURN
 
-Calls use WebRTC. Hacko ships its own STUN and TURN server,
-`hacko-turn`. No outside STUN or TURN service is used. Without TURN
-most calls still work, some strict NAT calls will ring and never
-connect media. Group calls are mesh, so they suit small groups, up
-to 8 people.
+Calls use WebRTC. Hacko ships its own STUN and TURN server and
+starts it by itself. No outside STUN or TURN service is used, and no
+setup is needed. With nothing set, Hacko advertises this machine LAN
+address, so calls on this computer and this network get a real relay
+and Call check says TURN is on, this network only. The C++ server
+starts `hacko-turn`. The Node server runs the same relay in pure
+Node (`turn-server.js`), so Windows works with no C++ binary and no
+compiler. Group calls are mesh, so they suit small groups, up to 8
+people.
 
-### Easiest setup, TURN on the same server
+### Outside users, TURN on the same server
 
-On a VPS or any server with a public IPv4 address, set one value in
-`/opt/hacko/hacko.env`:
+For people outside this network, on a VPS or any server with a
+public IPv4 address, set one value in `/opt/hacko/hacko.env`:
 
 ```
 TURN_PUBLIC_IP=YOUR_PUBLIC_IP
@@ -361,8 +535,11 @@ Open these ports in the firewall and in any cloud security group:
 - `49152-49451` UDP, the relay ports. Each allocation takes one.
 
 That is the whole setup. `make` builds both `hacko-server` and
-`hacko-turn`, keep them in the same folder. The Node server does the
-same auto start when `hacko-turn` sits next to `server.js`.
+`hacko-turn`, keep them in the same folder. The Node server uses the
+C++ `hacko-turn` when it sits next to `server.js` and a public
+address is set, and the built in Node TURN everywhere else, so there
+is always a TURN server. `HACKO_TURN_AUTOSTART=0` with no outside
+TURN set turns TURN off.
 
 If the server sits behind NAT, forward the same ports to it and set
 `TURN_PUBLIC_IP` to the outside address. The relay address handed to
@@ -405,12 +582,42 @@ plus `TURN_PUBLIC_IP` in `hacko.env`. `hacko-turn.service` is only
 for the separate server setup. Do not run both on the same machine
 unless `HACKO_TURN_AUTOSTART=0` is set, or they fight for port 3478.
 
+Separate TURN server install, on the TURN machine:
+
+```
+sudo apt update && sudo apt install -y git curl g++ make libssl-dev libsqlite3-0 zlib1g-dev
+id hacko || sudo useradd -m hacko
+sudo mkdir -p /opt/hacko
+git clone https://github.com/Hacko-project/Hacko.git /tmp/hacko
+cd /tmp/hacko
+make hacko-turn
+sudo cp hacko-turn /opt/hacko/
+sudo cp hacko-turn.service /etc/systemd/system/
+openssl rand -hex 32
+sudo nano /opt/hacko/hacko.env
+sudo chmod 600 /opt/hacko/hacko.env
+sudo chown -R hacko:hacko /opt/hacko
+sudo ufw allow 3478/udp
+sudo ufw allow 3478/tcp
+sudo ufw allow 49152:49451/udp
+sudo systemctl daemon-reload
+sudo systemctl enable --now hacko-turn
+sudo journalctl -u hacko-turn -n 50 --no-pager
+```
+
+Put `TURN_PUBLIC_IP=YOUR_PUBLIC_IP` and
+`HACKO_TURN_SECRET=` plus the openssl output in that machine
+`hacko.env`. Open the same TURN ports in any cloud security
+group. On the Hacko server, put the same `TURN_PUBLIC_IP` and
+`HACKO_TURN_SECRET` in its `hacko.env`, add
+`HACKO_TURN_AUTOSTART=0`, and restart Hacko.
+
 Caddy only does HTTPS for the web app. It cannot proxy TURN. TURN
 ports go direct to `hacko-turn`, see the firewall list above.
 
 ### Limits and safety
 
-`hacko-turn` speaks STUN binding and TURN allocate, refresh, create
+Both TURN servers speak STUN binding and TURN allocate, refresh, create
 permission, channel bind, send and data indications and channel
 data, over UDP and TCP. It relays IPv4 UDP only. No TURN over TLS,
 no IPv6 relay.
@@ -438,29 +645,54 @@ Secrets come from env only, never the command line.
 
 ### GitHub Actions limit
 
-TURN cannot work from a GitHub Actions runner. The runner has no
-inbound UDP and the tunnel in `scripts/boot-actions.sh` only carries
-HTTP, so a TURN server started there will not relay for outside
-users. TURN must run on a real server or VPS with a public IP and
-open UDP ports. The boot script only puts TURN in call config when
-`TURN_PUBLIC_IP` and `HACKO_TURN_SECRET` point at that outside
-server.
+Hacko still starts its own TURN server on a GitHub Actions runner,
+and the boot log says so plainly, but it is local to the runner. The
+runner has no inbound UDP and the tunnel in
+`scripts/boot-actions.sh` only carries HTTP, so that TURN cannot
+relay for outside users and strict network calls may ring and never
+connect media there. For outside users TURN must run on a real
+server or VPS with a public IP and open UDP ports. Set
+`TURN_PUBLIC_IP` and `HACKO_TURN_SECRET` to that outside server and
+call config will point at it instead.
 
 ## Docker
+
+Make a `.env` next to `docker-compose.yml` first. Compose reads
+it by itself. `HACKO_ENCRYPTION_KEY` is required, make one with
+`openssl rand -hex 32` and use the same one every restart:
+
+```
+HACKO_ENCRYPTION_KEY=paste-the-key-here
+HACKO_INVITE_ONLY=1
+HACKO_PUBLIC_URL=https://your-domain
+COOKIE_SECURE=1
+TURN_PUBLIC_IP=YOUR_HOST_LAN_OR_PUBLIC_IP
+```
+
+`TURN_PUBLIC_IP` is required in Docker for calls. It must be the
+host LAN or public IP, never the container IP, callers cannot
+reach a container address. Leave `COOKIE_SECURE` out for plain
+http on localhost, browsers drop secure cookies there and login
+loops.
 
 ```
 docker compose up -d
 ```
 
-Set `HACKO_ENCRYPTION_KEY` in the compose file or your shell first,
-or the generated key file lands in the data volume.
+Hacko publishes on 127.0.0.1:3000 only, so put Caddy or another
+reverse proxy in front for the public. Sign up first, the first
+account is the owner, before the proxy makes it public.
 
-With TURN, using the `turn` profile. The turn service builds our own
-`hacko-turn` from the Dockerfile `turn` stage and uses host
-networking, Linux only, so relay UDP ports are real host ports. Open
-3478 UDP and TCP plus 49152-49451 UDP.
+With TURN, using the `turn` profile. The turn service builds our
+own `hacko-turn` from the Dockerfile `turn` stage and uses host
+networking, Linux only, so relay UDP ports are real host ports.
+Open 3478 UDP and TCP plus 49152-49451 UDP in the host firewall
+and any cloud security group. Set `HACKO_TURN_AUTOSTART=0` so
+the hacko service does not start its own TURN and fight the turn
+service for port 3478:
 
 ```
+HACKO_TURN_AUTOSTART=0 \
 HACKO_TURN_SECRET=your-secret \
 TURN_PUBLIC_IP=YOUR_PUBLIC_IP \
 HACKO_TURN_URL=turn:your-domain:3478 \
@@ -481,8 +713,9 @@ the app and can be removed.
 
 Passkeys use WebAuthn ES256. They need HTTPS in public, or localhost.
 Magic sign in links last 15 minutes and work once. There is no email
-sender built in: the link is written to the server log and listed for
-admins in the app under Memory and more, Admin. Code login shows a
+sender built in, and links are never listed or logged, only their
+hashes are stored, so a requested link cannot be read back. Code
+login shows a
 short code on the new device; a signed in device approves it under
 Approve a login. It is a code and link, no QR image is drawn.
 
@@ -506,6 +739,62 @@ expiry, approved signup email domains and allowed upload file types.
 The owner is exempt from some lockout rules so the workspace cannot
 lock itself out. Slack export import takes the parsed export from the
 browser import tool. Workspace export is JSON or a zip.
+
+## Updates
+
+Back up first (see Backups), then rebuild and copy both binaries
+and the web files over:
+
+```
+cd /tmp/hacko
+git pull
+make
+sudo systemctl stop hacko
+sudo cp hacko-server hacko-turn /opt/hacko/
+sudo mkdir -p /opt/hacko/public
+sudo cp -r public/. /opt/hacko/public/
+sudo chown -R hacko:hacko /opt/hacko
+sudo systemctl start hacko
+curl http://127.0.0.1:3000
+sudo journalctl -u hacko -n 50 --no-pager
+```
+
+Copying only `hacko-server` leaves an old `hacko-turn` behind,
+and copying only the binaries leaves old web files. If the unit
+file changed, copy it to `/etc/systemd/system/` and run
+`sudo systemctl daemon-reload` before starting.
+
+## Move to a server
+
+Checklist for moving an existing Hacko to a new server:
+
+- [ ] Back up first, and keep the old server running until the
+      new one is checked.
+- [ ] Database: for MySQL, `mysqldump` on the old server and
+      restore it into MariaDB on the new one. For SQLite, stop
+      Hacko and copy the `.db` file plus its `.db.key` file, and
+      the `-wal` and `-shm` files if they exist.
+- [ ] Uploads folder copied to the new server.
+- [ ] Same encryption key. Never generate a new one for existing
+      data. If the old setup used a key file, that value goes in
+      the new `hacko.env` as `HACKO_ENCRYPTION_KEY`.
+- [ ] `hacko.env` on the new server, mode 600, with the key,
+      `HACKO_PUBLIC_URL`, `HACKO_INVITE_ONLY=1` and the MySQL
+      settings if you use MySQL. Remember `Environment=` lines in
+      `hacko.service` override `hacko.env`.
+- [ ] `DATA_FILE` points at the copied database. Node defaults to
+      `data.db`, the C++ server to `hacko.db`, set it when
+      switching so both open the same file.
+- [ ] `TURN_PUBLIC_IP` set to the new server public IP.
+- [ ] Firewall and cloud security group: allow 80 and 443 tcp,
+      3478 udp and tcp, 49152:49451 udp. Deny 3000 and 3306.
+- [ ] DNS pointed at the new server, Caddyfile domain set,
+      `sudo systemctl enable --now caddy`.
+- [ ] Invite only on before it goes public.
+- [ ] First login check: log in as the owner, open a channel,
+      check old messages and uploads load, run Call check, and
+      look at `sudo journalctl -u hacko -n 50 --no-pager`.
+- [ ] Only then turn the old server off. Keep its backup.
 
 ## Security notes
 

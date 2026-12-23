@@ -528,10 +528,14 @@ function runWorker() {
   const respData = new Uint8Array(sab, HEADER_BYTES + CHUNK + HEADER_BYTES,
     CHUNK);
   async function waitFor(view, index, value) {
-    while (Atomics.load(view, index) !== value) {
-      const result = Atomics.waitAsync(view, index,
-        Atomics.load(view, index));
+    let current = Atomics.load(view, index);
+    while (current !== value) {
+      // Wait on the value just read. Loading again here races the
+      // other thread: if it stores and notifies in between, this
+      // waits on the new value forever and the server hangs.
+      const result = Atomics.waitAsync(view, index, current);
       if (result.async) await result.value;
+      current = Atomics.load(view, index);
     }
   }
   (async () => {
@@ -608,12 +612,13 @@ class SyncMysql {
   }
   waitState(view, index, value, what) {
     const deadline = Date.now() + 180000;
-    while (Atomics.load(view, index) !== value) {
+    let current = Atomics.load(view, index);
+    while (current !== value) {
       if (this.dead) throw this.dead;
       const left = deadline - Date.now();
       if (left <= 0) throw new Error('MySQL timed out ' + what);
-      Atomics.wait(view, index, Atomics.load(view, index),
-        Math.min(left, 1000));
+      Atomics.wait(view, index, current, Math.min(left, 1000));
+      current = Atomics.load(view, index);
     }
   }
   request(payload) {

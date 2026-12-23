@@ -25,9 +25,33 @@ fi
 case "$PUBLIC_IP" in
   *[!0-9.]*)
     echo "TURN_PUBLIC_IP must be an IPv4 address, not a domain name."
+    echo "Example: TURN_PUBLIC_IP=203.0.113.10 scripts/start-turn.sh"
     exit 1
     ;;
 esac
+# Four numbers, each 0 to 255. Catches 999.1.1.1 and 10.0.0.
+OLD_IFS="$IFS"
+IFS=.
+# shellcheck disable=SC2086
+set -- $PUBLIC_IP
+IFS="$OLD_IFS"
+if [ "$#" -ne 4 ]; then
+  echo "TURN_PUBLIC_IP must be a full IPv4 address, like 203.0.113.10."
+  exit 1
+fi
+for OCTET in "$@"; do
+  case "$OCTET" in
+    ''|*[!0-9]*)
+      echo "TURN_PUBLIC_IP must be a full IPv4 address, like 203.0.113.10."
+      exit 1
+      ;;
+  esac
+  if [ "$OCTET" -gt 255 ]; then
+    echo "TURN_PUBLIC_IP is not a real IPv4 address: $PUBLIC_IP"
+    echo "Each part must be 0 to 255, like 203.0.113.10."
+    exit 1
+  fi
+done
 
 # Secret: env first, then a saved file, then make one and save it.
 SECRET_FILE=".hacko-turn-secret"
@@ -46,6 +70,12 @@ if [ -z "${HACKO_TURN_SECRET:-}" ]; then
   echo "Made a TURN secret and saved it in $SECRET_FILE."
   echo "Put that same value in hacko.env as HACKO_TURN_SECRET."
 fi
+if [ "${#HACKO_TURN_SECRET}" -lt 16 ]; then
+  echo "HACKO_TURN_SECRET is too short. Use at least 16 characters."
+  echo "Make one with: openssl rand -hex 32"
+  echo "Set the same secret on the Hacko server."
+  exit 1
+fi
 export HACKO_TURN_SECRET
 export TURN_PUBLIC_IP="$PUBLIC_IP"
 export HACKO_TURN_EXTERNAL_IP="$PUBLIC_IP"
@@ -53,7 +83,7 @@ export HACKO_TURN_PORT="$PORT"
 export HACKO_TURN_RELAY_MIN="$RELAY_MIN"
 export HACKO_TURN_RELAY_MAX="$RELAY_MAX"
 
-if [ ! -x ./hacko-turn ]; then
+if [ ! -x ./hacko-turn ] || [ hacko-turn.cpp -nt ./hacko-turn ]; then
   echo "Building hacko-turn."
   make hacko-turn
 fi

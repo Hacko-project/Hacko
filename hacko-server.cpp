@@ -15,6 +15,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <fstream>
+#include <ifaddrs.h>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -62,15 +63,18 @@ static std::string g_uploadDir;
 static std::string g_publicDir = "public";
 static bool g_cookieSecure = false;
 
-// Our own TURN for calls. Minimal setup on a VPS or public server:
-//   TURN_PUBLIC_IP=YOUR_PUBLIC_IP ./hacko-server
+// Our own TURN for calls. It is on by default, no setup needed:
 // Hacko starts ./hacko-turn itself and makes a shared secret for this
-// run when HACKO_TURN_SECRET is not set. Open 3478 udp/tcp and
+// run when HACKO_TURN_SECRET is not set. With no TURN_PUBLIC_IP it
+// advertises this machine LAN address, so calls on this computer and
+// this network get a real relay. For people outside this network set
+// TURN_PUBLIC_IP=YOUR_PUBLIC_IP and open 3478 udp/tcp plus
 // 49152-49451 udp. No outside STUN or TURN service is used.
 // TURN on another server: set TURN_PUBLIC_IP, the same
 // HACKO_TURN_SECRET there and here, and HACKO_TURN_AUTOSTART=0 here.
 // HACKO_TURN_URL=turn:your-domain:3478 is optional, for a domain name.
 static std::string g_turnHost;
+static std::string g_turnScope = "lan";
 static int g_turnPort = 3478;
 static std::string g_turnSecret;
 static bool g_turnReady = false;
@@ -84,6 +88,43 @@ static std::string turnEnv(const char* name) {
 static bool validIpv4(const std::string& value) {
   in_addr a{};
   return inet_pton(AF_INET, value.c_str(), &a) == 1;
+}
+static bool turnIpPrivateOrReserved(const std::string& value) {
+  in_addr a{};
+  if (inet_pton(AF_INET, value.c_str(), &a) != 1) return false;
+  uint32_t ip = ntohl(a.s_addr);
+  uint32_t hi = ip >> 24, next = (ip >> 16) & 255;
+  if (hi == 0 || hi == 10 || hi == 127 || hi >= 224) return true;
+  if (hi == 100 && next >= 64 && next <= 127) return true;
+  if (hi == 169 && next == 254) return true;
+  if (hi == 172 && next >= 16 && next <= 31) return true;
+  if (hi == 192 && (next == 0 || next == 168)) return true;
+  if (hi == 198 && (next == 18 || next == 19 || next == 51)) return true;
+  if (hi == 203 && next == 0) return true;
+  return false;
+}
+static std::string detectLanIp() {
+  std::string best;
+  int bestRank = 99;
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) != 0) return "127.0.0.1";
+  for (ifaddrs* it = list; it; it = it->ifa_next) {
+    if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
+    char buf[INET_ADDRSTRLEN] = {0};
+    auto* sin = reinterpret_cast<sockaddr_in*>(it->ifa_addr);
+    if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
+    std::string ip(buf);
+    if (ip.rfind("127.", 0) == 0 || ip.rfind("169.254.", 0) == 0)
+      continue;
+    int rank = 3;
+    if (ip.rfind("192.168.", 0) == 0) rank = 0;
+    else if (ip.rfind("10.", 0) == 0) rank = 1;
+    else if (ip.rfind("172.", 0) == 0 &&
+             turnIpPrivateOrReserved(ip)) rank = 2;
+    if (rank < bestRank) { bestRank = rank; best = ip; }
+  }
+  freeifaddrs(list);
+  return best.empty() ? "127.0.0.1" : best;
 }
 static std::string turnBinPath() {
   std::string env = turnEnv("HACKO_TURN_BIN");
@@ -171,16 +212,33 @@ static void startHackoTurn() {
                 c == '[' || c == ']' || c == ':';
       if (!ok) hostOk = false;
     }
-    if (hostOk) g_turnHost = host;
+    if (hostOk) {
+      g_turnHost = host;
+      g_turnScope = (validIpv4(host) && turnIpPrivateOrReserved(host)) ||
+          host == "localhost" ? "lan" : "public";
+    }
     else
       std::cerr << "Hacko TURN: HACKO_TURN_URL must look like "
                    "turn:your-domain:3478. TURN is off.\n";
   }
+  bool turnConfigBad = false;
   if (g_turnHost.empty() && !publicIp.empty()) {
-    if (validIpv4(publicIp)) g_turnHost = publicIp;
-    else
+    if (validIpv4(publicIp)) {
+      g_turnHost = publicIp;
+      g_turnScope = turnIpPrivateOrReserved(publicIp) ? "lan" : "public";
+    } else {
+      turnConfigBad = true;
       std::cerr << "Hacko TURN: TURN_PUBLIC_IP must be an IPv4 "
                    "address, not a domain name. TURN is off.\n";
+    }
+  }
+  bool turnExplicitHost = !g_turnHost.empty();
+  if (g_turnHost.empty() && !turnConfigBad && url.empty()) {
+    // No setup at all: run TURN on this machine LAN address so calls
+    // here and on this network get a relay instead of no TURN server.
+    publicIp = detectLanIp();
+    g_turnHost = publicIp;
+    g_turnScope = turnIpPrivateOrReserved(publicIp) ? "lan" : "public";
   }
   g_turnSecret = turnEnv("HACKO_TURN_SECRET");
   if (!g_turnSecret.empty() && g_turnSecret.size() < 16) {
@@ -189,22 +247,17 @@ static void startHackoTurn() {
     g_turnSecret.clear();
     g_turnHost.clear();
   }
-  if (g_turnHost.empty()) {
-    std::cerr << "Hacko TURN: off. Set TURN_PUBLIC_IP to this "
-                 "server public IPv4 address to turn it on.\n";
-    return;
-  }
+  if (g_turnHost.empty()) return;
   bool autostart = turnEnv("HACKO_TURN_AUTOSTART") != "0" &&
                    validIpv4(publicIp);
   if (!autostart) {
-    if (!g_turnSecret.empty()) {
+    if (turnExplicitHost && !g_turnSecret.empty()) {
       g_turnReady = true;
       std::cerr << "Hacko TURN: using hacko-turn at " << g_turnHost
                 << ":" << g_turnPort << " (not auto started here).\n";
     } else {
-      std::cerr << "Hacko TURN: off. Set HACKO_TURN_SECRET to the "
-                   "same secret as hacko-turn, or run TURN on this "
-                   "server.\n";
+      std::cerr << "Hacko TURN: off (HACKO_TURN_AUTOSTART=0 and no "
+                   "outside TURN set).\n";
     }
     return;
   }
@@ -226,6 +279,18 @@ static void startHackoTurn() {
     g_turnSecretGenerated = true;
   }
   pid_t pid = launchTurnChild(bin, publicIp);
+  // Port taken on this machine and nobody picked that port by hand:
+  // take a free one so there is still a TURN server. Call config and
+  // Call check show the real port.
+  for (int attempt = 0;
+       (pid < 0 || !turnChildAlive(pid)) && attempt < 3 &&
+       !portEnv && g_turnScope == "lan";
+       attempt++) {
+    g_turnPort = 20000 + (getpid() + attempt * 7919) % 20000;
+    std::cerr << "Hacko TURN: port was in use, trying port "
+              << g_turnPort << " instead.\n";
+    pid = launchTurnChild(bin, publicIp);
+  }
   if (pid < 0 || !turnChildAlive(pid)) {
     g_turnReady = false;
     std::cerr << "Hacko TURN: hacko-turn did not start, so call "
@@ -242,8 +307,17 @@ static void startHackoTurn() {
   g_turnPid = pid;
   g_turnReady = true;
   std::cerr << "Hacko TURN: on at " << g_turnHost << ":" << g_turnPort
-            << ". Open " << g_turnPort
-            << " udp/tcp and 49152-49451 udp.\n";
+            << " (hacko-turn, "
+            << (g_turnScope == "public" ? "public"
+                                        : "this network only")
+            << ").";
+  if (g_turnScope == "public")
+    std::cerr << " Open " << g_turnPort
+              << " udp/tcp and 49152-49451 udp.\n";
+  else
+    std::cerr << " For people outside this network set "
+                 "TURN_PUBLIC_IP and open " << g_turnPort
+              << " udp/tcp and 49152-49451 udp.\n";
   std::thread(monitorTurnChild, bin, publicIp).detach();
 }
 static void stopHackoTurnSignal(int) {
@@ -281,21 +355,166 @@ static std::string redactAuditDetail(std::string detail) {
   }
   return detail;
 }
+// The 14 picker themes. The account copy lives in a __kv extra under
+// theme:<userId>, same key and value shape the Node server uses, so
+// a theme picked on one device or backend follows the account.
+static bool validTheme(const std::string& theme) {
+  static const char* names[] = {"light", "dark", "black", "contrast",
+      "paper", "sand", "ocean", "mint", "rose", "midnight", "forest",
+      "plum", "slate", "sunset"};
+  for (const char* name : names) if (theme == name) return true;
+  return false;
+}
+// Page colours per theme for the server-rendered SSO page, matching
+// public/css/themes.css: bg, bg-soft, text, muted, border-strong,
+// accent, on-accent.
+static const char* const* themePageColors(const std::string& theme) {
+  struct Row { const char* name; const char* colors[7]; };
+  static const Row rows[] = {
+      {"light", {"#ffffff", "#f4f4f5", "#18181b", "#5f5f66", "#b9b9c0",
+                 "#111111", "#ffffff"}},
+      {"dark", {"#161618", "#1f1f22", "#f4f4f5", "#b0b0b8", "#55555e",
+                "#ffffff", "#111111"}},
+      {"black", {"#000000", "#0d0d0d", "#ffffff", "#c9c9c9", "#4d4d4d",
+                 "#ffffff", "#000000"}},
+      {"contrast", {"#ffffff", "#eeeeee", "#000000", "#222222",
+                    "#000000", "#000000", "#ffffff"}},
+      {"paper", {"#fcfcfa", "#f2f2ee", "#1e1e1c", "#595954", "#b5b5ac",
+                 "#2b2b28", "#ffffff"}},
+      {"sand", {"#faf6ee", "#f1e9d8", "#2e281a", "#655a41", "#bfae87",
+                "#7a5a14", "#ffffff"}},
+      {"ocean", {"#f2f8fb", "#e2eff6", "#122e3d", "#3f6174", "#93b8cb",
+                 "#0b5e84", "#ffffff"}},
+      {"mint", {"#f2faf5", "#e0f2e6", "#122e1f", "#3f6450", "#8fbfa4",
+                "#0b6e3c", "#ffffff"}},
+      {"rose", {"#fdf4f5", "#f9e3e7", "#3d1c26", "#74434f", "#cf9aa7",
+                "#a4133c", "#ffffff"}},
+      {"midnight", {"#0f1626", "#16203a", "#eef3ff", "#b3c2e2",
+                    "#43598a", "#7aa5ff", "#0a1224"}},
+      {"forest", {"#101a13", "#18261c", "#edf7ee", "#b2ccb6",
+                  "#476b50", "#7fc98a", "#0c1a0f"}},
+      {"plum", {"#1b1224", "#261a36", "#f4ecfd", "#c9b3e3", "#5b4484",
+                "#c39bff", "#1b0f2e"}},
+      {"slate", {"#1e242b", "#28303a", "#eef3f8", "#b6c3d1", "#5a6b7a",
+                 "#d7e3ee", "#141a20"}},
+      {"sunset", {"#221411", "#301d18", "#fdf0e8", "#e3bda6",
+                  "#75503f", "#ffb37a", "#2a1408"}},
+  };
+  for (const Row& row : rows)
+    if (theme == row.name) return row.colors;
+  return nullptr;
+}
+// Caller holds g_dbMutex.
+static std::string kvExtraLocked(const std::string& id) {
+  for (auto& extra : g_db.extras)
+    if (extra.kind == "__kv" && extra.id == id) return extra.dataJson;
+  return "";
+}
+// Caller holds g_dbMutex. Does not save.
+static void setKvExtraLocked(const std::string& id,
+                             const std::string& dataJson) {
+  for (auto& extra : g_db.extras) {
+    if (extra.kind == "__kv" && extra.id == id) {
+      extra.dataJson = dataJson;
+      extra.updated = nowMs();
+      return;
+    }
+  }
+  Extra extra;
+  extra.id = id;
+  extra.kind = "__kv";
+  extra.dataJson = dataJson;
+  extra.created = extra.updated = nowMs();
+  g_db.extras.push_back(extra);
+}
+// Caller holds g_dbMutex.
+static std::string themeForLocked(const std::string& userId) {
+  Json parsed;
+  JsonParser parser(kvExtraLocked("theme:" + userId));
+  if (parser.parse(parsed) && parsed.type == Json::Str &&
+      validTheme(parsed.str))
+    return parsed.str;
+  return "";
+}
+
+// The audit ring is saved in a __kv extra under audit_log, an array
+// of {ts, event, detail} capped at 200, same shape the Node server
+// writes, so it survives a restart and a backend switch. The store
+// also writes the ring to the audit table on every save; this copy
+// covers audited actions that already saved, or never save.
+static std::atomic<bool> g_auditReady{false};
+static void persistAuditLog() {
+  if (!g_auditReady) return;
+  Json saved = Json::array();
+  {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    for (auto& e : g_auditRing) {
+      Json entry = Json::object();
+      entry.set("ts", Json::number(static_cast<double>(e.ts)));
+      entry.set("event", Json::string(e.event));
+      entry.set("detail", Json::string(e.detail));
+      saved.arr.push_back(entry);
+    }
+  }
+  // If the caller already holds g_dbMutex, its own save writes the
+  // ring to the audit table, and the next audit after it unlocks
+  // refreshes this copy with the whole ring.
+  std::unique_lock<std::mutex> lock(g_dbMutex, std::try_to_lock);
+  if (!lock.owns_lock()) return;
+  setKvExtraLocked("audit_log", jsonStringify(saved));
+  saveDbLocked();
+}
+// Called once after loadDb. Merges the saved audit_log copy with
+// any entries the store loaded from the audit table.
+static void loadAuditLog() {
+  std::string raw;
+  {
+    std::lock_guard<std::mutex> lock(g_dbMutex);
+    raw = kvExtraLocked("audit_log");
+  }
+  Json parsed;
+  JsonParser parser(raw);
+  if (parser.parse(parsed) && parsed.type == Json::Arr) {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    for (auto& item : parsed.arr) {
+      if (item.type != Json::Obj) continue;
+      long long ts = item.getInt("ts");
+      std::string event = item.getStr("event");
+      std::string detail = redactAuditDetail(item.getStr("detail"));
+      if (ts <= 0 || event.empty()) continue;
+      bool seen = false;
+      for (auto& e : g_auditRing)
+        if (e.ts == ts && e.event == event && e.detail == detail)
+          seen = true;
+      if (!seen) g_auditRing.push_back({ts, event, detail});
+    }
+    std::stable_sort(g_auditRing.begin(), g_auditRing.end(),
+                     [](const AuditEvent& a, const AuditEvent& b) {
+                       return a.ts < b.ts;
+                     });
+    while (g_auditRing.size() > 200) g_auditRing.pop_front();
+  }
+  g_auditReady = true;
+}
+static void pushAudit(const std::string& event,
+                      const std::string& rawDetail) {
+  std::string detail = redactAuditDetail(rawDetail);
+  {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    std::cerr << "[hacko] " << nowSec() << " " << event << " " << detail
+              << "\n";
+    g_auditRing.push_back({nowMs(), event, detail});
+    while (g_auditRing.size() > 200) g_auditRing.pop_front();
+  }
+  persistAuditLog();
+}
 static void audit(const std::string& event, const std::string& ip, const std::string& user) {
   std::string detail = "ip=" + ip;
   if (!user.empty()) detail += " user=" + user;
-  detail = redactAuditDetail(detail);
-  std::lock_guard<std::mutex> lock(g_logMutex);
-  std::cerr << "[hacko] " << nowSec() << " " << event << " " << detail << "\n";
-  g_auditRing.push_back({nowMs(), event, detail});
-  while (g_auditRing.size() > 200) g_auditRing.pop_front();
+  pushAudit(event, detail);
 }
 static void auditDetail(const std::string& event, const std::string& rawDetail) {
-  std::string detail = redactAuditDetail(rawDetail);
-  std::lock_guard<std::mutex> lock(g_logMutex);
-  std::cerr << "[hacko] " << nowSec() << " " << event << " " << detail << "\n";
-  g_auditRing.push_back({nowMs(), event, detail});
-  while (g_auditRing.size() > 200) g_auditRing.pop_front();
+  pushAudit(event, rawDetail);
 }
 
 // Validation helpers.
@@ -504,6 +723,18 @@ struct SseClient {
 };
 static std::mutex g_sseMutex;
 static std::vector<std::shared_ptr<SseClient>> g_sseClients;
+// Replay ring: every broadcast gets an id and is kept briefly, so a
+// client whose SSE connection drops (tunnel hiccup, laptop sleep)
+// gets the events it missed on reconnect via Last-Event-ID instead
+// of silently losing call signals and messages. Same as Node.
+struct SseReplay {
+  long long id;
+  std::string payload;
+  bool everyone;
+  std::vector<std::string> onlyUsers;
+};
+static long long g_sseNextId = 1;
+static std::vector<SseReplay> g_sseRing;
 static std::set<std::string> onlineUsers() {
   std::lock_guard<std::mutex> lock(g_sseMutex);
   std::set<std::string> out;
@@ -523,10 +754,24 @@ static bool sendAllFd(int fd, const std::string& data, bool nonBlocking) {
 }
 static void broadcast(const std::string& event, const Json& data,
                       const std::vector<std::string>* onlyUsers) {
-  std::string payload = "event: " + event + "\ndata: " + jsonStringify(data) + "\n\n";
+  std::string payload;
   std::vector<std::shared_ptr<SseClient>> clients;
   {
+    // Id, ring entry and client list are taken together so a
+    // reconnecting client can neither miss nor double an event.
     std::lock_guard<std::mutex> lock(g_sseMutex);
+    long long id = g_sseNextId++;
+    payload = "id: " + std::to_string(id) + "\nevent: " + event +
+        "\ndata: " + jsonStringify(data) + "\n\n";
+    SseReplay entry;
+    entry.id = id;
+    entry.payload = payload;
+    entry.everyone = onlyUsers == nullptr;
+    if (onlyUsers) entry.onlyUsers = *onlyUsers;
+    g_sseRing.push_back(std::move(entry));
+    if (g_sseRing.size() > 500)
+      g_sseRing.erase(g_sseRing.begin(),
+          g_sseRing.begin() + (g_sseRing.size() - 500));
     clients = g_sseClients;
   }
   for (auto& c : clients) {
@@ -1645,6 +1890,10 @@ static Json publicUserLocked(const User& u, const std::set<std::string>& online,
   if (viewerId == u.id) {
     j.set("email", Json::string(u.email));
     j.set("totpEnabled", Json::boolean(u.totpEnabled));
+    // Only the account itself gets its saved theme.
+    j.set("theme", Json::string(themeForLocked(u.id)));
+  } else {
+    j.set("theme", Json::string(""));
   }
   return j;
 }
@@ -2509,6 +2758,56 @@ static void broadcastChannel(const std::string& event, const Channel& channel,
     data.set("channel", channelJsonLocked(*fresh, viewer));
   }
   broadcastToRoom(event, data, channel.id);
+}
+// Live extra events, same names, payload and audience as the Node
+// server: {item} to the owner for private kinds, admins for admin
+// and workspace-secret kinds, approvers for join requests and
+// message reports, the room for channel kinds, everyone else.
+// Caller does not hold g_dbMutex; extra is a copy.
+static void broadcastExtra(const std::string& event, const Extra& extra) {
+  Json data = Json::object();
+  data.set("item", extraJson(extra));
+  int scope = extraScope(extra.kind);
+  if (scope == 1) {
+    std::vector<std::string> only = {extra.ownerId};
+    broadcast(event, data, &only);
+    return;
+  }
+  if (scope == 4 || extraWorkspaceAdminReadKind(extra.kind)) {
+    std::vector<std::string> only;
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      for (auto& u : g_db.users)
+        if (!u.bot && isAdminOrAbove(u)) only.push_back(u.id);
+    }
+    if (!containsId(only, extra.ownerId)) only.push_back(extra.ownerId);
+    broadcast(event, data, &only);
+    return;
+  }
+  if (extra.kind == "join_request" || extra.kind == "message_report") {
+    std::vector<std::string> only;
+    {
+      std::lock_guard<std::mutex> lock(g_dbMutex);
+      for (auto& u : g_db.users) {
+        if (u.bot || !isModOrAbove(u)) continue;
+        if (extra.kind == "join_request" &&
+            !joinApproverLocked(u, extra.room))
+          continue;
+        only.push_back(u.id);
+      }
+      const Channel* channel = findChannelLocked(extra.room);
+      if (channel && !containsId(only, channel->createdBy))
+        only.push_back(channel->createdBy);
+    }
+    if (!containsId(only, extra.ownerId)) only.push_back(extra.ownerId);
+    broadcast(event, data, &only);
+    return;
+  }
+  if (scope == 2) {
+    broadcastToRoom(event, data, extra.room);
+    return;
+  }
+  broadcast(event, data, nullptr);
 }
 
 // Caller holds g_dbMutex.
@@ -5076,16 +5375,48 @@ static std::string oauthPageCsp(const OAuthAuthorizeParams& params) {
          "form-action " + formAction + "; base-uri 'none'; "
          "frame-ancestors 'none'";
 }
+// Saved account theme wins on the consent page; the login page has
+// no account yet, so it uses the hacko_theme cookie the app sets
+// when a theme is picked. With neither, the page keeps the OS
+// light/dark choice in the CSS below.
+static std::string oauthPageTheme(const Request& req,
+                                  const std::string& userId) {
+  if (!userId.empty()) {
+    std::lock_guard<std::mutex> lock(g_dbMutex);
+    std::string saved = themeForLocked(userId);
+    if (!saved.empty()) return saved;
+  }
+  std::string cookie = req.cookie("hacko_theme");
+  return validTheme(cookie) ? cookie : "";
+}
 static Response oauthHtmlPage(int status, const std::string& title,
                               const std::string& body,
-                              const std::string& csp) {
+                              const std::string& csp,
+                              const std::string& theme = "") {
   Response res;
   res.status = status;
   res.contentType = "text/html; charset=utf-8";
   res.cspOverride = csp;
   res.cacheOverride = "no-store";
+  const char* const* colors =
+      validTheme(theme) ? themePageColors(theme) : nullptr;
+  std::string themeCss;
+  if (colors) {
+    themeCss = std::string("body{background:") + colors[1] +
+               ";color:" + colors[2] + "}main{background:" + colors[0] +
+               ";border-color:" + colors[4] + "}p{color:" + colors[3] +
+               "}input{background:" + colors[0] + ";color:" + colors[2] +
+               ";border-color:" + colors[4] + "}.primary{background:" +
+               colors[5] + ";color:" + colors[6] + ";border-color:" +
+               colors[5] + "}.secondary{background:" + colors[0] +
+               ";color:" + colors[2] + ";border-color:" + colors[4] +
+               "}.scopes{background:" + colors[1] + ";border-color:" +
+               colors[4] + "}";
+  }
   res.body =
-      "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+      "<!DOCTYPE html><html lang=\"en\"" +
+      (colors ? " data-theme=\"" + theme + "\"" : std::string()) +
+      "><head><meta charset=\"utf-8\">"
       "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
       "<title>" + htmlEscape(title) + " - Hacko SSO</title><style>"
       "*{box-sizing:border-box}body{margin:0;font-family:Arial,Helvetica,"
@@ -5107,7 +5438,8 @@ static Response oauthHtmlPage(int status, const std::string& title,
       "input{background:#161618;color:#f4f4f5;border-color:#52525b}"
       ".primary{background:#fff;color:#111;border-color:#fff}"
       ".secondary{background:#1f1f22;color:#f4f4f5;border-color:#52525b}"
-      ".scopes{background:#161618;border-color:#3f3f46}}"
+      ".scopes{background:#161618;border-color:#3f3f46}}" +
+      themeCss +
       "</style></head><body><main>" + body + "</main></body></html>";
   return res;
 }
@@ -5202,7 +5534,8 @@ static Response oauthLoginPage(const Request& req,
       "Create account</button></div></form>"
       "<p><a href=\"/\">Back to log in</a></p>";
   Response page = oauthHtmlPage(status, "Sign in", body,
-                                oauthPageCsp(params));
+                                oauthPageCsp(params),
+                                oauthPageTheme(req, ""));
   page.headers.insert(page.headers.end(), res.headers.begin(),
                       res.headers.end());
   return page;
@@ -5228,7 +5561,8 @@ static Response oauthConsentPage(const Request& req,
       "value=\"consent\">Allow</button>"
       "</div></form>";
   Response page = oauthHtmlPage(200, "Allow access", body,
-                                oauthPageCsp(params));
+                                oauthPageCsp(params),
+                                oauthPageTheme(req, user.id));
   page.headers.insert(page.headers.end(), res.headers.begin(),
                       res.headers.end());
   return page;
@@ -11959,6 +12293,7 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
       saveDbLocked();
     }
     audit("bulk_" + action, req.ip, user.username);
+    broadcast("users_updated", Json::object(), nullptr);
     Json root = Json::object();
     root.set("ok", Json::boolean(true));
     root.set("action", Json::string(action));
@@ -13547,7 +13882,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       std::string text = body.getStr("text");
       if (text.size() > 20000 || hasControl(text, true) || !validUtf8(text))
         return featErr(out, 400, "Canvas text is not valid.");
-      std::lock_guard<std::mutex> lock(g_dbMutex);
+      std::unique_lock<std::mutex> lock(g_dbMutex);
       const Channel* channel = findChannelLocked(channelId);
       if (!channel || !isChannelMemberLocked(*channel, user.id))
         return featErr(out, 403, "Only members can edit that canvas.");
@@ -13569,6 +13904,17 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       root.set("updated", Json::number(static_cast<double>(doc->updated)));
       saveDbLocked();
       out = jsonResponse(200, root);
+      // Same event and payload shape as Node.
+      Json canvas = root;
+      canvas.set("room", Json::string(channelId));
+      canvas.set("data", Json::string(doc->text));
+      canvas.set("updatedBy", Json::string(doc->editorId));
+      canvas.set("updatedAt",
+                 Json::number(static_cast<double>(doc->updated)));
+      Json eventData = Json::object();
+      eventData.set("canvas", canvas);
+      lock.unlock();
+      broadcastToRoom("canvas_updated", eventData, channelId);
       return true;
     }
     if (sub == "tasks" && method == "GET") {
@@ -14159,7 +14505,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
   }
   if (route == "/api/workspace" && method == "PATCH") {
     if (!isAdminOrAbove(user)) return featErr(out, 403, "Admins only.");
-    std::lock_guard<std::mutex> lock(g_dbMutex);
+    std::unique_lock<std::mutex> lock(g_dbMutex);
     if (body.find("name")) {
       std::string name = trim(body.getStr("name"));
       if (name.empty() || name.size() > 60 || hasControl(name, false) ||
@@ -14212,6 +14558,8 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     root.set("workspace", workspaceJsonLocked());
     saveDbLocked();
     out = jsonResponse(200, root);
+    lock.unlock();
+    broadcast("workspace_updated", root, nullptr);
     return true;
   }
   if (route == "/api/commands" && method == "GET") {
@@ -14553,6 +14901,14 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     }
     Json root = Json::object();
     root.set("iceServers", servers);
+    bool turnOn = !g_turnHost.empty() && !g_turnSecret.empty() &&
+                  g_turnReady;
+    Json turn = Json::object();
+    turn.set("on", Json::boolean(turnOn));
+    turn.set("host", Json::string(turnOn ? g_turnHost : ""));
+    turn.set("port", Json::number(g_turnPort));
+    turn.set("scope", Json::string(turnOn ? g_turnScope : ""));
+    root.set("turn", turn);
     out = jsonResponse(200, root);
     return true;
   }
@@ -14712,6 +15068,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     if (!validExtraDataObject(data))
       return featErr(out, 400, "Data is not valid or is too large.");
     std::string plainToken;
+    Extra createdExtra;
     bool tokenKind = kind == "external_invite" || kind == "api_token";
     Json root = Json::object();
     {
@@ -14787,9 +15144,11 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       extra.dataJson = jsonStringify(data);
       extra.created = extra.updated = nowMs();
       g_db.extras.push_back(extra);
+      createdExtra = extra;
       saveDbLocked();
       root.set("item", extraJson(extra));
     }
+    broadcastExtra("extra_created", createdExtra);
     if (kind == "external_invite")
       root.set("inviteToken", Json::string(plainToken));
     if (kind == "api_token")
@@ -14805,9 +15164,12 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     if (!validRoomId(id)) return featErr(out, 404, "Item not found.");
     Channel joinedChannel;
     bool joinedChannelChanged = false;
+    Extra changedExtra;
+    Json approvedData = Json::object();
+    std::string requesterId;
     Json root = Json::object();
     {
-      std::lock_guard<std::mutex> lock(g_dbMutex);
+      std::unique_lock<std::mutex> lock(g_dbMutex);
       Extra* extra = nullptr;
       for (auto& item : g_db.extras)
         if (item.id == id) extra = &item;
@@ -14815,11 +15177,14 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       if (!canModifyExtraLocked(user, *extra, method == "DELETE"))
         return featErr(out, 403, "You cannot do that.");
       if (method == "DELETE") {
+        changedExtra = *extra;
         g_db.extras.erase(std::remove_if(g_db.extras.begin(), g_db.extras.end(),
             [&](const Extra& item) { return item.id == id; }),
             g_db.extras.end());
         saveDbLocked();
         out = jsonResponse(200, okJson);
+        lock.unlock();
+        broadcastExtra("extra_deleted", changedExtra);
         return true;
       }
       if (!bodyFieldIs(body, "room", Json::Str) ||
@@ -14940,13 +15305,22 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
             channel->members.push_back(extra->ownerId);
           joinedChannel = *channel;
           joinedChannelChanged = true;
+          requesterId = extra->ownerId;
+          approvedData.set("item", extraJson(*extra));
+          approvedData.set("channel",
+                           channelJsonLocked(*channel, *requester));
         }
       }
+      changedExtra = *extra;
       saveDbLocked();
       root.set("item", extraJson(*extra));
     }
-    if (joinedChannelChanged)
+    broadcastExtra("extra_updated", changedExtra);
+    if (joinedChannelChanged) {
       broadcastChannel("channel_updated", joinedChannel, user);
+      std::vector<std::string> only = {requesterId};
+      broadcast("join_request_approved", approvedData, &only);
+    }
     out = jsonResponse(200, root);
     return true;
   }
@@ -14959,6 +15333,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       return featErr(out, 404, "Invite not found.");
     std::string hash = toHex(sha256(token));
     Channel joinedChannel;
+    Extra inviteExtra;
     std::string room;
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
@@ -15016,8 +15391,10 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
       }
       invite->dataJson = jsonStringify(inviteData);
       invite->updated = nowMs();
+      inviteExtra = *invite;
       saveDbLocked();
     }
+    broadcastExtra("extra_updated", inviteExtra);
     broadcastChannel("channel_updated", joinedChannel, user);
     Json root = Json::object();
     root.set("ok", Json::boolean(true));
@@ -15766,9 +16143,13 @@ static Response handleApi(const Request& req) {
         !bodyFieldIs(body, "email", Json::Str) ||
         !bodyFieldIs(body, "pronouns", Json::Str) ||
         !bodyFieldIs(body, "presence", Json::Str) ||
-        !bodyFieldIs(body, "avatarColor", Json::Str))
+        !bodyFieldIs(body, "avatarColor", Json::Str) ||
+        !bodyFieldIs(body, "theme", Json::Str))
       return errorResponse(400, "Profile is not valid.");
+    if (body.find("theme") && !validTheme(body.getStr("theme")))
+      return errorResponse(400, "Theme is not valid.");
     Json eventData = Json::object();
+    Json selfEventData = Json::object();
     Response res;
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
@@ -15832,13 +16213,26 @@ static Response handleApi(const Request& req) {
             link.find(' ') != std::string::npos)
           return errorResponse(400, "Links are not valid.");
       *fresh = updated;
+      if (body.find("theme"))
+        setKvExtraLocked("theme:" + fresh->id,
+                         jsonStringify(Json::string(body.getStr("theme"))));
       saveDbLocked();
       Json root = Json::object();
       root.set("me", publicUserLocked(*fresh, onlineUsers(), fresh->id));
       eventData.set("user", publicUserLocked(*fresh, onlineUsers()));
+      selfEventData.set("user",
+                        publicUserLocked(*fresh, onlineUsers(), fresh->id));
       res = jsonResponse(200, root);
+      if (body.find("theme"))
+        res.headers.push_back(
+            {"Set-Cookie", "hacko_theme=" + body.getStr("theme") +
+                               cookieFlags(false, 31536000)});
     }
     broadcast("user_updated", eventData, nullptr);
+    if (body.find("theme")) {
+      std::vector<std::string> only = {user.id};
+      broadcast("user_updated", selfEventData, &only);
+    }
     return res;
   }
   if (route == "/api/channels" && method == "POST") {
@@ -17383,11 +17777,30 @@ static void serveSse(int fd, const Request& req, const std::string& userId) {
     // so a message broadcast during connect is queued behind the
     // headers instead of being missed until a manual refresh.
     std::lock_guard<std::mutex> wlock(client->writeMutex);
+    std::vector<SseReplay> replay;
     {
       std::lock_guard<std::mutex> lock(g_sseMutex);
       g_sseClients.push_back(client);
+      long long lastId = 0;
+      try { lastId = std::stoll(req.header("last-event-id")); }
+      catch (...) { lastId = 0; }
+      if (lastId > 0) {
+        for (auto& entry : g_sseRing) {
+          if (entry.id <= lastId) continue;
+          if (!entry.everyone &&
+              std::find(entry.onlyUsers.begin(), entry.onlyUsers.end(),
+                  userId) == entry.onlyUsers.end())
+            continue;
+          replay.push_back(entry);
+        }
+      }
     }
-    if (!sendAllFd(fd, head.str(), false)) {
+    bool sent = sendAllFd(fd, head.str(), false);
+    for (auto& entry : replay) {
+      if (!sent) break;
+      sent = sendAllFd(fd, entry.payload, false);
+    }
+    if (!sent) {
       client->dead = true;
       std::lock_guard<std::mutex> lock(g_sseMutex);
       g_sseClients.erase(
@@ -17437,7 +17850,6 @@ static void serveSse(int fd, const Request& req, const std::string& userId) {
     }
   }
   broadcastPresence();
-  (void)req;
 }
 
 static std::atomic<int> g_connections{0};
@@ -17515,6 +17927,7 @@ int main(int argc, char** argv) {
     }
   }
   if (!loadDb()) return 1;
+  loadAuditLog();
   {
     std::lock_guard<std::mutex> lock(g_dbMutex);
     if (!oauthEnsureProviderLocked()) {
