@@ -31,7 +31,7 @@ body.strong-focus :focus-visible { outline: 3px solid var(--text); outline-offse
   font-size: 12px; font-weight: bold; padding: 3px 6px; border-radius: 5px;
 }
 .browse-btn:hover { background: var(--bg-hover); color: var(--text); }
-#settings-btn { color: var(--muted); font-size: 12px; border: 1px solid var(--border-strong); flex-shrink: 0; }
+#settings-btn { color: var(--panel-muted); font-size: 12px; border: 1px solid var(--border-strong); flex-shrink: 0; }
 
 .bookmarks-bar {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;

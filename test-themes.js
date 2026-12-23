@@ -36,7 +36,11 @@ function ratio(a, b) {
 }
 const pairs = [['text', 'bg'], ['muted', 'bg'], ['panel-text', 'panel'],
   ['panel-muted', 'panel'], ['on-accent', 'accent'], ['accent-text', 'bg'],
-  ['rail-text', 'rail'], ['text', 'bg-soft']];
+  ['rail-text', 'rail'], ['text', 'bg-soft'],
+  // Side area pairings: rail buttons sit on the rail, sidebar rows and
+  // buttons sit on the panel, hover rows on bg-hover, active room on bg.
+  ['panel-text', 'bg-hover'], ['panel-text', 'bg'], ['text', 'bg-hover'],
+  ['panel-muted', 'bg-hover'], ['muted', 'panel'], ['muted', 'bg-hover']];
 for (const n of names) {
   for (const [fg, bg] of pairs) {
     ok(themes[n][fg] && themes[n][bg] && ratio(themes[n][fg], themes[n][bg]) >= 4.5,
@@ -63,5 +67,30 @@ for (const f of ['sql.css', 'reset.css']) {
 const modals = fs.readFileSync(path.join(root, 'public/css/modals.css'), 'utf8');
 ok(modals.includes('.toast') && !modals.includes('[data-theme="dark"] .toast'),
   'toast follows theme vars, no dark-only override');
+
+// Regression: side buttons went completely white in light themes because
+// .rail-btn used a near-white bg-soft background with white rail-text icons.
+const layout = fs.readFileSync(path.join(root, 'public/css/layout.css'), 'utf8');
+const base = fs.readFileSync(path.join(root, 'public/css/base.css'), 'utf8');
+const railBtn = (layout.match(/\.rail-btn \{([^}]+)\}/) || [])[1] || '';
+ok(/background:\s*var\(--rail\)/.test(railBtn),
+  'rail button background is the rail colour');
+ok(/color:\s*var\(--rail-text\)/.test(railBtn),
+  'rail button icon is rail-text');
+ok(!/background:\s*var\(--(bg|bg-soft|bg-hover|accent-soft|panel)\)/.test(railBtn),
+  'rail button never uses a light background');
+const railHover = (layout.match(/\.rail-btn:hover[^{]*\{([^}]+)\}/) || [])[1] || '';
+ok(/background:\s*var\(--rail-text\)/.test(railHover) &&
+   /color:\s*var\(--rail\)/.test(railHover),
+  'rail button hover inverts rail colours');
+ok(!/\.auth-brand p \{[^}]*color:\s*var\(--panel-muted\)/.test(base),
+  'auth brand text is not panel-muted on the rail');
+ok(/\.auth-brand p \{[^}]*color:\s*var\(--rail-text\)/.test(base),
+  'auth brand text is rail-text on the rail');
+ok(!/\.room-item \.room-hash \{[^}]*color:\s*var\(--faint\)/.test(layout),
+  'room hash is not faint on the panel');
+for (const m of base.matchAll(/\.av(\d), \.avc\d \{ background: (#[0-9a-f]{6}); \}/g)) {
+  ok(ratio('#ffffff', m[2]) >= 4.5, 'avatar av' + m[1] + ' white initial contrast >= 4.5');
+}
 console.log(pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);

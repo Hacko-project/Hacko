@@ -6,6 +6,7 @@
   --panel-text: #27272a;
   --panel-muted: #71717a;
   --rail: #111113;
+  --rail-text: #ffffff;
   --text: #18181b;
   --muted: #5f5f66;
   --faint: #9c9ca3;
@@ -30,6 +31,7 @@
   --panel-text: #e4e4e7;
   --panel-muted: #a1a1aa;
   --rail: #0b0b0c;
+  --rail-text: #f4f4f5;
   --text: #f4f4f5;
   --muted: #a8a8b0;
   --faint: #71717a;
@@ -103,13 +105,13 @@ code { font-family: Consolas, Menlo, monospace; }
 .avatar.small { width: 31px; height: 31px; font-size: 13px; border-radius: 5px; }
 button.avatar { border: none; padding: 0; }
 .av0, .avc0 { background: #111111; }
-.av1, .avc1 { background: #222222; }
-.av2, .avc2 { background: #333333; }
-.av3, .avc3 { background: #444444; }
-.av4, .avc4 { background: #555555; }
-.av5, .avc5 { background: #666666; }
-.av6, .avc6 { background: #777777; }
-.av7, .avc7 { background: #888888; }
+.av1, .avc1 { background: #1c1c1c; }
+.av2, .avc2 { background: #272727; }
+.av3, .avc3 { background: #323232; }
+.av4, .avc4 { background: #3d3d3d; }
+.av5, .avc5 { background: #484848; }
+.av6, .avc6 { background: #535353; }
+.av7, .avc7 { background: #5e5e5e; }
 .presence-dot {
   width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0;
   border: 1.5px solid var(--faint); background: transparent; display: inline-block;
@@ -131,7 +133,7 @@ button.avatar { border: none; padding: 0; }
 }
 .brand-lockup { display: flex; align-items: center; gap: 14px; font-size: 30px; font-weight: bold; margin-bottom: 52px; }
 .auth-brand h1 { font-size: 40px; line-height: 1.12; max-width: 500px; margin-bottom: 18px; }
-.auth-brand p { font-size: 16px; line-height: 1.6; color: var(--panel-muted); max-width: 480px; margin-bottom: 32px; }
+.auth-brand p { font-size: 16px; line-height: 1.6; color: var(--rail-text); max-width: 480px; margin-bottom: 32px; }
 .auth-panel {
   flex: 1.1; display: flex; align-items: center; justify-content: center;
   padding: 28px; background: var(--bg);

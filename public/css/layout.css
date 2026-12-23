@@ -10,15 +10,16 @@
 .rail-workspace { width: 42px; height: 42px; display: flex; align-items: center; justify-content: center; }
 .rail-logo { width: 42px; height: 42px; }
 .rail-btn {
-  width: 42px; height: 42px; border: 1px solid var(--border-strong); border-radius: 8px;
-  background: var(--bg-soft); color: var(--rail-text); font-size: 17px;
+  width: 42px; height: 42px; border: 1px solid var(--rail-text); border-radius: 8px;
+  background: var(--rail); color: var(--rail-text); font-size: 17px;
   display: flex; align-items: center; justify-content: center; position: relative;
 }
-.rail-btn:hover { border-color: var(--rail-text); color: var(--rail-text); }
+.rail-btn:hover, .rail-btn.active { background: var(--rail-text); color: var(--rail); }
+.rail-btn:focus-visible { outline: 3px solid var(--rail-text); outline-offset: 2px; }
 .rail-btn-label, .rail-btn kbd { display: none; }
 .rail-spacer { flex: 1; }
 .rail-me {
-  width: 40px; height: 40px; border: none; border-radius: 8px; color: #ffffff;
+  width: 40px; height: 40px; border: 1px solid var(--rail-text); border-radius: 8px; color: #ffffff;
   font-weight: bold; font-size: 16px; position: relative;
   display: flex; align-items: center; justify-content: center;
 }
@@ -40,6 +41,8 @@
 .workspace-name { font-size: 21px; font-weight: bold; }
 .workspace-sub { font-size: 12px; color: var(--panel-muted); margin-top: 2px; }
 .sidebar-close { display: none; font-size: 22px; }
+.sidebar .icon-btn { color: var(--panel-text); }
+.sidebar .icon-btn:hover { background: var(--bg-hover); color: var(--panel-text); }
 .menu-btn { display: none; font-size: 19px; }
 .sidebar-search { padding: 0 14px 14px; }
 .sidebar-search input {
@@ -47,7 +50,7 @@
   background: var(--bg); color: var(--text); padding: 9px 11px;
   font-size: 13px; outline: none;
 }
-.sidebar-search input::placeholder { color: var(--faint); }
+.sidebar-search input::placeholder { color: var(--muted); }
 .sidebar-search input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .sidebar-scroll { flex: 1; overflow-y: auto; padding-bottom: 14px; }
 .sidebar-section { padding: 10px 10px 2px; }
@@ -60,7 +63,7 @@
   font-size: 11px; font-weight: bold; letter-spacing: 1.2px; text-transform: uppercase;
   padding: 3px 0; display: flex; align-items: center; gap: 6px;
 }
-.section-toggle:hover { color: var(--text); }
+.section-toggle:hover { color: var(--panel-text); }
 .chevron { font-size: 10px; transition: transform 0.15s; display: inline-block; }
 .collapsed .chevron { transform: rotate(-90deg); }
 .collapsed .room-list, .collapsed .sidebar-empty { display: none; }
@@ -73,7 +76,7 @@
 }
 .room-item:hover { background: var(--bg-hover); }
 .room-item.active { background: var(--bg); color: var(--text); font-weight: bold; border-left-color: var(--accent); }
-.room-item .room-hash { color: var(--faint); font-weight: bold; flex-shrink: 0; }
+.room-item .room-hash { color: var(--panel-muted); font-weight: bold; flex-shrink: 0; }
 .room-item.active .room-hash { color: var(--accent-text); }
 .room-item .room-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .room-item.unread .room-name { font-weight: bold; color: var(--text); }
@@ -91,7 +94,7 @@
 }
 .profile-main {
   flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px;
-  background: transparent; border: none; color: var(--text); text-align: left;
+  background: transparent; border: none; color: var(--panel-text); text-align: left;
   padding: 4px; border-radius: 6px;
 }
 .profile-main:hover { background: var(--bg-hover); }
@@ -100,7 +103,7 @@
 .profile-text { min-width: 0; display: flex; flex-direction: column; }
 .profile-name { font-size: 14px; font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .profile-status { font-size: 12px; color: var(--panel-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#logout-btn { color: var(--muted); font-size: 12px; border: 1px solid var(--border-strong); flex-shrink: 0; }
+#logout-btn { color: var(--panel-muted); font-size: 12px; border: 1px solid var(--border-strong); flex-shrink: 0; }
 .sidebar-backdrop { display: none; }
 
 /* Main column */
