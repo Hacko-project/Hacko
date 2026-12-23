@@ -118,6 +118,39 @@ func (c *ConsensusEngine) RecordObservation(ip string, rm RequestMetrics) {
 	}
 }
 
+// RecordAbuse is the Hacko path: Hacko reports a rate limit
+// hit, the score drops a step, repeat abuse blocks the IP and
+// the update gossips to peer servers.
+func (c *ConsensusEngine) RecordAbuse(ip string, weight float64) (float64, bool) {
+	if c == nil || ip == "" {
+		return 0, false
+	}
+	score, blocked := c.scorer.RecordAbuse(ip, weight)
+	if blocked && c.metrics != nil && c.metrics.ConsensusBlocks != nil {
+		c.metrics.ConsensusBlocks.Inc()
+	}
+	update := c.gossip.CreateScoreUpdate(ip, score, c.peerID)
+	c.gossip.PropagateUpdate(update)
+	if c.metrics != nil && c.metrics.ConsensusGossipMessages != nil {
+		c.metrics.ConsensusGossipMessages.Inc()
+	}
+	return score, blocked
+}
+
+func (c *ConsensusEngine) BlockedIPs() []string {
+	if c == nil {
+		return []string{}
+	}
+	return c.scorer.BlockedIPs()
+}
+
+func (c *ConsensusEngine) IsBlocked(ip string) bool {
+	if c == nil {
+		return false
+	}
+	return c.scorer.IsBlocked(ip)
+}
+
 func (c *ConsensusEngine) CheckConsensus(ip string) (bool, string) {
 	if c == nil {
 		return false, ""
@@ -186,6 +219,7 @@ func (c *ConsensusEngine) Stats() map[string]interface{} {
 		"consensusPeerCount": c.gossip.PeerCount(),
 		"enabled":            c.config.Enabled,
 		"threshold":          c.config.Threshold,
+		"blockedCount":       len(c.scorer.BlockedIPs()),
 	}
 }
 

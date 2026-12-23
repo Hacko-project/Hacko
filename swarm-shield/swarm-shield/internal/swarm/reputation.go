@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -199,6 +200,57 @@ func (rs *ReputationScorer) Recover(ip string) {
 	}
 }
 
+// RecordAbuse drops a score a step at a time, so one rate
+// limit hit never blocks a real person sharing an address.
+// About four reports take a fresh address under the default
+// threshold. Returns the new score and whether it is blocked.
+func (rs *ReputationScorer) RecordAbuse(ip string, weight float64) (float64, bool) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if weight <= 0 {
+		weight = 1
+	}
+	if weight > 5 {
+		weight = 5
+	}
+	maxReputations := rs.config.MaxReputations
+	if maxReputations <= 0 {
+		maxReputations = 1_000_000
+	}
+	if len(rs.reputations) >= maxReputations {
+		rs.evictOldest()
+	}
+	entry, exists := rs.reputations[ip]
+	if !exists {
+		entry = &ReputationEntry{IP: ip, Score: rs.config.MaxScore,
+			LastUpdated: time.Now(), LastDecay: time.Now()}
+		rs.reputations[ip] = entry
+	}
+	entry.Score -= 0.07 * weight
+	if entry.Score < rs.config.MinScore {
+		entry.Score = rs.config.MinScore
+	}
+	entry.LastUpdated = time.Now()
+	if entry.Score < rs.config.Threshold && !entry.Blocked {
+		entry.Blocked = true
+		entry.BlockCount++
+	}
+	return entry.Score, entry.Blocked
+}
+
+func (rs *ReputationScorer) BlockedIPs() []string {
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	out := []string{}
+	for ip, entry := range rs.reputations {
+		if entry.Blocked {
+			out = append(out, ip)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (rs *ReputationScorer) IsBlocked(ip string) bool {
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
@@ -294,6 +346,14 @@ func (rs *ReputationScorer) UpdateFromGossip(update ScoreUpdate) error {
 
 	oldScore := entry.Score
 	entry.Score = oldScore*0.6 + update.Score*0.4
+	if entry.Score < rs.config.Threshold {
+		if !entry.Blocked {
+			entry.BlockCount++
+		}
+		entry.Blocked = true
+	} else if entry.Score > rs.config.Threshold {
+		entry.Blocked = false
+	}
 	if entry.Score > rs.config.MaxScore {
 		entry.Score = rs.config.MaxScore
 	}

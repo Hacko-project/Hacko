@@ -167,6 +167,132 @@ async function startHacko(port, extraEnv) {
   run.child.kill('SIGTERM');
   await sleep(300);
 
+
+  // Real Go service, when Go is here: Hacko reports signup
+  // abuse, reputation drops, the address gets blocked in
+  // Hacko, and a different address still signs up. Node and
+  // C++ both, same path Actions uses.
+  const goBin = ['/tmp/go/bin/go', 'go'].find(g => {
+    try { execFileSync(g, ['version'], { stdio: 'ignore' });
+      return true; } catch (e) { return false; }
+  });
+  async function csrfFor(port, ip) {
+    const home = await fetch('http://127.0.0.1:' + port + '/',
+      { headers: { 'X-Forwarded-For': ip } });
+    await home.text();
+    return (home.headers.getSetCookie() || [])
+      .map(c => c.split(';')[0])
+      .find(c => c.startsWith('hacko_csrf='));
+  }
+  async function signup(port, ip, name, csrf) {
+    const res = await fetch('http://127.0.0.1:' + port +
+      '/api/signup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json',
+          Origin: 'http://127.0.0.1:' + port,
+          'X-Forwarded-For': ip, Cookie: csrf,
+          'X-CSRF-Token': csrf.split('=')[1] },
+        body: JSON.stringify({ username: name,
+          displayName: name, password: 'password123' })
+      });
+    await res.text();
+    return res.status;
+  }
+  async function abuseBlocks(port, label) {
+    const badIp = '198.51.100.30';
+    const csrf = await csrfFor(port, badIp);
+    let status = 0;
+    // 10 signups pass the bucket, then refusals report abuse.
+    for (let i = 0; i < 16; i++) {
+      status = await signup(port, badIp, label + i, csrf);
+      await sleep(260);
+    }
+    check(label + ': signup flood refused', status === 429);
+    let blocked = 0;
+    for (let i = 0; i < 25 && !blocked; i++) {
+      const h = await (await fetch(
+        'http://127.0.0.1:' + port + '/api/health')).json();
+      blocked = h.swarmShield && h.swarmShield.blocked;
+      if (!blocked) await sleep(300);
+    }
+    check(label + ': go reputation block read back by hacko',
+      blocked >= 1);
+    const meBad = await fetch('http://127.0.0.1:' + port +
+      '/api/me', { headers: { 'X-Forwarded-For': badIp } });
+    await meBad.text();
+    check(label + ': blocked address refused', meBad.status === 429);
+    const goodIp = '198.51.100.31';
+    const goodCsrf = await csrfFor(port, goodIp);
+    const good = await signup(port, goodIp, label + 'good', goodCsrf);
+    check(label + ': other address still signs up',
+      good === 200 || good === 201);
+  }
+  if (goBin) {
+    const goTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-go-'));
+    const realBin = path.join(goTmp, 'swarm-shield-bin');
+    execFileSync(goBin, ['build', '-o', realBin, '.'], {
+      cwd: app,
+      env: Object.assign({}, process.env, {
+        GOCACHE: path.join(os.homedir(), '.cache', 'go-build'),
+        GOPATH: path.join(os.homedir(), '.cache', 'gopath'),
+        TMPDIR: goTmp
+      })
+    });
+    run = await startHacko(18744, {
+      HACKO_SWARM_SHIELD: '1',
+      HACKO_SWARM_SHIELD_BIN: realBin,
+      HACKO_SWARM_SHIELD_PORT: '18084'
+    });
+    await abuseBlocks(18744, 'node');
+    run.child.kill('SIGTERM');
+    await sleep(500);
+
+    // C++ with the Go service already running beside it, the
+    // Actions shape: secret shared, Hacko polls and reports.
+    const swarmChild = spawn(realBin, [], {
+      cwd: app,
+      env: Object.assign({}, process.env, {
+        HOST: '127.0.0.1', PORT: '18085',
+        HACKO_SHIELD_SECRET: 'test-shared-secret',
+        CONSENSUS_ENABLED: 'true'
+      }),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const cppTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hacko-cpp-'));
+    fs.mkdirSync(path.join(cppTmp, 'uploads'));
+    const cpp = spawn(path.join(root, 'hacko-server'), [], {
+      cwd: root,
+      env: Object.assign({}, process.env, {
+        PORT: '18745', HOST: '127.0.0.1',
+        DATA_FILE: path.join(cppTmp, 'data.db'),
+        UPLOAD_DIR: path.join(cppTmp, 'uploads'),
+        HACKO_TURN_AUTOSTART: '0',
+        HACKO_SWARM_SHIELD: '1',
+        HACKO_SWARM_SHIELD_PORT: '18085',
+        HACKO_SHIELD_SECRET: 'test-shared-secret'
+      }),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let cppLog = '';
+    cpp.stdout.on('data', d => { cppLog += d; });
+    cpp.stderr.on('data', d => { cppLog += d; });
+    let cppHealth = null;
+    for (let i = 0; i < 50 && !cppHealth; i++) {
+      try {
+        const res = await fetch('http://127.0.0.1:18745/api/health');
+        if (res.ok) cppHealth = await res.json();
+      } catch (e) {}
+      if (!cppHealth) await sleep(200);
+    }
+    check('cpp serves with swarm beside it', !!cppHealth);
+    if (cppHealth) await abuseBlocks(18745, 'cpp');
+    cpp.kill('SIGTERM');
+    swarmChild.kill('SIGTERM');
+    await sleep(500);
+  } else {
+    console.log('skip - no Go here, real go path not run');
+  }
+
   console.log(passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

@@ -309,6 +309,103 @@ function turnInfo() {
 let swarmChild = null;
 let swarmReady = false;
 let swarmStopping = false;
+// Hacko talks to the Go service: rate limit hits are reported
+// to it, its reputation score drops, repeat abuse blocks the
+// address, and Hacko reads the blocked list back and refuses
+// those addresses. If the Go service is down Hacko fails open
+// on its own built in limits, never the other way round.
+let swarmSecret = process.env.HACKO_SHIELD_SECRET ||
+  process.env.HACKO_SWARM_SHIELD_SECRET || '';
+const swarmBlocked = new Set();
+let swarmReports = 0;
+let swarmPollTimer = null;
+let swarmPollOk = false;
+const swarmReportAt = new Map();
+function swarmClientOn() {
+  return process.env.HACKO_SWARM_SHIELD === '1' ||
+    !!process.env.HACKO_SWARM_SHIELD_URL;
+}
+function swarmBase() {
+  const url = String(process.env.HACKO_SWARM_SHIELD_URL || '')
+    .replace(/\/$/, '');
+  if (url) return url;
+  return 'http://' + swarmHost + ':' + swarmPort;
+}
+function swarmRequest(method, pathName, body, done) {
+  let target;
+  try { target = new URL(swarmBase() + pathName); }
+  catch (e) { if (done) done(null); return; }
+  const data = body ? JSON.stringify(body) : '';
+  const lib = target.protocol === 'https:' ? require('https') : http;
+  const req = lib.request({
+    hostname: target.hostname, port: target.port,
+    path: target.pathname + target.search, method, timeout: 1500,
+    headers: Object.assign({ 'Content-Type': 'application/json' },
+      swarmSecret ? { 'X-Hacko-Shield-Secret': swarmSecret } : {},
+      data ? { 'Content-Length': Buffer.byteLength(data) } : {})
+  }, (res) => {
+    let text = '';
+    res.on('data', d => { text += d; if (text.length > 262144) req.destroy(); });
+    res.on('end', () => {
+      let json = null;
+      try { json = JSON.parse(text); } catch (e) {}
+      if (done) done(res.statusCode === 200 ? json : null);
+    });
+  });
+  req.on('error', () => { if (done) done(null); });
+  req.on('timeout', () => req.destroy());
+  if (data) req.write(data);
+  req.end();
+}
+function swarmPollBlocked() {
+  if (!swarmClientOn() || swarmStopping) return;
+  swarmRequest('GET', '/api/hacko/blocked', null, (json) => {
+    if (json && Array.isArray(json.blocked)) {
+      swarmBlocked.clear();
+      for (const ip of json.blocked.slice(0, 100000))
+        swarmBlocked.add(String(ip));
+      swarmPollOk = true;
+      if (!swarmReady) {
+        swarmReady = true;
+        console.log('Swarm Shield running at ' + swarmBase() +
+          ' (Hacko reports abuse to it).');
+      }
+    } else if (swarmPollOk) {
+      swarmPollOk = false;
+      swarmReady = false;
+      swarmBlocked.clear();
+      console.error('Swarm Shield stopped answering. ' +
+        'Hacko keeps running on its built in protection.');
+    }
+  });
+}
+function startSwarmClient() {
+  if (!swarmClientOn() || swarmPollTimer) return;
+  swarmPollBlocked();
+  swarmPollTimer = setInterval(swarmPollBlocked, 2000);
+  swarmPollTimer.unref();
+}
+// Called when a rate limit refuses a request. Only keys that
+// end in an address are reported, throttled per address, so a
+// flood cannot turn into a flood of reports.
+function shieldReportFromKey(key) {
+  if (!swarmClientOn()) return;
+  const m = String(key).match(
+    /(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]*:[0-9a-fA-F:]+)$/);
+  if (!m) return;
+  const ip = m[1].replace(/^::ffff:/, '');
+  const now = Date.now();
+  if (now - (swarmReportAt.get(ip) || 0) < 200) return;
+  swarmReportAt.set(ip, now);
+  if (swarmReportAt.size > 10000) swarmReportAt.clear();
+  swarmReports++;
+  swarmRequest('POST', '/api/hacko/abuse',
+    { ip, kind: String(key).split(':')[0], weight: 1 },
+    () => swarmPollBlocked());
+}
+function shieldBlockedIp(ip) {
+  return !!ip && swarmBlocked.has(String(ip).replace(/^::ffff:/, ''));
+}
 const swarmPort = Number(process.env.HACKO_SWARM_SHIELD_PORT || 8080);
 const swarmHost = process.env.HACKO_SWARM_SHIELD_HOST || '127.0.0.1';
 function swarmBinPath() {
@@ -319,7 +416,10 @@ function swarmBinPath() {
   return path.join(__dirname, 'swarm-shield', 'swarm-shield', name);
 }
 function startSwarmShield() {
+  startSwarmClient();
   if (process.env.HACKO_SWARM_SHIELD !== '1') return;
+  if (!swarmSecret)
+    swarmSecret = crypto.randomBytes(32).toString('hex');
   if (swarmPort === Number(PORT) || swarmPort === turnPort) {
     console.error('Swarm Shield: port ' + swarmPort +
       ' is Hacko or TURN. Pick another HACKO_SWARM_SHIELD_PORT.');
@@ -335,9 +435,8 @@ function startSwarmShield() {
   const env = Object.assign({}, process.env, {
     HOST: swarmHost,
     PORT: String(swarmPort),
-    POSTGRES_ENABLED: process.env.POSTGRES_ENABLED || 'false',
-    REDIS_ENABLED: process.env.REDIS_ENABLED || 'false',
-    CONSENSUS_ENABLED: process.env.CONSENSUS_ENABLED || 'false'
+    CONSENSUS_ENABLED: process.env.CONSENSUS_ENABLED || 'true',
+    HACKO_SHIELD_SECRET: swarmSecret
   });
   if (process.env.HACKO_SWARM_SHIELD_JWT_SECRET && !env.JWT_SECRET)
     env.JWT_SECRET = process.env.HACKO_SWARM_SHIELD_JWT_SECRET;
@@ -376,6 +475,7 @@ function startSwarmShield() {
       res.resume();
       if (res.statusCode === 200) {
         swarmReady = true;
+        swarmPollBlocked();
         console.log('Swarm Shield running at http://' + swarmHost +
           ':' + swarmPort);
       } else if (++tries < 10) setTimeout(check, 500).unref();
@@ -393,6 +493,8 @@ function startSwarmShield() {
 }
 function stopSwarmShield() {
   swarmStopping = true;
+  if (swarmPollTimer) clearInterval(swarmPollTimer);
+  swarmPollTimer = null;
   if (swarmChild) {
     try { swarmChild.kill('SIGTERM'); } catch (e) {}
     swarmChild = null;
@@ -403,7 +505,8 @@ function swarmInfo() {
   // Protection is built in and always on. goService is the
   // optional Go service beside Hacko, 0 when it is not running.
   return { on: true, level: shieldLevelNow,
-    goService: swarmReady ? swarmPort : 0 };
+    goService: swarmReady ? swarmPort : 0,
+    blocked: swarmBlocked.size, reports: swarmReports };
 }
 function turnIceServers(user) {
   if (!turnHost || !turnSecret || !turnReady) return [];
@@ -1069,7 +1172,7 @@ function rateAllow(key, limit, windowSec) {
     for (const [k, b] of rateMap)
       if (now - b.last > 3600000) rateMap.delete(k);
   }
-  if (bucket.tokens < 1) return false;
+  if (bucket.tokens < 1) { shieldReportFromKey(key); return false; }
   bucket.tokens -= 1;
   return true;
 }
@@ -2461,7 +2564,7 @@ function secureCookieSuffix(req) {
     requestOrigin(req).startsWith('https://') ? '; Secure' : '';
 }
 function clientIp(req) {
-  const fallback = (req.socket && req.socket.remoteAddress) || '';
+  const fallback = (req && req.socket && req.socket.remoteAddress) || '';
   if (!trustProxy()) return fallback;
   for (const name of ['cf-connecting-ip', 'x-forwarded-for']) {
     const value = firstHeader(req, name);
@@ -2571,7 +2674,7 @@ function startSession(req, user, opts) {
   db.sessions[hash] = {
     userId: user.id, csrfHash: sha256Hex(csrf), created: Date.now(),
     expires,
-    ip: (req && req.socket.remoteAddress) || '',
+    ip: clientIp(req),
     userAgent: String((req && req.headers['user-agent']) || '').slice(0, 200),
     remember, deviceId, deviceName, trustedDevice
   };
@@ -6795,7 +6898,7 @@ async function handleOidcPublic(req, res, url) {
 async function handleScim(req, res, url, scimPath) {
   const method = req.method;
   const parts = scimPath.split('/').filter(Boolean);
-  const ip = req.socket.remoteAddress || '';
+  const ip = clientIp(req);
   if (!rateAllow('scim-ip:' + ip, 300, 60))
     return scimError(res, 429, 'Slow down a bit.');
   const stored = getExtra('scim:token', null);
@@ -7420,7 +7523,7 @@ function notifyInbox(userId, data) {
   return item;
 }
 function recordLoginFailure(user, req, reason) {
-  const ip = (req && req.socket.remoteAddress) || '';
+  const ip = clientIp(req);
   recordLogin(user, ip, false, req && req.headers['user-agent']);
   notifyInbox(user.id, {
     type: 'login_failure', title: 'Failed login attempt',
@@ -8530,7 +8633,7 @@ function workflowReactionTrigger(user, msg, emoji) {
 // Public auth routes: remembered accounts, magic links, QR login and
 // passkey login. Returns true when handled.
 async function handlePublicAuth(req, res, url, method, route, parts) {
-  const ip = req.socket.remoteAddress || '';
+  const ip = clientIp(req);
   const csrfGuard = () => {
     if (!checkOrigin(req) || !checkCsrf(req, null)) {
       audit('csrf_rejected', 'ip=' + ip);
@@ -9070,7 +9173,7 @@ async function handlePublicAuth(req, res, url, method, route, parts) {
 
 // Authenticated v2 and account memory routes. Returns true when handled.
 async function handleMemoryRoutes(req, res, url, user, method, route, parts) {
-  const ip = req.socket.remoteAddress || '';
+  const ip = clientIp(req);
   if (route === '/api/auth/devices' && method === 'GET') {
     const devices = trustedDevicesFor(user.id).map(deviceJson);
     sendJson(res, 200, { devices, trustedDevices: devices });
@@ -10714,7 +10817,7 @@ async function handleApi(req, res, url) {
   const method = req.method;
   const route = url.pathname;
   const parts = route.split('/').filter(Boolean);
-  const ip = req.socket.remoteAddress || '';
+  const ip = clientIp(req);
 
   if (route.startsWith('/api/scim/v2/') || route === '/api/scim/v2')
     return handleScim(req, res, url,
@@ -14297,6 +14400,15 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('Expires', '0');
     }
   } catch (e) {}
+  if (url.pathname !== '/api/health' &&
+      (url.pathname.startsWith('/api/') ||
+       url.pathname.startsWith('/oauth/') ||
+       url.pathname.startsWith('/scim/')) &&
+      shieldBlockedIp(clientIp(req))) {
+    res.setHeader('Retry-After', '60');
+    return sendError(res, 429,
+      'Too many attempts. Try again later.');
+  }
   try {
     if (url.pathname === '/.well-known/openid-configuration' ||
         url.pathname.startsWith('/oauth/')) {

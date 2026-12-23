@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -260,5 +261,66 @@ func TestConsensusAwareHandler(t *testing.T) {
 				t.Errorf("%s status = %d, want %d", tt.name, w.Code, tt.wantStatus)
 			}
 		})
+	}
+}
+
+func TestHackoEndpoints(t *testing.T) {
+	zapLogger, _ := zap.NewDevelopment()
+	cfg = config.Load()
+	cfg.HackoSecret = "test-secret"
+	defer func() { cfg.HackoSecret = "" }()
+	auditLogger := audit.NewLogger(zapLogger)
+	metricTracker := metrics.NewMetrics()
+	loadMonitor := load.NewMonitor(load.DefaultConfig())
+	rateLimiter := ratelimit.NewRateLimiterWithLoad(120, 20,
+		60000000000, auditLogger, loadMonitor, true)
+	defer rateLimiter.Stop()
+	consensusEngine = swarm.NewConsensusEngine(cfg.Consensus,
+		[]byte("consensus-secret"), metricTracker, auditLogger,
+		rateLimiter)
+	defer func() { consensusEngine = nil }()
+	authManager, err := auth.NewManager(cfg.Auth.JWTSecret,
+		cfg.Auth.JWTExpiry, cfg.Auth.Issuer, cfg.Auth.Audience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewAPIServer(cfg, auditLogger, metricTracker,
+		rateLimiter, loadMonitor, consensusEngine, authManager)
+	post := func(secret string) int {
+		req := httptest.NewRequest(http.MethodPost,
+			"/api/hacko/abuse",
+			bytes.NewBufferString(
+				`{"ip":"198.51.100.20","kind":"signup-ip","weight":1}`))
+		req.RemoteAddr = "127.0.0.1:1234"
+		if secret != "" {
+			req.Header.Set("X-Hacko-Shield-Secret", secret)
+		}
+		w := httptest.NewRecorder()
+		server.server.Handler.ServeHTTP(w, req)
+		return w.Code
+	}
+	if code := post(""); code != http.StatusForbidden {
+		t.Errorf("no secret: got %d want 403", code)
+	}
+	if code := post("wrong"); code != http.StatusForbidden {
+		t.Errorf("wrong secret: got %d want 403", code)
+	}
+	for i := 0; i < 5; i++ {
+		if code := post("test-secret"); code != http.StatusOK {
+			t.Fatalf("report %d: got %d want 200", i, code)
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet,
+		"/api/hacko/check?ip=198.51.100.20", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("X-Hacko-Shield-Secret", "test-secret")
+	w := httptest.NewRecorder()
+	server.server.Handler.ServeHTTP(w, req)
+	var body map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["blocked"] != true {
+		t.Errorf("check blocked = %v want true", body["blocked"])
 	}
 }

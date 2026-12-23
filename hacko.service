@@ -21,6 +21,12 @@ EnvironmentFile=-/opt/hacko/hacko.env
 # 49152-49451 udp. See SERVER.md, Calls and TURN.
 Environment=UPLOAD_DIR=/opt/hacko/data/uploads
 Environment=COOKIE_SECURE=1
+# Talk to Swarm Shield on 127.0.0.1:8080: Hacko reports rate
+# limit abuse and reads the blocked list back. Put the same
+# HACKO_SHIELD_SECRET in hacko.env for both units. If Swarm
+# Shield is not running Hacko carries on without it.
+Environment=HACKO_SWARM_SHIELD=1
+Environment=HACKO_SWARM_SHIELD_PORT=8080
 ExecStart=/opt/hacko/hacko-server
 Restart=always
 RestartSec=3

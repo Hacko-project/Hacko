@@ -36,8 +36,9 @@ What runs in it, all on by default, no setup:
 - Policy language, policies in the policies folder.
 - WebRTC peer signalling and mesh.
 - Swarm consensus: every IP gets a reputation score.
-  Rate limit hits, load shedding and bad proof of work
-  drop the score, under the threshold the IP is blocked.
+  Hacko rate limit reports, load shedding and bad proof of
+  work drop the score a step at a time, under the
+  threshold the IP is blocked and Hacko refuses it.
   Normal requests are never scored, so real people are
   not blocked. Scores decay back over time.
 - Gossip: with more than one server, blocked IPs are
@@ -52,10 +53,20 @@ What runs in it, all on by default, no setup:
   kept in memory, capped so a flood cannot grow it
   forever. No Postgres. Nothing survives a restart.
 
-It does not sit in front of Hacko and does not proxy Hacko
-traffic. Proof of work stays in the Go service only, Hacko
-signups use the built in rate limits so real people are not
-slowed down.
+It does not proxy Hacko traffic, Hacko talks to it
+directly. When a Hacko rate limit refuses a request, Hacko
+reports that address to Swarm Shield. Its reputation score
+drops a step each report, about four reports block the
+address, and Hacko reads the blocked list back every two
+seconds and refuses those addresses on API, OAuth and SCIM
+routes. One hit never blocks anyone. Scores decay back and
+blocks lift. If the Go service is down, Hacko fails open on
+its built in limits and picks the list up again when it
+returns. The report and blocked endpoints need the shared
+HACKO_SHIELD_SECRET, or loopback only when none is set.
+Proof of work stays in the Go service only, Hacko signups
+use the built in rate limits so real people are not slowed
+down.
 
 ## Left out, and why
 

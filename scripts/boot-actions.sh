@@ -40,6 +40,19 @@ else
   echo "Actions has no inbound UDP, so it cannot relay for outside users. Strict network calls may not connect here."
 fi
 
+# Swarm Shield Go service beside Hacko. Hacko reports rate
+# limit abuse to it and reads its blocked list back, so it
+# really protects Hacko traffic. One secret for this run,
+# shared by both, never printed. Set HACKO_SWARM_SHIELD=0
+# to skip the Go service; built in protection stays on.
+if [ "${HACKO_SWARM_SHIELD:-1}" != "0" ]; then
+  export HACKO_SWARM_SHIELD=1
+  if [ -z "${HACKO_SHIELD_SECRET:-}" ]; then
+    HACKO_SHIELD_SECRET=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    export HACKO_SHIELD_SECRET
+  fi
+fi
+
 PORT=3000 DATA_FILE="$PWD/data/hacko.db" UPLOAD_DIR="$PWD/data/uploads" ./hacko-server &
 SERVER_PID=$!
 SWARM_PID=""
@@ -60,8 +73,9 @@ echo "Hacko running on http://127.0.0.1:3000"
 
 # Swarm Shield beside Hacko, on 127.0.0.1:8080. Hacko works
 # without it, so a build or start failure here never stops the
-# run. The tunnel below only carries Hacko on 3000, Swarm Shield
-# stays local to this runner. Set HACKO_SWARM_SHIELD=0 to skip.
+# run. The tunnel below only carries Hacko on 3000, Swarm
+# Shield stays local to this runner and only Hacko talks to
+# it. Set HACKO_SWARM_SHIELD=0 to skip.
 if [ "${HACKO_SWARM_SHIELD:-1}" = "0" ]; then
   echo "Swarm Shield skipped (HACKO_SWARM_SHIELD=0)."
 elif command -v go > /dev/null 2>&1; then
@@ -76,7 +90,7 @@ elif command -v go > /dev/null 2>&1; then
       sleep 1
     done
     if [ -n "$SWARM_OK" ]; then
-      echo "Swarm Shield running on http://127.0.0.1:8080 (local to this runner)."
+      echo "Swarm Shield running on http://127.0.0.1:8080 (local to this runner, Hacko reports abuse to it)."
     else
       echo "Swarm Shield did not answer /healthz. Hacko carries on without it."
       cat swarm-shield.log || true

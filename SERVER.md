@@ -873,6 +873,12 @@ level.
 The Swarm Shield Go service is in the swarm-shield
 folder and runs beside Hacko on port 8080 where Go is
 available. Actions builds and starts it automatically, local
-to the runner. On a server use scripts/start-swarm-shield.sh
-or swarm-shield.service. No Grafana, Prometheus, Postgres,
+to the runner, with a shared secret made for the run. Hacko
+reports rate limit abuse to it, its reputation score drops a
+step per report, repeat abuse blocks the address, and Hacko
+reads the blocked list back and refuses those addresses. If
+it is down Hacko fails open on its built in limits. On a
+server use scripts/start-swarm-shield.sh or
+swarm-shield.service, with the same HACKO_SHIELD_SECRET in
+hacko.env for both units. No Grafana, Prometheus, Postgres,
 Redis or Docker anywhere. Plain detail in swarm-shield/HACKO.md.

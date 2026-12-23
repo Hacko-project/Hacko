@@ -7,10 +7,13 @@ Wants=network-online.target
 Type=simple
 User=hacko
 WorkingDirectory=/opt/hacko
-# Swarm Shield runs beside Hacko, never in front of it.
+# Swarm Shield runs beside Hacko. Hacko reports rate limit
+# abuse to it and reads its blocked list back, so it really
+# protects Hacko traffic without proxying it.
 # Hacko works without this unit. Port 8080, localhost only.
 # Put HACKO_SWARM_SHIELD_JWT_SECRET in hacko.env so its
-# tokens survive restarts.
+# tokens survive restarts, and HACKO_SHIELD_SECRET there too
+# so only Hacko can report abuse or read the blocked list.
 Environment=HACKO_SWARM_SHIELD_PORT=8080
 Environment=HACKO_SWARM_SHIELD_HOST=127.0.0.1
 EnvironmentFile=-/opt/hacko/hacko.env

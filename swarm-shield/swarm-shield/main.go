@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"log"
@@ -61,6 +62,7 @@ var (
 		peers map[string]time.Time
 	}{peers: make(map[string]time.Time)}
 
+	hackoReports    uint64
 	totalRequests   uint64
 	activePoWProofs uint64
 	p2pHits         uint64
@@ -155,6 +157,12 @@ func NewAPIServer(cfg *config.Config, auditLogger *audit.Logger, metricTracker *
 	mux.Handle("/healthz", requestID(secureHeaders(cors(healthHandler))))
 	mux.Handle("/readyz", requestID(secureHeaders(cors(http.HandlerFunc(s.handleReady)))))
 	mux.Handle("/api/consensus/gossip", requestID(secureHeaders(cors(requestSizeLimit(timeout(http.HandlerFunc(s.handleGossip)))))))
+	// Hacko integration: Hacko reports rate limit abuse here
+	// and reads the blocked list back, so this service really
+	// protects Hacko traffic. Loopback or shared secret only.
+	mux.Handle("/api/hacko/abuse", requestID(secureHeaders(requestSizeLimit(timeout(http.HandlerFunc(s.handleHackoAbuse))))))
+	mux.Handle("/api/hacko/blocked", requestID(secureHeaders(timeout(http.HandlerFunc(s.handleHackoBlocked)))))
+	mux.Handle("/api/hacko/check", requestID(secureHeaders(timeout(http.HandlerFunc(s.handleHackoCheck)))))
 	if cfg.Metrics.Enabled && cfg.Features.EnableMetrics {
 		mux.Handle(cfg.Metrics.Path, metricTracker.Handler())
 	}
@@ -198,11 +206,7 @@ func recordAbuse(ip string) {
 	if consensusEngine == nil || ip == "" {
 		return
 	}
-	consensusEngine.RecordObservation(ip, swarm.RequestMetrics{
-		RequestRate:        1000,
-		PoWVerified:        false,
-		ConnectionDuration: 50 * time.Millisecond,
-	})
+	consensusEngine.RecordAbuse(ip, 1)
 }
 
 func consensusAwareHandler(engine *swarm.ConsensusEngine, next http.Handler) http.Handler {
@@ -256,6 +260,104 @@ func (s *APIServer) handleGossip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// hackoAllowed guards the Hacko endpoints. With a shared
+// secret set, Hacko must send it. With none set, only this
+// machine may call them, which is the zero setup default:
+// Swarm Shield binds loopback beside Hacko.
+func hackoAllowed(r *http.Request) bool {
+	secret := ""
+	if cfg != nil {
+		secret = cfg.HackoSecret
+	}
+	if secret != "" {
+		got := r.Header.Get("X-Hacko-Shield-Secret")
+		return subtle.ConstantTimeCompare([]byte(got), []byte(secret)) == 1
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *APIServer) handleHackoAbuse(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !hackoAllowed(r) {
+		respondError(w, http.StatusForbidden, "not allowed")
+		return
+	}
+	if consensusEngine == nil {
+		respondError(w, http.StatusServiceUnavailable, "consensus off")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req struct {
+		IP     string  `json:"ip"`
+		Kind   string  `json:"kind"`
+		Weight float64 `json:"weight"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
+		net.ParseIP(req.IP) == nil {
+		respondError(w, http.StatusBadRequest, "bad ip")
+		return
+	}
+	atomic.AddUint64(&hackoReports, 1)
+	if metricTracker != nil && metricTracker.RateLimitHits != nil {
+		metricTracker.RateLimitHits.Inc()
+	}
+	score, blocked := consensusEngine.RecordAbuse(req.IP, req.Weight)
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"ok": true, "ip": req.IP, "score": score, "blocked": blocked,
+	})
+}
+
+func (s *APIServer) handleHackoBlocked(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !hackoAllowed(r) {
+		respondError(w, http.StatusForbidden, "not allowed")
+		return
+	}
+	blocked := []string{}
+	if consensusEngine != nil {
+		blocked = consensusEngine.BlockedIPs()
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"ok": true, "blocked": blocked, "count": len(blocked),
+		"hackoReports": atomic.LoadUint64(&hackoReports),
+	})
+}
+
+func (s *APIServer) handleHackoCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !hackoAllowed(r) {
+		respondError(w, http.StatusForbidden, "not allowed")
+		return
+	}
+	ip := r.URL.Query().Get("ip")
+	if net.ParseIP(ip) == nil {
+		respondError(w, http.StatusBadRequest, "bad ip")
+		return
+	}
+	blocked := consensusEngine != nil && consensusEngine.IsBlocked(ip)
+	score := 1.0
+	if consensusEngine != nil {
+		score = consensusEngine.GetScore(ip)
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{
+		"ok": true, "ip": ip, "score": score, "blocked": blocked,
+	})
 }
 
 type statusResponseWriter struct {
@@ -717,6 +819,7 @@ func (s *APIServer) handleStats(w http.ResponseWriter, r *http.Request) {
 		"currentDifficulty": difficultyCalc.CalculateDifficulty(),
 		"peerCount":         signalingStore.PeerCount(),
 		"rateLimiterKeys":   rateLimiter.KeyCount(),
+		"hackoReports":      atomic.LoadUint64(&hackoReports),
 	}
 
 	if loadMonitor != nil {

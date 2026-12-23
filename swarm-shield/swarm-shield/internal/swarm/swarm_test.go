@@ -182,3 +182,33 @@ func TestGossipProtocol_MaxPeers(t *testing.T) {
 		t.Errorf("PeerCount() = %d, want 2", gossip.PeerCount())
 	}
 }
+
+func TestRecordAbuseGradualBlock(t *testing.T) {
+	config := ConsensusConfig{Enabled: true, MaxScore: 1.0,
+		Threshold: 0.75, DecayInterval: 5 * time.Minute}
+	engine := NewConsensusEngine(config, []byte("test-secret"),
+		nil, nil, nil)
+	ip := "198.51.100.9"
+	if _, blocked := engine.RecordAbuse(ip, 1); blocked {
+		t.Error("one abuse report must not block")
+	}
+	blocked := false
+	for i := 0; i < 5 && !blocked; i++ {
+		_, blocked = engine.RecordAbuse(ip, 1)
+	}
+	if !blocked || !engine.IsBlocked(ip) {
+		t.Error("repeat abuse should block")
+	}
+	found := false
+	for _, got := range engine.BlockedIPs() {
+		if got == ip {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("blocked list should contain the IP")
+	}
+	if engine.IsBlocked("198.51.100.10") {
+		t.Error("other IP must stay unblocked")
+	}
+}

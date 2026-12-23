@@ -938,9 +938,149 @@ static std::string shieldLevel() {
   std::lock_guard<std::mutex> lock(g_rateMutex);
   return g_shieldLevel;
 }
+
+// Hacko talks to the Swarm Shield Go service when it is on
+// (HACKO_SWARM_SHIELD=1, as in Actions, or
+// HACKO_SWARM_SHIELD_URL set): rate limit hits are reported,
+// its reputation score drops, repeat abuse blocks the
+// address, and Hacko reads the blocked list back and refuses
+// those addresses. If it is down Hacko fails open on its own
+// built in limits.
+static std::mutex g_swarmMutex;
+static std::set<std::string> g_swarmBlocked;
+static std::map<std::string, long long> g_swarmReportAt;
+static std::atomic<bool> g_swarmReady{false};
+static std::atomic<long long> g_swarmReports{0};
+static std::atomic<int> g_swarmInFlight{0};
+static std::string swarmEnv(const char* name) {
+  const char* v = std::getenv(name);
+  return v ? std::string(v) : "";
+}
+static bool swarmClientOn() {
+  return swarmEnv("HACKO_SWARM_SHIELD") == "1" ||
+         !swarmEnv("HACKO_SWARM_SHIELD_URL").empty();
+}
+static std::string swarmBase() {
+  std::string url = swarmEnv("HACKO_SWARM_SHIELD_URL");
+  while (!url.empty() && url.back() == '/') url.pop_back();
+  if (!url.empty()) return url;
+  std::string host = swarmEnv("HACKO_SWARM_SHIELD_HOST");
+  if (host.empty()) host = "127.0.0.1";
+  std::string port = swarmEnv("HACKO_SWARM_SHIELD_PORT");
+  if (port.empty()) port = "8080";
+  return "http://" + host + ":" + port;
+}
+static int swarmPortNum() {
+  std::string port = swarmEnv("HACKO_SWARM_SHIELD_PORT");
+  int n = port.empty() ? 8080 : std::atoi(port.c_str());
+  return n > 0 ? n : 8080;
+}
+static bool swarmRequest(const std::string& method,
+                         const std::string& path,
+                         const std::string& body, Json& out) {
+  hc::Options opts;
+  opts.allowPrivate = true;
+  opts.timeoutSec = 2;
+  opts.maxRedirects = 0;
+  opts.maxBodyBytes = 262144;
+  std::vector<std::pair<std::string, std::string>> headers = {
+      {"Content-Type", "application/json"}};
+  std::string secret = swarmEnv("HACKO_SHIELD_SECRET");
+  if (secret.empty()) secret = swarmEnv("HACKO_SWARM_SHIELD_SECRET");
+  if (!secret.empty())
+    headers.emplace_back("X-Hacko-Shield-Secret", secret);
+  hc::Result res = hc::request(method, swarmBase() + path,
+                               headers, body, opts);
+  if (!res.error.empty() || res.status != 200) return false;
+  JsonParser parser(res.body);
+  return parser.parse(out) && out.type == Json::Obj;
+}
+static void swarmPollBlocked() {
+  if (!swarmClientOn()) return;
+  Json out;
+  if (swarmRequest("GET", "/api/hacko/blocked", "", out)) {
+    std::set<std::string> blocked;
+    const Json* list = out.find("blocked");
+    if (list && list->type == Json::Arr)
+      for (const Json& v : list->arr)
+        if (v.type == Json::Str && blocked.size() < 100000)
+          blocked.insert(v.str);
+    {
+      std::lock_guard<std::mutex> lock(g_swarmMutex);
+      g_swarmBlocked = blocked;
+    }
+    if (!g_swarmReady.exchange(true))
+      std::cout << "Swarm Shield running at " << swarmBase()
+                << " (Hacko reports abuse to it).\n" << std::flush;
+  } else if (g_swarmReady.exchange(false)) {
+    std::lock_guard<std::mutex> lock(g_swarmMutex);
+    g_swarmBlocked.clear();
+    std::cerr << "Swarm Shield stopped answering. Hacko keeps "
+                 "running on its built in protection.\n";
+  }
+}
+static void startSwarmClient() {
+  if (!swarmClientOn()) return;
+  std::thread([]() {
+    while (true) {
+      swarmPollBlocked();
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+    }
+  }).detach();
+}
+static bool shieldBlockedIp(const std::string& ip) {
+  if (ip.empty()) return false;
+  std::string clean = ip;
+  if (clean.rfind("::ffff:", 0) == 0) clean = clean.substr(7);
+  std::lock_guard<std::mutex> lock(g_swarmMutex);
+  return g_swarmBlocked.count(clean) > 0;
+}
+static void shieldReportFromKey(const std::string& key) {
+  if (!swarmClientOn()) return;
+  std::string ip;
+  size_t pos = key.rfind("ip:");
+  if (pos != std::string::npos) ip = key.substr(pos + 3);
+  else if (key.rfind("login-fail:", 0) == 0) {
+    size_t colon = key.rfind(':');
+    if (colon != std::string::npos) ip = key.substr(colon + 1);
+  }
+  if (ip.rfind("::ffff:", 0) == 0) ip = ip.substr(7);
+  if (ip.empty() || ip.size() > 45 ||
+      (ip.find('.') == std::string::npos &&
+       ip.find(':') == std::string::npos))
+    return;
+  for (char c : ip) {
+    bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+              (c >= 'A' && c <= 'F') || c == '.' || c == ':';
+    if (!ok) return;
+  }
+  long long now = nowMs();
+  {
+    std::lock_guard<std::mutex> lock(g_swarmMutex);
+    if (now - g_swarmReportAt[ip] < 200) return;
+    g_swarmReportAt[ip] = now;
+    if (g_swarmReportAt.size() > 10000) g_swarmReportAt.clear();
+  }
+  if (g_swarmInFlight >= 32) return;
+  g_swarmReports++;
+  std::string kind = key.substr(0, key.find(':'));
+  std::thread([ip, kind]() {
+    g_swarmInFlight++;
+    Json body = Json::object();
+    body.set("ip", Json::string(ip));
+    body.set("kind", Json::string(kind));
+    body.set("weight", Json::number(1));
+    Json out;
+    swarmRequest("POST", "/api/hacko/abuse",
+                 jsonStringify(body), out);
+    swarmPollBlocked();
+    g_swarmInFlight--;
+  }).detach();
+}
+
 // Token bucket: burst up to the limit, refill steady over the window.
 static bool rateAllow(const std::string& key, int limit, long long windowSec) {
-  std::lock_guard<std::mutex> lock(g_rateMutex);
+  std::unique_lock<std::mutex> lock(g_rateMutex);
   rateEvictLocked();
   int effective = shieldLimitLocked(limit);
   RateState& st = g_rate[key];
@@ -955,7 +1095,13 @@ static bool rateAllow(const std::string& key, int limit, long long windowSec) {
       (static_cast<double>(limit) / windowSec);
   st.tokens = std::min(static_cast<double>(effective), st.tokens + refill);
   st.tokenLastMs = now;
-  if (st.tokens < 1) return false;
+  if (st.tokens < 1) {
+    // Report after unlocking: shieldReportFromKey takes
+    // g_swarmMutex, never g_rateMutex.
+    lock.unlock();
+    shieldReportFromKey(key);
+    return false;
+  }
   st.tokens -= 1;
   return true;
 }
@@ -4098,7 +4244,7 @@ static bool handleAuthPublic(const Request& req, Response& out) {
 
   if ((route == "/api/auth/password-reset" ||
        route == "/api/auth/reset-password") && method == "POST") {
-    if (!rateAllow("password-reset-ip:" + req.ip, 20, 600)) {
+    if (!rateAllow("password-reset-ip:" + clientIp(req), 20, 600)) {
       out = errorResponse(429, "Too many attempts. Try again later.");
       return true;
     }
@@ -4198,7 +4344,7 @@ static bool handleAuthPublic(const Request& req, Response& out) {
     root.set("ok", Json::boolean(true));
     root.set("message", Json::string(
         "If that account exists, a sign in link was made."));
-    bool allowed = rateAllow("magic-ip:" + req.ip, 10, 600) &&
+    bool allowed = rateAllow("magic-ip:" + clientIp(req), 10, 600) &&
                    rateAllow("magic-user:" + username, 5, 600);
     if (allowed && validUsername(username)) {
       std::string token = randomHex(32);
@@ -4239,7 +4385,7 @@ static bool handleAuthPublic(const Request& req, Response& out) {
   }
 
   if (route == "/api/auth/magic/consume" && method == "POST") {
-    if (!rateAllow("magic-consume-ip:" + req.ip, 30, 600)) {
+    if (!rateAllow("magic-consume-ip:" + clientIp(req), 30, 600)) {
       out = errorResponse(429, "Too many attempts. Try again later.");
       return true;
     }
@@ -4326,7 +4472,7 @@ static bool handleAuthPublic(const Request& req, Response& out) {
   }
 
   if (route == "/api/auth/qr/start" && method == "POST") {
-    if (!rateAllow("qr-start-ip:" + req.ip, 20, 600)) {
+    if (!rateAllow("qr-start-ip:" + clientIp(req), 20, 600)) {
       out = errorResponse(429, "Too many attempts. Try again later.");
       return true;
     }
@@ -4394,7 +4540,7 @@ static bool handleAuthPublic(const Request& req, Response& out) {
   }
 
   if (route == "/api/auth/qr/claim" && method == "POST") {
-    if (!rateAllow("qr-claim-ip:" + req.ip, 30, 600)) {
+    if (!rateAllow("qr-claim-ip:" + clientIp(req), 30, 600)) {
       out = errorResponse(429, "Too many attempts. Try again later.");
       return true;
     }
@@ -4433,7 +4579,7 @@ static bool handleAuthPublic(const Request& req, Response& out) {
 
   if ((route == "/api/auth/passkey/login/options" ||
        route == "/api/auth/passkeys/login/options") && method == "POST") {
-    if (!rateAllow("passkey-ip:" + req.ip, 30, 600)) {
+    if (!rateAllow("passkey-ip:" + clientIp(req), 30, 600)) {
       out = errorResponse(429, "Too many attempts. Try again later.");
       return true;
     }
@@ -4478,7 +4624,7 @@ static bool handleAuthPublic(const Request& req, Response& out) {
 
   if ((route == "/api/auth/passkey/login/verify" ||
        route == "/api/auth/passkeys/login/verify") && method == "POST") {
-    if (!rateAllow("passkey-ip:" + req.ip, 30, 600)) {
+    if (!rateAllow("passkey-ip:" + clientIp(req), 30, 600)) {
       out = errorResponse(429, "Too many attempts. Try again later.");
       return true;
     }
@@ -4687,8 +4833,8 @@ static bool signupInviteOkLocked(const std::string& code,
   return false;
 }
 static Response handleSignup(const Request& req) {
-  if (!rateAllow("signup-ip:" + req.ip, 10, 3600) ||
-      !rateAllow("auth-ip:" + req.ip, 30, 600)) {
+  if (!rateAllow("signup-ip:" + clientIp(req), 10, 3600) ||
+      !rateAllow("auth-ip:" + clientIp(req), 30, 600)) {
     audit("signup_rate_limited", req.ip, "");
     return errorResponse(429, "Too many attempts. Try again later.");
   }
@@ -4780,7 +4926,7 @@ static Response handleSignup(const Request& req) {
   return res;
 }
 static Response handleLogin(const Request& req) {
-  if (!rateAllow("auth-ip:" + req.ip, 30, 600)) {
+  if (!rateAllow("auth-ip:" + clientIp(req), 30, 600)) {
     audit("login_rate_limited", req.ip, "");
     return errorResponse(429, "Too many attempts. Try again later.");
   }
@@ -8177,7 +8323,7 @@ static bool scimMemberIdsFrom(const Json& value,
   return true;
 }
 static Response handleScim(const Request& req) {
-  if (!rateAllow("scim-ip:" + req.ip, 600, 60))
+  if (!rateAllow("scim-ip:" + clientIp(req), 600, 60))
     return scimError(429, "Too many requests.");
   if (!scimAuthorized(req)) {
     audit("scim_auth_failed", req.ip, "");
@@ -9057,7 +9203,7 @@ static Json fileJson(const FileMeta& f) {
 }
 // Webhook post: no session or CSRF, token header only.
 static Response handleWebhookPost(const Request& req, const std::string& webhookId) {
-  if (!rateAllow("webhook-ip:" + req.ip, 120, 60) ||
+  if (!rateAllow("webhook-ip:" + clientIp(req), 120, 60) ||
       !rateAllow("webhook:" + webhookId, 60, 60))
     return errorResponse(429, "Slow down a bit.");
   std::string token = req.header("x-hacko-token");
@@ -13006,7 +13152,7 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
   }
   if (route == "/api/workflows/v2/trigger" && method == "POST") {
     if (!rateAllow("workflow-trigger:" + user.id, 30, 60) ||
-        !rateAllow("workflow-trigger-ip:" + req.ip, 60, 60))
+        !rateAllow("workflow-trigger-ip:" + clientIp(req), 60, 60))
       return featErr(out, 429, "Slow down a bit.");
     std::string type = trim(body.getStr("type", "reaction"));
     if (type != "reaction" && type != "keyword")
@@ -13218,7 +13364,7 @@ static bool handleParityV2(const Request& req, const AuthContext& auth,
   // ---- Push subscriptions and test send ----
   if (route == "/api/push/subscribe" && method == "POST") {
     if (!rateAllow("push-subscribe:" + user.id, 20, 3600) ||
-        !rateAllow("push-subscribe-ip:" + req.ip, 40, 3600))
+        !rateAllow("push-subscribe-ip:" + clientIp(req), 40, 3600))
       return featErr(out, 429, "Slow down a bit.");
     std::string endpoint = trim(body.getStr("endpoint"));
     const Json* keys = body.find("keys");
@@ -13761,6 +13907,15 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     Json shield = Json::object();
     shield.set("on", Json::boolean(true));
     shield.set("level", Json::string(shieldLevel()));
+    shield.set("goService", Json::number(
+        g_swarmReady ? swarmPortNum() : 0));
+    {
+      std::lock_guard<std::mutex> lock(g_swarmMutex);
+      shield.set("blocked", Json::number(
+          static_cast<double>(g_swarmBlocked.size())));
+    }
+    shield.set("reports", Json::number(
+        static_cast<double>(g_swarmReports.load())));
     root.set("swarmShield", shield);
     out = jsonResponse(200, root);
     return true;
@@ -14862,7 +15017,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     if (user.role == "guest")
       return featErr(out, 403, "Guests cannot join orgs.");
     if (!rateAllow("org-join:" + user.id, 30, 3600) ||
-        !rateAllow("org-join-ip:" + req.ip, 60, 3600))
+        !rateAllow("org-join-ip:" + clientIp(req), 60, 3600))
       return featErr(out, 429, "Slow down a bit.");
     std::string orgId = trim(body.getStr("orgId", body.getStr("id")));
     std::string code = toLower(trim(body.getStr("code")));
@@ -15151,7 +15306,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     }
     if (parts.size() == 4 && parts[3] == "join" && method == "POST") {
       if (!rateAllow("invite-join:" + user.id, 30, 3600) ||
-          !rateAllow("invite-join-ip:" + req.ip, 60, 3600))
+          !rateAllow("invite-join-ip:" + clientIp(req), 60, 3600))
         return featErr(out, 429, "Slow down a bit.");
       Channel updated;
       Json welcomeMsg;
@@ -16103,7 +16258,7 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
   }
   if (route == "/api/external/accept" && method == "POST") {
     if (!rateAllow("external-accept:" + user.id, 30, 60) ||
-        !rateAllow("external-accept-ip:" + req.ip, 60, 60))
+        !rateAllow("external-accept-ip:" + clientIp(req), 60, 60))
       return featErr(out, 429, "Slow down a bit.");
     std::string token = trim(body.getStr("token"));
     if (token.empty() || token.size() > 200)
@@ -16781,6 +16936,28 @@ static Response handleApi(const Request& req) {
   bool stateChanging = method != "GET" && method != "HEAD";
   std::vector<std::string> parts = pathParts(route);
 
+  if (route == "/api/health" && method == "GET") {
+    // Public like Node: ok, uptime and Swarm Shield state.
+    // No counts, nothing about users.
+    Json root = Json::object();
+    root.set("ok", Json::boolean(true));
+    root.set("uptimeSec", Json::number(
+        static_cast<double>(std::max(0LL, nowSec() - g_startedAtSec))));
+    Json shield = Json::object();
+    shield.set("on", Json::boolean(true));
+    shield.set("level", Json::string(shieldLevel()));
+    shield.set("goService", Json::number(
+        g_swarmReady ? swarmPortNum() : 0));
+    {
+      std::lock_guard<std::mutex> lock(g_swarmMutex);
+      shield.set("blocked", Json::number(
+          static_cast<double>(g_swarmBlocked.size())));
+    }
+    shield.set("reports", Json::number(
+        static_cast<double>(g_swarmReports.load())));
+    root.set("swarmShield", shield);
+    return jsonResponse(200, root);
+  }
   if (route.rfind("/api/auth/oidc/", 0) == 0 ||
       route == "/api/auth/sso/config") {
     return handleOidcPublic(req);
@@ -16808,7 +16985,7 @@ static Response handleApi(const Request& req) {
   if (method == "GET" && (route == "/api/me" || route == "/api/extras")) {
     std::string authz = req.header("authorization");
     if (authz.rfind("Bearer ", 0) == 0) {
-      if (!rateAllow("bearer-ip:" + req.ip, 120, 60))
+      if (!rateAllow("bearer-ip:" + clientIp(req), 120, 60))
         return errorResponse(429, "Slow down a bit.");
       std::string token = trim(authz.substr(7));
       if (!token.empty() && token.size() <= 200) {
@@ -18728,7 +18905,20 @@ static void handleConnection(int fd, std::string ip) {
     return;
   }
   g_requestSecure = requestSecure(req);
-  if (!rateAllow("general-ip:" + ip, 900, 60)) {
+  if (req.path != "/api/health" &&
+      (req.path.rfind("/api/", 0) == 0 ||
+       req.path.rfind("/oauth/", 0) == 0 ||
+       req.path.rfind("/scim/", 0) == 0) &&
+      shieldBlockedIp(clientIp(req))) {
+    Response blocked = errorResponse(
+        429, "Too many attempts. Try again later.");
+    blocked.headers.emplace_back("Retry-After", "60");
+    writeResponse(fd, req, blocked);
+    close(fd);
+    g_connections--;
+    return;
+  }
+  if (!rateAllow("general-ip:" + clientIp(req), 900, 60)) {
     writeResponse(fd, req, errorResponse(429, "Too many requests."));
     close(fd);
     g_connections--;
@@ -18795,6 +18985,7 @@ int main(int argc, char** argv) {
     }
   }
   std::thread(backgroundLoop).detach();
+  startSwarmClient();
   startHackoTurn();
   std::signal(SIGTERM, stopHackoTurnSignal);
   std::signal(SIGINT, stopHackoTurnSignal);

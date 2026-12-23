@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Start Swarm Shield beside Hacko. Hacko works without it.
+# Start Swarm Shield beside Hacko. Hacko reports rate limit
+# abuse to it and reads its blocked list back. Hacko works
+# without it, on its built in protection.
 # Builds it first if Go is here and the binary is missing.
 # Settings come from the Hacko environment, see swarm-shield/HACKO.md.
 set -e
@@ -33,6 +35,13 @@ fi
 # Pass Hacko settings through under the names Swarm Shield reads.
 # Anything already set in the environment wins.
 export HOST="${SWARM_SHIELD_HOST:-$HOST}"
+export CONSENSUS_ENABLED="${CONSENSUS_ENABLED:-true}"
+# Shared secret for the Hacko endpoints. Hacko must have the
+# same HACKO_SHIELD_SECRET. With none set, those endpoints
+# only answer on loopback, which is the default bind here.
+if [ -n "${HACKO_SHIELD_SECRET:-}" ]; then
+  export HACKO_SHIELD_SECRET
+fi
 export PORT
 if [ -n "${HACKO_SWARM_SHIELD_JWT_SECRET:-}" ] && [ -z "${JWT_SECRET:-}" ]; then
   export JWT_SECRET="$HACKO_SWARM_SHIELD_JWT_SECRET"

@@ -18,6 +18,10 @@ type Config struct {
 	Features  FeatureFlags
 	Load      LoadConfig
 	Consensus ConsensusConfig
+	// HackoSecret guards the /api/hacko/* endpoints Hacko uses
+	// to report abuse and read the blocked list. Empty means
+	// those endpoints only answer on loopback.
+	HackoSecret string
 }
 
 type ServerConfig struct {
@@ -213,6 +217,7 @@ func Load() *Config {
 			GoroutineLimit:       getIntEnv("LOAD_GOROUTINE_LIMIT", 50000),
 			GoroutineWarn:        getIntEnv("LOAD_GOROUTINE_WARN", 20000),
 		},
+		HackoSecret: getEnv("HACKO_SHIELD_SECRET", os.Getenv("HACKO_SWARM_SHIELD_SECRET")),
 		Consensus: ConsensusConfig{
 			Enabled:             getBoolEnv("CONSENSUS_ENABLED", true),
 			Secret:              os.Getenv("CONSENSUS_SECRET"),
