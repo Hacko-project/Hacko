@@ -2272,7 +2272,7 @@ const EXTRA_CHANNEL_KINDS = [
 const EXTRA_WORKSPACE_KINDS = [
   'user_group', 'bot_app', 'outgoing_webhook', 'canvas_template',
   'list_template', 'workflow_template', 'channel_template',
-  'custom_profile_field', 'org_chart', 'guest_access',
+  'custom_profile_field', 'profile_public', 'org_chart', 'guest_access',
   'external_directory', 'slash_directory', 'import_record'
 ];
 const EXTRA_ADMIN_KINDS = [
@@ -2429,6 +2429,10 @@ function extraCreateBlock(user, kind, room) {
 function extraWriteBlock(user, item, isDelete, patchData) {
   const scope = EXTRA_SCOPE[item.kind];
   if (user.banned) return [403, 'Your account is banned.'];
+  //edit pfp fields
+  if (item.kind === 'profile_public')
+    return item.ownerId === user.id ? null
+      : [403, 'You can only edit your own profile fields.'];
   if (scope === 'private')
     return item.ownerId === user.id ? null
       : [403, 'Only the owner can do that.'];
@@ -3191,6 +3195,10 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
       sendError(res, 400, 'Target is not valid.');
       return true;
     }
+    if (kind === 'profile_public' && targetId !== user.id) {
+      sendError(res, 403, 'You can only edit your own profile fields.');
+      return true;
+    }
     let data;
     if (body.data && typeof body.data === 'object' &&
         !Array.isArray(body.data)) {
@@ -3289,6 +3297,11 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
       created: Date.now(), updated: Date.now()
     };
     if (!Array.isArray(db.slackExtras)) db.slackExtras = [];
+    if (kind === 'profile_public' && db.slackExtras.some(e =>
+      e.kind === kind && e.ownerId === user.id && e.targetId === user.id)) {
+      sendError(res, 409, 'Profile fields already exist.');
+      return true;
+    }
     db.slackExtras.push(item);
     saveDb();
     audit('extra_created', 'user=' + user.username + ' kind=' + kind +
@@ -3339,6 +3352,11 @@ async function handleSlackRoutes(req, res, url, user, method, route, parts) {
         (body.targetId !== undefined &&
          typeof body.targetId !== 'string')) {
       sendError(res, 400, 'Item is not valid.');
+      return true;
+    }
+    if (item.kind === 'profile_public' && body.targetId !== undefined &&
+        body.targetId !== user.id) {
+      sendError(res, 403, 'You can only edit your own profile fields.');
       return true;
     }
     let patch = null;

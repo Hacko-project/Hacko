@@ -31,10 +31,11 @@
   }
   function when(ts) { return ts ? H.dateTimeLabel(ts) : ''; }
 
-  // ---- extras API ----
-  function extras(kind, room) {
+  // extras API
+  function extras(kind, room, targetId) {
     var path = '/api/extras?kind=' + encodeURIComponent(kind);
     if (room) path += '&room=' + encodeURIComponent(room);
+    if (targetId) path += '&targetId=' + encodeURIComponent(targetId);
     return H.api(path).then(function (d) { return arr(d.items); });
   }
   function createExtra(kind, room, targetId, data) {
@@ -2909,10 +2910,13 @@
       if (tab === 'profile') {
         var fields = [];
         var mine = [];
+        var legacy = [];
         try { fields = await extras('custom_profile_field'); } catch (e) { fail(e); }
-        try { mine = await extras('profile_extra'); } catch (e) { fail(e); }
-        var myExtra = mine[0] ? dataOf(mine[0]) : {};
-        out.innerHTML = note('Extra profile details. Admins define fields, everyone fills in their own.') +
+        try { mine = await extras('profile_public', null, state.me.id); } catch (e) { fail(e); }
+        try { legacy = await extras('profile_extra'); } catch (e) { fail(e); }
+        var myExtra = Object.assign({}, legacy[0] ? dataOf(legacy[0]) : {},
+          mine[0] ? dataOf(mine[0]) : {});
+        out.innerHTML = note('These details are visible to people in your workspace. Admins define optional fields; everyone fills in their own.') +
           '<div class="field-label">Your details</div>' +
           '<div class="sx-form-grid">' +
           '<label>Full name <input id="sx-pe-name" value="' + esc(myExtra.fullName || '') + '"></label>' +
@@ -2926,15 +2930,15 @@
               esc(myExtra[key] || '') + '"></label>';
           }).join('') + '</div>' +
           btn('Save my details', 'id="sx-pe-save"', true) +
-          '<div class="panel-section"><div class="field-label">Custom fields (admin)</div>' +
-          (fields.length ? fields.map(function (f) {
+          (H.isAdmin() ? '<div class="panel-section"><div class="field-label">Custom fields</div>' +
+            (fields.length ? fields.map(function (f) {
             return row(dataOf(f).label || 'Field', dataOf(f).hint || '',
               btn('Delete', 'data-sx-field-del="' + esc(f.id) + '"'));
           }).join('') : empty('No custom fields yet.')) +
           '<div class="sx-form-grid">' +
           '<label>Field label <input id="sx-field-label" placeholder="Team"></label>' +
           '<label>Hint <input id="sx-field-hint" placeholder="Your team name"></label></div>' +
-          btn('Add field', 'id="sx-field-add"') + '</div>';
+            btn('Add field', 'id="sx-field-add"') + '</div>' : '');
         out.querySelector('#sx-pe-save').onclick = async function () {
           var data = Object.assign({}, myExtra, {
             fullName: out.querySelector('#sx-pe-name').value.trim(),
@@ -2947,11 +2951,12 @@
           });
           try {
             if (mine[0]) await patchExtra(mine[0].id, data);
-            else await createExtra('profile_extra', null, null, data);
+            else await createExtra('profile_public', null, state.me.id, data);
             H.toast('Profile details saved');
           } catch (err) { fail(err); }
         };
-        out.querySelector('#sx-field-add').onclick = async function () {
+        var addProfileField = out.querySelector('#sx-field-add');
+        if (addProfileField) addProfileField.onclick = async function () {
           var label = out.querySelector('#sx-field-label').value.trim();
           if (!label) { H.toast('Write the label first.'); return; }
           try {

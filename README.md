@@ -112,3 +112,9 @@ counts and shows the first 50 rows of a table as stored, so
 encrypted fields look like random text. Password hashes, salts,
 token hashes and other credential values are hidden. Read only,
 admins only.
+
+# Cool Pics
+![alt text](<Screenshot 2026-12-22 103407.png>)
+![alt text](<Screenshot 2026-12-22 105729.png>)
+**NOTE: Pictures are beta. All things are subject to change.**
+
