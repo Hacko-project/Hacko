@@ -81,6 +81,18 @@ func (v *Validator) GenerateChallenge(difficulty int, clientIP string) (*Challen
 	}
 
 	v.mu.Lock()
+	if len(v.challenges) >= 50000 {
+		now := time.Now()
+		for k, old := range v.challenges {
+			if now.After(old.ExpiresAt) {
+				delete(v.challenges, k)
+			}
+		}
+		if len(v.challenges) >= 50000 {
+			v.mu.Unlock()
+			return nil, fmt.Errorf("too many open challenges")
+		}
+	}
 	v.challenges[token] = ch
 	v.mu.Unlock()
 
@@ -88,51 +100,43 @@ func (v *Validator) GenerateChallenge(difficulty int, clientIP string) (*Challen
 }
 
 func (v *Validator) Verify(token, nonce, clientIP string, difficulty int) bool {
-	if difficulty < 1 || difficulty > 6 {
+	// Stored difficulty wins. Caller supplied difficulty is
+	// ignored, so solving an easy proof cannot pass a hard
+	// challenge. Verify and consume happen under one lock, so
+	// parallel replays of one solution cannot all pass.
+	_ = difficulty
+	if token == "" || !isValidHexNonce(nonce) {
 		return false
 	}
-
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	dedupKey := token + ":" + nonce
-	v.mu.RLock()
 	if _, exists := v.dedup[dedupKey]; exists {
-		v.mu.RUnlock()
 		return false
 	}
-	v.mu.RUnlock()
-
-	v.mu.RLock()
 	challenge, exists := v.challenges[token]
-	v.mu.RUnlock()
-
 	if !exists {
 		return false
 	}
-
 	if time.Now().After(challenge.ExpiresAt) {
-		v.mu.Lock()
 		delete(v.challenges, token)
-		v.mu.Unlock()
 		return false
 	}
-
-	if challenge.ClientIP != "" && clientIP != "" && challenge.ClientIP != clientIP {
+	if challenge.ClientIP != clientIP {
 		return false
 	}
-
 	data := []byte(token + nonce)
 	hash := sha256.Sum256(data)
 	hashHex := hex.EncodeToString(hash[:])
-
-	for i := 0; i < difficulty && i < len(hashHex); i++ {
+	for i := 0; i < challenge.Difficulty && i < len(hashHex); i++ {
 		if hashHex[i] != '0' {
 			return false
 		}
 	}
-
-	v.mu.Lock()
-	v.dedup[dedupKey] = time.Now()
-	v.mu.Unlock()
-
+	delete(v.challenges, token)
+	if len(v.dedup) < 100000 {
+		v.dedup[dedupKey] = time.Now()
+	}
 	return true
 }
 

@@ -3,7 +3,10 @@ package swarm
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"math"
+	"net"
 	"sort"
 	"sync"
 	"time"
@@ -21,6 +24,7 @@ type ReputationScorer struct {
 	mu          sync.RWMutex
 	config      ConsensusConfig
 	reputations map[string]*ReputationEntry
+	seenGossip  map[string]time.Time
 	secretKey   []byte
 	peerID      string
 }
@@ -79,17 +83,37 @@ func NewReputationScorer(config ConsensusConfig, secretKey []byte) *ReputationSc
 		config.DecayInterval = 5 * time.Minute
 	}
 	if config.MaxReputations == 0 {
-		config.MaxReputations = 1000000
+		config.MaxReputations = 100000
 	}
 
 	return &ReputationScorer{
 		config:      config,
 		reputations: make(map[string]*ReputationEntry),
+		seenGossip:  make(map[string]time.Time),
 		secretKey:   secretKey,
 	}
 }
 
+// canonicalIP normalises reputation keys and refuses
+// loopback, unspecified and multicast addresses.
+func canonicalIP(raw string) (string, bool) {
+	ip := net.ParseIP(raw)
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() ||
+		ip.IsMulticast() {
+		return "", false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String(), true
+	}
+	return ip.String(), true
+}
+
 func (rs *ReputationScorer) Score(ip string, metrics RequestMetrics) float64 {
+	clean, ok := canonicalIP(ip)
+	if !ok {
+		return rs.config.MaxScore
+	}
+	ip = clean
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 
@@ -102,13 +126,12 @@ func (rs *ReputationScorer) Score(ip string, metrics RequestMetrics) float64 {
 
 	maxReputations := rs.config.MaxReputations
 	if maxReputations <= 0 {
-		maxReputations = 1_000_000
+		maxReputations = 100_000
 	}
-	if len(rs.reputations) >= maxReputations {
+	entry, exists := rs.reputations[ip]
+	if !exists && len(rs.reputations) >= maxReputations {
 		rs.evictOldest()
 	}
-
-	entry, exists := rs.reputations[ip]
 	if !exists {
 		entry = &ReputationEntry{
 			IP:          ip,
@@ -138,7 +161,13 @@ func (rs *ReputationScorer) Score(ip string, metrics RequestMetrics) float64 {
 	if entry.Score < rs.config.MinScore {
 		entry.Score = rs.config.MinScore
 	}
+	wasBlocked := entry.Blocked
+	entry.Blocked = entry.Score < rs.config.Threshold
+	if entry.Blocked && !wasBlocked {
+		entry.BlockCount++
+	}
 	entry.LastUpdated = time.Now()
+	entry.LastDecay = entry.LastUpdated
 	entry.Origin = rs.peerID
 	entry.OriginTS = entry.LastUpdated
 
@@ -197,38 +226,60 @@ func (rs *ReputationScorer) Decay() []ReputationEntry {
 
 	now := time.Now()
 	var changed []ReputationEntry
-	for _, entry := range rs.reputations {
-		if now.Sub(entry.LastDecay) >= rs.config.DecayInterval {
-			oldScore, oldBlocked := entry.Score, entry.Blocked
-			entry.Score = entry.Score*rs.config.DecayRate + rs.config.MaxScore*(1-rs.config.DecayRate)
-			if entry.Score > rs.config.MaxScore {
-				entry.Score = rs.config.MaxScore
-			}
-			if entry.Score < rs.config.MinScore {
-				entry.Score = rs.config.MinScore
-			}
-			entry.LastDecay = now
-			if entry.Blocked && entry.Score > rs.config.Threshold {
-				entry.Blocked = false
-			}
-			local := entry.Origin == "" || entry.Origin == rs.peerID
-			if local && (entry.Score != oldScore || entry.Blocked != oldBlocked) {
-				entry.Origin = rs.peerID
-				entry.OriginTS = now
-				entry.LastUpdated = now
-				changed = append(changed, *entry)
-			}
+	for ip, entry := range rs.reputations {
+		elapsed := now.Sub(entry.LastDecay)
+		if elapsed < rs.config.DecayInterval {
+			continue
+		}
+		intervals := int(elapsed / rs.config.DecayInterval)
+		oldScore, oldBlocked := entry.Score, entry.Blocked
+		factor := math.Pow(rs.config.DecayRate, float64(intervals))
+		entry.Score = rs.config.MaxScore -
+			(rs.config.MaxScore-entry.Score)*factor
+		if entry.Score > rs.config.MaxScore-0.001 {
+			entry.Score = rs.config.MaxScore
+		}
+		if entry.Score < rs.config.MinScore {
+			entry.Score = rs.config.MinScore
+		}
+		// Preserve the remainder so timing does not drift.
+		entry.LastDecay = entry.LastDecay.Add(
+			time.Duration(intervals) * rs.config.DecayInterval)
+		if entry.Blocked && entry.Score >= rs.config.Threshold {
+			entry.Blocked = false
+		}
+		local := entry.Origin == "" || entry.Origin == rs.peerID
+		if local && (entry.Score != oldScore || entry.Blocked != oldBlocked) {
+			entry.Origin = rs.peerID
+			entry.OriginTS = now
+			entry.LastUpdated = now
+			changed = append(changed, *entry)
+		}
+		// Fully recovered entries leave the map. The gossip
+		// copy above still carries the recovery to peers.
+		if !entry.Blocked && entry.Score >= rs.config.MaxScore {
+			delete(rs.reputations, ip)
 		}
 	}
 	return changed
 }
 
 func (rs *ReputationScorer) Recover(ip string) (ReputationEntry, bool) {
+	clean, ok := canonicalIP(ip)
+	if !ok {
+		return ReputationEntry{}, false
+	}
+	ip = clean
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 
 	if entry, exists := rs.reputations[ip]; exists {
-		entry.Score = rs.config.MaxScore * 0.8
+		entry.Score = math.Max(rs.config.MaxScore*0.8,
+			rs.config.Threshold+0.05)
+		if entry.Score > rs.config.MaxScore {
+			entry.Score = rs.config.MaxScore
+		}
+		entry.LastDecay = time.Now()
 		entry.Blocked = false
 		entry.BlockCount = 0
 		entry.LastUpdated = time.Now()
@@ -244,22 +295,26 @@ func (rs *ReputationScorer) Recover(ip string) (ReputationEntry, bool) {
 // About four reports take a fresh address under the default
 // threshold. Returns the new score and whether it is blocked.
 func (rs *ReputationScorer) RecordAbuse(ip string, weight float64) (float64, bool) {
+	clean, ok := canonicalIP(ip)
+	if !ok {
+		return rs.config.MaxScore, false
+	}
+	ip = clean
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	if weight <= 0 {
+	// One report is one step, whoever asks. About four
+	// reports block, one never does.
+	if weight <= 0 || weight > 1 || math.IsNaN(weight) {
 		weight = 1
-	}
-	if weight > 5 {
-		weight = 5
 	}
 	maxReputations := rs.config.MaxReputations
 	if maxReputations <= 0 {
-		maxReputations = 1_000_000
-	}
-	if len(rs.reputations) >= maxReputations {
-		rs.evictOldest()
+		maxReputations = 100_000
 	}
 	entry, exists := rs.reputations[ip]
+	if !exists && len(rs.reputations) >= maxReputations {
+		rs.evictOldest()
+	}
 	if !exists {
 		entry = &ReputationEntry{IP: ip, Score: rs.config.MaxScore,
 			LastUpdated: time.Now(), LastDecay: time.Now()}
@@ -270,6 +325,7 @@ func (rs *ReputationScorer) RecordAbuse(ip string, weight float64) (float64, boo
 		entry.Score = rs.config.MinScore
 	}
 	entry.LastUpdated = time.Now()
+	entry.LastDecay = entry.LastUpdated
 	entry.Origin = rs.peerID
 	entry.OriginTS = entry.LastUpdated
 	if entry.Score < rs.config.Threshold && !entry.Blocked {
@@ -293,6 +349,9 @@ func (rs *ReputationScorer) BlockedIPs() []string {
 }
 
 func (rs *ReputationScorer) IsBlocked(ip string) bool {
+	if clean, ok := canonicalIP(ip); ok {
+		ip = clean
+	}
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
 
@@ -303,6 +362,9 @@ func (rs *ReputationScorer) IsBlocked(ip string) bool {
 }
 
 func (rs *ReputationScorer) GetScore(ip string) float64 {
+	if clean, ok := canonicalIP(ip); ok {
+		ip = clean
+	}
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
 
@@ -316,9 +378,14 @@ func (rs *ReputationScorer) Block(ip string) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 
+	if clean, ok := canonicalIP(ip); ok {
+		ip = clean
+	}
 	if entry, exists := rs.reputations[ip]; exists {
+		if !entry.Blocked {
+			entry.BlockCount++
+		}
 		entry.Blocked = true
-		entry.BlockCount++
 		if entry.BlockCount < 0 {
 			entry.BlockCount = int(^uint(0) >> 1)
 		}
@@ -343,12 +410,24 @@ func (rs *ReputationScorer) evictOldest() {
 	if len(rs.reputations) == 0 {
 		return
 	}
+	// Unblocked entries go first, so a flood of new
+	// addresses cannot evict a live block. Blocked entries
+	// only go when every entry is blocked.
 	var oldestIP string
 	var oldestTime time.Time
-	for ip, entry := range rs.reputations {
-		if oldestIP == "" || entry.LastUpdated.Before(oldestTime) {
-			oldestIP = ip
-			oldestTime = entry.LastUpdated
+	for _, wantBlocked := range []bool{false, true} {
+		oldestIP = ""
+		for ip, entry := range rs.reputations {
+			if entry.Blocked != wantBlocked {
+				continue
+			}
+			if oldestIP == "" || entry.LastUpdated.Before(oldestTime) {
+				oldestIP = ip
+				oldestTime = entry.LastUpdated
+			}
+		}
+		if oldestIP != "" {
+			break
 		}
 	}
 	if oldestIP != "" {
@@ -381,8 +460,33 @@ func (rs *ReputationScorer) UpdateFromGossip(update ScoreUpdate) error {
 	if update.Timestamp.After(now.Add(5*time.Minute)) || update.Timestamp.Before(now.Add(-5*time.Minute)) {
 		return fmt.Errorf("timestamp outside clock skew window")
 	}
-	if update.IP == "" {
-		return fmt.Errorf("missing ip")
+	cleanIP, ok := canonicalIP(update.IP)
+	if !ok {
+		return fmt.Errorf("bad ip")
+	}
+	update.IP = cleanIP
+	if update.OriginTS.IsZero() ||
+		update.OriginTS.After(now.Add(5*time.Minute)) ||
+		update.OriginTS.Before(now.Add(-7*24*time.Hour)) {
+		return fmt.Errorf("origin timestamp out of range")
+	}
+	if math.IsNaN(update.Score) || math.IsInf(update.Score, 0) {
+		return fmt.Errorf("bad score")
+	}
+	// Exact replay of a signed update is ignored.
+	replayKey := hex.EncodeToString(update.Signature)
+	if _, seen := rs.seenGossip[replayKey]; seen {
+		return nil
+	}
+	if len(rs.seenGossip) >= 100000 {
+		for k, at := range rs.seenGossip {
+			if now.Sub(at) > 10*time.Minute {
+				delete(rs.seenGossip, k)
+			}
+		}
+	}
+	if len(rs.seenGossip) < 100000 {
+		rs.seenGossip[replayKey] = now
 	}
 	origin := update.Origin
 	if origin == "" {
@@ -403,7 +507,7 @@ func (rs *ReputationScorer) UpdateFromGossip(update ScoreUpdate) error {
 	if !exists {
 		maxReputations := rs.config.MaxReputations
 		if maxReputations <= 0 {
-			maxReputations = 1_000_000
+			maxReputations = 100_000
 		}
 		if len(rs.reputations) >= maxReputations {
 			rs.evictOldest()

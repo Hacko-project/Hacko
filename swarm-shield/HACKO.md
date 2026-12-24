@@ -9,14 +9,26 @@ Built into Hacko itself, Node and C++, always on:
 
 - Token bucket rate limits on signup, login and the other
   protected routes, burst then steady refill.
-- Adaptive load tightening: if protected routes get
-  hammered, every limit halves, then quarters under heavier
-  load, so a flood slows itself down instead of taking
-  Hacko down. Normal use never reaches it.
+- Adaptive load tightening based on refused requests, not
+  on legit traffic: a busy day with 30000 real people does
+  not tighten limits just for being busy. Only when many
+  requests are already being refused, the shape of a flood,
+  do limits halve, then quarter under heavier refusal
+  rates, so a flood slows itself down instead of taking
+  Hacko down.
+- Per address and per route buckets on every path, plus
+  per user buckets on the protected routes. The per
+  address limit is sized for a whole school behind one
+  address, so real people sharing an address are not
+  blocked for being many.
 - Backpressure queues on live event streams, targeted
   fan-out, coalesced presence, ring redelivery.
 
-/api/health reports it: swarmShield on, with the load level.
+/api/health reports it: swarmShield on, with the load
+level. Settings, Admin, Swarm Shield shows live counts:
+mode, Go service running or not, blocked addresses, abuse
+reports, blocked hits, rate limits allowed and refused.
+Admins only.
 
 ## The Go service
 
@@ -63,13 +75,33 @@ It does not proxy Hacko traffic, Hacko talks to it
 directly. When a Hacko rate limit refuses a request, Hacko
 reports that address to Swarm Shield. Its reputation score
 drops a step each report, about four reports block the
-address, and Hacko reads the blocked list back every two
-seconds and refuses those addresses on API, OAuth and SCIM
-routes. One hit never blocks anyone. Scores decay back and
+address, and Hacko reads the blocked list back every
+second and refuses those addresses on every path except
+/api/health: API, auth, messages, uploads, live events,
+call signalling and relay, webhooks, OAuth and SCIM.
+One hit never blocks anyone, one report can never block
+on its own. Scores decay back and
 blocks lift. If the Go service is down, Hacko fails open on
 its built in limits and picks the list up again when it
-returns. The report and blocked endpoints need the shared
-HACKO_SHIELD_SECRET, or loopback only when none is set.
+returns. Forwarded address headers are only trusted from
+a loopback or private peer, the tunnel and local proxy
+shape, or when HACKO_TRUST_PROXY=1 is set on purpose. A
+public client reaching Hacko directly cannot spoof its
+address to evade limits or frame someone else. Live
+streams are capped at 8 per person by default and close
+if the address gets blocked. That is the fail mode,
+plainly: blocked list
+checks fail open to the built in limits if the Go service
+is down, so Hacko never locks real people out because a
+side service stopped. Rate limits, account locks and auth
+never fail open. The report and blocked endpoints need
+the shared HACKO_SHIELD_SECRET, compared in constant
+time, or loopback only with no forwarded headers when
+none is set. The Go service binds loopback by default.
+Abuse reports only accept real public addresses, so a
+spoofed or private address cannot be blocked into the
+list, and gossip updates are checked for replay, future
+timestamps and bad addresses before they are applied.
 Proof of work stays in the Go service only, Hacko signups
 use the built in rate limits so real people are not slowed
 down.

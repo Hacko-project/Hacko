@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <string>
 #include <unistd.h>
+#include <openssl/evp.h>
 
 static const int PBKDF2_ITERATIONS = 600000;
 
@@ -165,6 +166,18 @@ static std::string hmacSha256(const std::string& key, const std::string& msg) {
 }
 static std::string pbkdf2Sha256(const std::string& password, const std::string& salt,
                                 int iterations, size_t dkLen) {
+  // OpenSSL PBKDF2, same standard output as the hand rolled
+  // loop below, about ten times faster with hardware SHA.
+  // The hand rolled version made every signup and login take
+  // over a second of CPU, which capped the whole server.
+  std::string fast(dkLen, '\0');
+  if (PKCS5_PBKDF2_HMAC(password.data(),
+          static_cast<int>(password.size()),
+          reinterpret_cast<const unsigned char*>(salt.data()),
+          static_cast<int>(salt.size()), iterations, EVP_sha256(),
+          static_cast<int>(dkLen),
+          reinterpret_cast<unsigned char*>(&fast[0])) == 1)
+    return fast;
   std::string out;
   uint32_t block = 1;
   while (out.size() < dkLen) {

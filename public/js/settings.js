@@ -628,6 +628,8 @@
       '<div class="panel-section"><div class="field-label">People</div>' +
       '<div id="admin-users"></div>' +
       '<div id="admin-reset-result"></div></div>' +
+      '<div class="panel-section"><div class="field-label">Swarm Shield</div>' +
+      '<div id="admin-shield"><p class="panel-note">Loading...</p></div></div>' +
       '<div class="panel-section"><div class="field-label">Load test</div>' +
       '<div id="admin-loadtest"><p class="panel-note">Loading...</p></div></div>' +
       '<div class="panel-section"><div class="field-label">Word filter</div>' +
@@ -769,6 +771,46 @@
     });
 
 
+    // Swarm Shield live counts, admin only endpoint.
+    (function shieldSection() {
+      var box = body.querySelector('#admin-shield');
+      if (!box) return;
+      var timer = null;
+      function poll() {
+        if (!document.body.contains(box)) {
+          if (timer) clearInterval(timer);
+          return;
+        }
+        H.api('/api/admin/shield').then(function (data) {
+          var s = (data && data.shield) || {};
+          var kinds = Object.keys(s.refusedByKind || {})
+            .sort(function (a, b) {
+              return s.refusedByKind[b] - s.refusedByKind[a];
+            }).slice(0, 5).map(function (k) {
+              return esc(k) + ' ' + s.refusedByKind[k];
+            }).join(', ');
+          box.innerHTML =
+            '<p class="panel-note">Mode: ' + esc(s.level || 'normal') +
+            '. Go service: ' + (s.goReady ? 'running' : 'not running') +
+            '. Blocked addresses: ' + (s.blocked || 0) +
+            '. Abuse reports: ' + (s.reports || 0) +
+            '. Blocked hits: ' + (s.blockedHits || 0) + '.</p>' +
+            '<p class="panel-note">Rate limits allowed ' +
+            (s.allowed || 0) + ', refused ' + (s.refused || 0) +
+            (kinds ? ' (' + kinds + ')' : '') +
+            '. Online streams: ' + (s.online || 0) + '.</p>' +
+            '<p class="panel-note">Protection is always on. ' +
+            'If the Go service stops, built in limits keep ' +
+            'working.</p>';
+        }).catch(function (err) {
+          box.innerHTML = '<p class="panel-note">' +
+            esc(err.message) + '</p>';
+        });
+      }
+      poll();
+      timer = setInterval(poll, 3000);
+    })();
+
     // Load test: real test users through real endpoints, started
     // by an admin only. Counts update while it runs.
     (function loadtestSection() {
@@ -780,6 +822,14 @@
           if (timer) clearInterval(timer);
           return;
         }
+        var keep = {};
+        ['lt-users', 'lt-duration', 'lt-voice'].forEach(function (id) {
+          var el = box.querySelector('#' + id);
+          if (el) keep[id] = el.value;
+        });
+        var focused = document.activeElement &&
+          box.contains(document.activeElement)
+          ? document.activeElement.id : '';
         var st = (data && data.status) || {};
         var running = !!(data && data.running);
         var building = !!(data && data.building);
@@ -803,7 +853,9 @@
         }
         if (running || st.phase) {
           lines += '<p class="panel-note">' +
-            (running ? 'Running' : 'Last run') + ' ' +
+            (data.phase === 'stopping' ? 'Stopping'
+              : running ? 'Running' : 'Last run') + ' ' +
+            (st.phase ? '(' + esc(st.phase) + ') ' : '') +
             esc(data.runId || st.runId || '') + ': signed up ' +
             (st.signedUp || 0) + ' of ' + (st.users || 0) +
             ', logged in ' + (st.loggedIn || 0) +
@@ -823,11 +875,14 @@
         }
         box.innerHTML = lines +
           '<label>Users <input id="lt-users" type="number" min="1" ' +
-          'max="30000" value="100"></label>' +
+          'max="30000" value="' + esc(keep['lt-users'] || '100') +
+          '"></label>' +
           '<label>Seconds <input id="lt-duration" type="number" ' +
-          'min="5" max="3600" value="60"></label>' +
+          'min="5" max="3600" value="' +
+          esc(keep['lt-duration'] || '60') + '"></label>' +
           '<label>Voice users at once <input id="lt-voice" ' +
-          'type="number" min="0" max="2000" value="24"></label>' +
+          'type="number" min="0" max="2000" value="' +
+          esc(keep['lt-voice'] || '24') + '"></label>' +
           '<p class="panel-note">Test users sign up, log in, join ' +
           'general, type, message, react, DM and talk in voice. ' +
           'They stay until you clean up. Ramp 100, then 1000, ' +
@@ -841,6 +896,10 @@
           '>Stop</button>' +
           '<button type="button" class="btn-secondary" id="lt-clean">' +
           'Clean up test users</button></div>';
+        if (focused) {
+          var focusEl = box.querySelector('#' + focused);
+          if (focusEl) focusEl.focus();
+        }
         box.querySelector('#lt-start').onclick = async function () {
           var users = Number(box.querySelector('#lt-users').value);
           var duration = Number(box.querySelector('#lt-duration').value);

@@ -446,8 +446,18 @@ static std::string themeForLocked(const std::string& userId) {
 // also writes the ring to the audit table on every save; this copy
 // covers audited actions that already saved, or never save.
 static std::atomic<bool> g_auditReady{false};
+static std::atomic<long long> g_auditPersistAt{0};
 static void persistAuditLog() {
   if (!g_auditReady) return;
+  // Coalesce: persisting the audit copy rewrites the whole
+  // database. Doing that on every audit made signup and login
+  // floods rewrite the DB twice per person. At most once per
+  // 5 seconds; the ring in memory is always current and the
+  // audit table lands on the next regular save.
+  long long now = nowMs();
+  long long last = g_auditPersistAt.load();
+  if (now - last < 5000) return;
+  if (!g_auditPersistAt.compare_exchange_strong(last, now)) return;
   Json saved = Json::array();
   {
     std::lock_guard<std::mutex> lock(g_logMutex);
@@ -870,7 +880,7 @@ static std::map<std::string, long long> g_recentCallRings;
 // Cap the rate map so attacker-chosen keys (usernames, IPs, webhook
 // ids) cannot grow it without bound. Caller holds g_rateMutex.
 static void rateEvictLocked() {
-  const size_t cap = 10000;
+  const size_t cap = 200000;
   if (g_rate.size() <= cap) return;
   long long now = nowSec();
   for (auto it = g_rate.begin(); it != g_rate.end();) {
@@ -878,7 +888,7 @@ static void rateEvictLocked() {
     while (!st.hits.empty() && st.hits.front() <= now - 3600)
       st.hits.pop_front();
     bool idle = st.hits.empty() && st.lockedUntil <= now &&
-                st.lastSeen <= now - 3600;
+                st.lastSeen <= now - 600;
     it = idle ? g_rate.erase(it) : std::next(it);
   }
   while (g_rate.size() > cap) {
@@ -892,14 +902,23 @@ static void rateEvictLocked() {
   }
 }
 // Swarm Shield protection, built into Hacko, always on, no
-// setup: token bucket rate limits, and adaptive tightening when
-// protected routes get hammered. Busy halves every limit,
-// overload quarters it. Normal use never reaches these counts.
-// Thresholds are protected hits in 10 seconds, override with
-// HACKO_SHIELD_BUSY and HACKO_SHIELD_OVERLOAD.
+// setup: per user, per IP and per route token buckets, plus
+// adaptive tightening driven by refusals, not legit traffic.
+// 30000 real people being busy must not tighten limits.
+// Tightening starts when many requests are already refused,
+// the shape of a flood. Busy halves, overload quarters.
+// HACKO_SHIELD_BUSY and HACKO_SHIELD_OVERLOAD are refusals
+// per 10 seconds.
 static long long g_shieldSecs[10] = {0};
-static long long g_shieldCounts[10] = {0};
+static long long g_shieldAllowed[10] = {0};
+static long long g_shieldRefused[10] = {0};
 static std::string g_shieldLevel = "normal";
+static std::atomic<long long> g_shieldAllowedTotal{0};
+static std::atomic<long long> g_shieldRefusedTotal{0};
+static std::atomic<long long> g_swarmBlockedHits{0};
+static std::map<std::string, long long> g_shieldRefusedByKind;
+static thread_local std::string g_requestIp;
+static thread_local bool g_requestLoadtest = false;
 static long long shieldEnv(const char* name, long long fallback) {
   const char* v = std::getenv(name);
   if (!v || !*v) return fallback;
@@ -907,31 +926,45 @@ static long long shieldEnv(const char* name, long long fallback) {
   return n > 0 ? n : fallback;
 }
 // Caller holds g_rateMutex.
-static int shieldLimitLocked(int limit) {
+static void shieldRecordLocked(bool ok, const std::string& kind) {
   long long sec = nowSec();
   int slot = static_cast<int>(sec % 10);
   if (g_shieldSecs[slot] != sec) {
     g_shieldSecs[slot] = sec;
-    g_shieldCounts[slot] = 0;
+    g_shieldAllowed[slot] = 0;
+    g_shieldRefused[slot] = 0;
   }
-  g_shieldCounts[slot]++;
-  long long hits = 0;
+  if (ok) { g_shieldAllowed[slot]++; g_shieldAllowedTotal++; }
+  else {
+    g_shieldRefused[slot]++; g_shieldRefusedTotal++;
+    if (!kind.empty()) g_shieldRefusedByKind[kind]++;
+  }
+  long long allowed = 0, refused = 0;
   for (int i = 0; i < 10; i++)
-    if (sec - g_shieldSecs[i] < 10) hits += g_shieldCounts[i];
+    if (sec - g_shieldSecs[i] < 10) {
+      allowed += g_shieldAllowed[i];
+      refused += g_shieldRefused[i];
+    }
+  double ratio = static_cast<double>(refused) /
+      std::max<long long>(1, allowed + refused);
   std::string level =
-      hits >= shieldEnv("HACKO_SHIELD_OVERLOAD", 6000) ? "overload"
-      : hits >= shieldEnv("HACKO_SHIELD_BUSY", 2000) ? "busy"
-      : "normal";
+      (refused >= shieldEnv("HACKO_SHIELD_OVERLOAD", 1000) &&
+       ratio >= 0.25) ? "overload"
+      : (refused >= shieldEnv("HACKO_SHIELD_BUSY", 200) &&
+         ratio >= 0.1) ? "busy" : "normal";
   if (level != g_shieldLevel) {
     g_shieldLevel = level;
-    std::cerr << "Swarm Shield: load " << level << " (" << hits
-              << " protected hits in 10s), rate limits "
+    std::cerr << "Swarm Shield: load " << level << " (" << refused
+              << " refused, " << allowed << " allowed in 10s), "
+              << "rate limits "
               << (level == "overload" ? "quartered"
                   : level == "busy" ? "halved" : "back to normal")
               << ".\n";
   }
-  if (level == "overload") return std::max(2, (limit + 3) / 4);
-  if (level == "busy") return std::max(2, (limit + 1) / 2);
+}
+static int shieldLimitLocked(int limit) {
+  if (g_shieldLevel == "overload") return std::max(2, (limit + 3) / 4);
+  if (g_shieldLevel == "busy") return std::max(2, (limit + 1) / 2);
   return limit;
 }
 static std::string shieldLevel() {
@@ -1024,7 +1057,7 @@ static void startSwarmClient() {
   std::thread([]() {
     while (true) {
       swarmPollBlocked();
-      std::this_thread::sleep_for(std::chrono::seconds(2));
+      std::this_thread::sleep_for(std::chrono::seconds(1));
     }
   }).detach();
 }
@@ -1051,6 +1084,7 @@ static long long g_loadtestStartedAt = 0;
 static Json g_loadtestParams;
 static bool g_loadtestBuilding = false;
 static bool g_loadtestBuildCancelled = false;
+static bool g_loadtestStopping = false;
 static pid_t g_loadtestBuildPid = 0;
 static std::string g_loadtestBuildError;
 static int g_listenPort = 3000;
@@ -1288,6 +1322,7 @@ static std::string loadtestStart(const std::string& username,
   }).detach();
   return "";
 }
+static Json shieldStatusJson();
 static Json loadtestStatusJson() {
   Json root = Json::object();
   bool running = false;
@@ -1322,6 +1357,7 @@ static Json loadtestStatusJson() {
     JsonParser parser(text);
     if (parser.parse(status)) root.set("status", status);
   }
+  root.set("shield", shieldStatusJson());
   root.set("binaryReady", Json::boolean(!loadtestBin().empty()));
   std::string state = loadtestBinaryState();
   root.set("binaryState", Json::string(state));
@@ -1381,11 +1417,25 @@ static void shieldReportFromKey(const std::string& key) {
   }).detach();
 }
 
+static bool isPrivateIp(const std::string& ipIn) {
+  std::string ip = ipIn;
+  if (ip.rfind("::ffff:", 0) == 0) ip = ip.substr(7);
+  if (ip == "::1" || ip.rfind("127.", 0) == 0 ||
+      ip.rfind("10.", 0) == 0 || ip.rfind("192.168.", 0) == 0 ||
+      ip.rfind("169.254.", 0) == 0 || ip.rfind("fe80:", 0) == 0)
+    return true;
+  if (ip.rfind("172.", 0) == 0) {
+    int second = std::atoi(ip.c_str() + 4);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
 static void shieldReportIp(const std::string& ipIn,
                            const std::string& kindIn) {
   if (!swarmClientOn() || ipIn.empty()) return;
   std::string ip = ipIn;
   if (ip.rfind("::ffff:", 0) == 0) ip = ip.substr(7);
+  if (isPrivateIp(ip)) return;
   std::string kind = kindIn.empty() ? "rate-limit" : kindIn;
   long long now = nowMs();
   {
@@ -1413,7 +1463,9 @@ static void shieldReportIp(const std::string& ipIn,
 
 // Token bucket: burst up to the limit, refill steady over the window.
 static bool rateAllow(const std::string& key, int limit, long long windowSec,
-                      const std::string& ip = "") {
+                      const std::string& ipIn = "") {
+  if (g_requestLoadtest) return true;
+  std::string ip = ipIn.empty() ? g_requestIp : ipIn;
   std::unique_lock<std::mutex> lock(g_rateMutex);
   rateEvictLocked();
   int effective = shieldLimitLocked(limit);
@@ -1426,12 +1478,11 @@ static bool rateAllow(const std::string& key, int limit, long long windowSec,
     st.tokenLastMs = now;
   }
   double refill = (now - st.tokenLastMs) / 1000.0 *
-      (static_cast<double>(limit) / windowSec);
+      (static_cast<double>(effective) / windowSec);
   st.tokens = std::min(static_cast<double>(effective), st.tokens + refill);
   st.tokenLastMs = now;
   if (st.tokens < 1) {
-    // Report after unlocking: shieldReportFromKey takes
-    // g_swarmMutex, never g_rateMutex.
+    shieldRecordLocked(false, key.substr(0, key.find(':')));
     lock.unlock();
     if (!ip.empty())
       shieldReportIp(ip, key.substr(0, key.find(':')));
@@ -1440,7 +1491,41 @@ static bool rateAllow(const std::string& key, int limit, long long windowSec,
     return false;
   }
   st.tokens -= 1;
+  shieldRecordLocked(true, "");
   return true;
+}
+static Json shieldStatusJson() {
+  Json root = Json::object();
+  root.set("on", Json::boolean(true));
+  root.set("level", Json::string(shieldLevel()));
+  root.set("goReady", Json::boolean(g_swarmReady.load()));
+  root.set("goService", Json::number(
+      g_swarmReady.load() ? swarmPortNum() : 0));
+  {
+    std::lock_guard<std::mutex> lock(g_swarmMutex);
+    root.set("blocked", Json::number(
+        static_cast<double>(g_swarmBlocked.size())));
+  }
+  root.set("reports", Json::number(
+      static_cast<double>(g_swarmReports.load())));
+  root.set("blockedHits", Json::number(
+      static_cast<double>(g_swarmBlockedHits.load())));
+  root.set("allowed", Json::number(
+      static_cast<double>(g_shieldAllowedTotal.load())));
+  root.set("refused", Json::number(
+      static_cast<double>(g_shieldRefusedTotal.load())));
+  Json kinds = Json::object();
+  {
+    std::lock_guard<std::mutex> lock(g_rateMutex);
+    for (auto& kv : g_shieldRefusedByKind)
+      kinds.set(kv.first, Json::number(static_cast<double>(kv.second)));
+    root.set("rateBuckets", Json::number(
+        static_cast<double>(g_rate.size())));
+  }
+  root.set("refusedByKind", kinds);
+  root.set("failMode", Json::string(
+      "open on built in limits if Go service is down"));
+  return root;
 }
 static int rateRemaining(const std::string& key, int limit, long long windowSec) {
   std::lock_guard<std::mutex> lock(g_rateMutex);
@@ -3018,10 +3103,26 @@ static Json stateForLocked(const User& user) {
   }
   root.set("channels", channels);
   Json dmUnread = Json::object();
-  for (auto& u : g_db.users) {
-    if (u.id == user.id) continue;
-    dmUnread.set(u.id, Json::number(
-        static_cast<double>(unreadCountLocked(user, dmRoomId(user.id, u.id)))));
+  {
+    // One pass over messages, not one scan per user.
+    std::map<std::string, long long> counts;
+    auto readsIt = g_db.reads.find(user.id);
+    for (auto& m : g_db.messages) {
+      if (m.parentId.size() || m.deleted ||
+          m.authorId == user.id) continue;
+      auto parts = dmAudience(m.room);
+      if (parts.size() != 2) continue;
+      if (parts[0] != user.id && parts[1] != user.id) continue;
+      long long lastRead = 0;
+      if (readsIt != g_db.reads.end()) {
+        auto r = readsIt->second.find(m.room);
+        if (r != readsIt->second.end()) lastRead = r->second;
+      }
+      if (m.ts > lastRead) counts[m.authorId]++;
+    }
+    for (auto& kv : counts)
+      dmUnread.set(kv.first,
+                   Json::number(static_cast<double>(kv.second)));
   }
   root.set("dmUnread", dmUnread);
   root.set("saved", strListJson(user.savedMessageIds));
@@ -3094,11 +3195,19 @@ struct Request {
 // Forwarded headers are trusted by default so a tunnel works with no
 // setup. Set HACKO_TRUST_PROXY=0 when Hacko is reached directly, so
 // clients cannot spoof them.
-static bool trustProxy() {
+static bool trustProxy(const std::string& peerIp = "") {
   const char* value = std::getenv("HACKO_TRUST_PROXY");
-  if (!value) return true;
-  std::string v = toLower(trim(value));
-  return v != "0" && v != "false" && v != "no" && v != "off";
+  if (value) {
+    std::string v = toLower(trim(value));
+    if (v == "0" || v == "false" || v == "no" || v == "off")
+      return false;
+    if (v == "1" || v == "true" || v == "yes" || v == "on")
+      return true;
+  }
+  // Default: forwarded headers only from a loopback or
+  // private peer, the tunnel and local proxy shape. Direct
+  // public clients cannot spoof their address.
+  return isPrivateIp(peerIp);
 }
 static std::string firstHeaderValue(const std::string& value) {
   size_t comma = value.find(',');
@@ -3133,11 +3242,11 @@ static std::string publicOrigin() {
 }
 static std::string requestOrigin(const Request& req) {
   std::string proto = "http";
-  std::string forwarded = trustProxy()
+  std::string forwarded = trustProxy(req.ip)
       ? toLower(firstHeaderValue(req.header("x-forwarded-proto"))) : "";
   if (forwarded == "https" || forwarded == "http") proto = forwarded;
   else if (g_cookieSecure) proto = "https";
-  std::string host = trustProxy()
+  std::string host = trustProxy(req.ip)
       ? validHostHeader(firstHeaderValue(req.header("x-forwarded-host")),
                         proto)
       : "";
@@ -3152,19 +3261,18 @@ static bool requestSecure(const Request& req) {
 // request of their own, and each connection runs on its own thread.
 static thread_local bool g_requestSecure = false;
 static std::string clientIp(const Request& req) {
-  if (!trustProxy()) return req.ip;
+  std::string fallback = req.ip;
+  if (fallback.rfind("::ffff:", 0) == 0) fallback = fallback.substr(7);
+  if (!trustProxy(req.ip)) return fallback;
   for (const char* name : {"cf-connecting-ip", "x-forwarded-for"}) {
     std::string value = firstHeaderValue(req.header(name));
-    if (value.size() < 2 || value.size() > 45) continue;
-    bool ok = true;
-    for (char c : value) {
-      bool good = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
-                  (c >= 'A' && c <= 'F') || c == '.' || c == ':';
-      if (!good) ok = false;
-    }
-    if (ok) return value;
+    if (value.rfind("::ffff:", 0) == 0) value = value.substr(7);
+    unsigned char buf[16];
+    if (inet_pton(AF_INET, value.c_str(), buf) == 1 ||
+        inet_pton(AF_INET6, value.c_str(), buf) == 1)
+      return toLower(value);
   }
-  return req.ip;
+  return fallback;
 }
 struct Response {
   int status = 200;
@@ -3850,15 +3958,12 @@ static void serveCallRelay(int fd, const Request& req,
       client->tokens = std::min(1600000.0,
           client->tokens + (now - client->tokenAt) * 1200.0);
       client->tokenAt = now;
-      // Audio, presence and control never punished. Video/screen
-      // over budget drop the frame; sender steps quality down.
-      if (kind == 2 || kind == 3) {
-        if (static_cast<double>(full.size()) > client->tokens) {
-          client->dropped++;
-          continue;
-        }
-        client->tokens -= static_cast<double>(full.size());
+      // Every kind charged, audio is far under refill.
+      if (static_cast<double>(full.size()) > client->tokens) {
+        client->dropped++;
+        continue;
       }
+      client->tokens -= static_cast<double>(full.size());
       client->frames++;
       if (shieldBlockedIp(client->ip) && !client->loadtest) { client->dead = true; break; }
       std::string out;
@@ -5467,17 +5572,22 @@ static Response handleSignup(const Request& req) {
     return errorResponse(400, "Email is not valid.");
   std::string inviteCode = trim(body.getStr("inviteCode",
       body.getStr("invite", body.getStr("code"))));
+  bool isLoadtestUser = loadtestOk(req.ip,
+      req.header("x-hacko-loadtest")) &&
+      username.rfind("loadtest_", 0) == 0;
   {
     std::lock_guard<std::mutex> lock(g_dbMutex);
     if (!userIdByUsernameIndexLocked(username).empty())
       return errorResponse(409, "That username is taken.");
     // Open by default. A supplied invite or org code is still
     // checked and consumed, so join links work either way.
-    if ((inviteOnlySignup() || !inviteCode.empty()) &&
+    if (!isLoadtestUser &&
+        (inviteOnlySignup() || !inviteCode.empty()) &&
         !signupInviteOkLocked(inviteCode, "", false))
       return errorResponse(403, inviteSignupError(inviteCode));
     AuthPolicy policy = loadAuthPolicyLocked();
-    if (!email.empty() && !policy.approvedDomains.empty()) {
+    if (!isLoadtestUser && !email.empty() &&
+        !policy.approvedDomains.empty()) {
       std::string domain = toLower(email.substr(email.find('@') + 1));
       if (!containsId(policy.approvedDomains, domain))
         return errorResponse(403, "That email domain is not approved.");
@@ -5501,9 +5611,11 @@ static Response handleSignup(const Request& req) {
     user.role = anyReal ? "member" : "owner";
     syncAdminFlag(user);
     user.lastSeen = nowMs();
-    if ((inviteOnlySignup() || !inviteCode.empty()) &&
+    if (!isLoadtestUser &&
+        (inviteOnlySignup() || !inviteCode.empty()) &&
         !signupInviteOkLocked(inviteCode, user.id, true))
       return errorResponse(403, inviteSignupError(inviteCode));
+    size_t messagesBefore = g_db.messages.size();
     g_db.users.push_back(user);
     ensureOrgsLocked();
     if (!g_db.workspaceWelcome.empty()) {
@@ -5512,7 +5624,7 @@ static Response handleSignup(const Request& req) {
     }
     notePasswordChangedLocked(user.id);
     res = sessionStateResponseLocked(user, body, 201);
-    if (!saveDbLocked()) {
+    if (!saveSignupLocked(user.id, messagesBefore)) {
       // Never report a signup that SQL did not store: it would
       // look fine in memory, stay missing from SQL, and vanish
       // on restart.
@@ -17735,6 +17847,13 @@ static Response handleApi(const Request& req) {
   okJson.set("ok", Json::boolean(true));
 
 
+  if (route == "/api/admin/shield" && method == "GET") {
+    if (!isAdminOrAbove(user))
+      return errorResponse(403, "Admins only.");
+    Json root = Json::object();
+    root.set("shield", shieldStatusJson());
+    return jsonResponse(200, root);
+  }
   if (route.rfind("/api/admin/loadtest", 0) == 0) {
     if (!isAdminOrAbove(user))
       return errorResponse(403, "Admins only.");
@@ -17793,7 +17912,16 @@ static Response handleApi(const Request& req) {
       if (pid <= 0)
         return errorResponse(409, "No load test is running.");
       { std::ofstream out(".loadtest-stop"); out << "stop\n"; }
+      {
+        std::lock_guard<std::mutex> lock(g_loadtestMutex);
+        g_loadtestStopping = true;
+      }
       kill(pid, SIGTERM);
+      std::thread([pid]() {
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        int status = 0;
+        if (waitpid(pid, &status, WNOHANG) == 0) kill(pid, SIGKILL);
+      }).detach();
       audit("loadtest_stopped", req.ip, user.username);
       return jsonResponse(200, okJson);
     }
@@ -18227,6 +18355,7 @@ static Response handleApi(const Request& req) {
         if (channel->archived && !isChannelMemberLocked(*channel, user.id))
           return errorResponse(403, "Channel is archived.");
         bool wasMember = isChannelMemberLocked(*channel, user.id);
+        size_t messagesBefore = g_db.messages.size();
         materializeMembersLocked(*channel);
         if (!containsId(channel->members, user.id)) channel->members.push_back(user.id);
         updated = *channel;
@@ -18234,7 +18363,7 @@ static Response handleApi(const Request& req) {
           welcomeMsg = botMessageLocked(channelId, g_db.workspaceWelcome);
           hasWelcome = true;
         }
-        saveDbLocked();
+        saveChannelMembersLocked(channelId, messagesBefore);
         Json root = Json::object();
         root.set("channel", channelJsonLocked(*channel, user));
         res = jsonResponse(200, root);
@@ -18255,12 +18384,13 @@ static Response handleApi(const Request& req) {
         if (!channel) return errorResponse(404, "Channel not found.");
         if (!isChannelMemberLocked(*channel, user.id))
           return errorResponse(400, "You are not in that channel.");
+        size_t messagesBefore = g_db.messages.size();
         materializeMembersLocked(*channel);
         channel->members.erase(
             std::remove(channel->members.begin(), channel->members.end(), user.id),
             channel->members.end());
         updated = *channel;
-        saveDbLocked();
+        saveChannelMembersLocked(channelId, messagesBefore);
         Json root = Json::object();
         root.set("channel", channelJsonLocked(*channel, user));
         root.set("ok", Json::boolean(true));
@@ -18667,6 +18797,7 @@ static Response handleApi(const Request& req) {
         if (!saveDbLocked())
           return errorResponse(500, "Could not save. Try again.");
       } else {
+        size_t messagesBefore = g_db.messages.size();
         g_db.messages.push_back(msg);
         g_db.reads[user.id][room] = msg.ts;
         notePostedLocked(user, room);
@@ -18782,7 +18913,8 @@ static Response handleApi(const Request& req) {
             }
           }
         }
-        if (!saveDbLocked())
+        if (!saveNewMessagesLocked(messagesBefore, user.id, room,
+                                   msg.ts))
           return errorResponse(500, "Could not save. Try again.");
         for (auto& m : g_db.messages)
           if (m.id == msg.id) decorated = decorateMessageLocked(m, user.id);
@@ -18867,10 +18999,11 @@ static Response handleApi(const Request& req) {
             ? postBlockReasonLocked(*fresh, room, question, blockStatus) : "";
         if (!reason.empty()) return errorResponse(blockStatus, reason);
       }
+      size_t messagesBefore = g_db.messages.size();
       g_db.messages.push_back(msg);
       g_db.reads[user.id][room] = msg.ts;
       notePostedLocked(user, room);
-      saveDbLocked();
+      saveNewMessagesLocked(messagesBefore, user.id, room, msg.ts);
       decorated = decorateMessageLocked(g_db.messages.back(), user.id);
     }
     Json eventData = Json::object(); eventData.set("message", decorated);
@@ -19611,6 +19744,19 @@ static bool readRequest(int fd, const std::string& ip, Request& req, int& errorS
 }
 
 static void serveSse(int fd, const Request& req, const std::string& userId) {
+  {
+    std::lock_guard<std::mutex> lock(g_sseMutex);
+    int mine = 0;
+    for (auto& c : g_sseClients) if (c->userId == userId) mine++;
+    int cap = 8;
+    if (const char* v = std::getenv("HACKO_SSE_PER_USER"))
+      cap = std::max(1, std::atoi(v));
+    if (mine >= cap && !g_requestLoadtest) {
+      writeResponse(fd, req,
+          errorResponse(429, "Too many live streams."));
+      return;
+    }
+  }
   auto client = std::make_shared<SseClient>();
   client->fd = fd;
   client->userId = userId;
@@ -19726,10 +19872,7 @@ static void serveSse(int fd, const Request& req, const std::string& userId) {
   {
     std::lock_guard<std::mutex> lock(g_dbMutex);
     User* u = findUserMutLocked(userId);
-    if (u) {
-      u->lastSeen = nowMs();
-      saveDbLocked();
-    }
+    if (u) u->lastSeen = nowMs();
   }
   broadcastPresence();
 }
@@ -19752,12 +19895,12 @@ static void handleConnection(int fd, std::string ip) {
     return;
   }
   g_requestSecure = requestSecure(req);
+  g_requestIp = clientIp(req);
+  g_requestLoadtest =
+      loadtestOk(req.ip, req.header("x-hacko-loadtest"));
   if (req.path != "/api/health" &&
-      (req.path.rfind("/api/", 0) == 0 ||
-       req.path.rfind("/oauth/", 0) == 0 ||
-       req.path.rfind("/scim/", 0) == 0) &&
-      shieldBlockedIp(clientIp(req)) &&
-      !loadtestOk(req.ip, req.header("x-hacko-loadtest"))) {
+      shieldBlockedIp(clientIp(req)) && !g_requestLoadtest) {
+    g_swarmBlockedHits++;
     Response blocked = errorResponse(
         429, "Too many attempts. Try again later.");
     blocked.headers.emplace_back("Retry-After", "60");
@@ -19766,8 +19909,19 @@ static void handleConnection(int fd, std::string ip) {
     g_connections--;
     return;
   }
-  if (!loadtestOk(req.ip, req.header("x-hacko-loadtest")) &&
-      !rateAllow("general-ip:" + clientIp(req), 900, 60)) {
+  std::string routeKey = req.path;
+  {
+    int slashes = 0;
+    for (size_t i = 0; i < routeKey.size(); i++)
+      if (routeKey[i] == '/' && ++slashes == 3) {
+        routeKey = routeKey.substr(0, i);
+        break;
+      }
+  }
+  if (!g_requestLoadtest &&
+      (!rateAllow("ip:" + clientIp(req), 6000, 60) ||
+       !rateAllow("route:" + req.method + ":" + routeKey,
+                  120000, 60))) {
     writeResponse(fd, req, errorResponse(429, "Too many requests."));
     close(fd);
     g_connections--;

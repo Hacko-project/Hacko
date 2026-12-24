@@ -152,6 +152,19 @@ async function main() {
       u.username && u.username.startsWith('loadtest_' + runId + '_'));
     check('test users are real accounts', loadUsers.length === 25);
 
+    const shieldMember = await member.call('GET', '/api/admin/shield');
+    check('non admin cannot see shield counts',
+      shieldMember.status === 403);
+    const shieldAdmin = await admin.call('GET', '/api/admin/shield');
+    check('admin shield counts live', shieldAdmin.status === 200 &&
+      shieldAdmin.data.shield &&
+      typeof shieldAdmin.data.shield.allowed === 'number' &&
+      typeof shieldAdmin.data.shield.refused === 'number' &&
+      !!shieldAdmin.data.shield.level);
+    check('status carries shield counts',
+      !!(status && status.shield &&
+        typeof status.shield.blocked === 'number'));
+
     const clean = await admin.call('POST',
       '/api/admin/loadtest/cleanup', { runId });
     check('cleanup removes run users', clean.status === 200 &&
@@ -160,6 +173,58 @@ async function main() {
     const left = (me2.data.users || []).filter(u =>
       u.username && u.username.startsWith('loadtest_'));
     check('no test users left', left.length === 0);
+
+    // Stop mid run, then restart: token and status must follow
+    // the new run, not the stopped one.
+    const longStart = await admin.call('POST',
+      '/api/admin/loadtest/start',
+      { users: 10, duration: 120, voice: 0, ramp: 50 });
+    check('long run starts', longStart.status === 200 &&
+      longStart.data.running === true);
+    await sleep(3000);
+    const stop = await admin.call('POST',
+      '/api/admin/loadtest/stop', {});
+    check('stop accepted', stop.status === 200);
+    let stopped = null;
+    for (let i = 0; i < 30; i++) {
+      const r = await admin.call('GET', '/api/admin/loadtest');
+      stopped = r.data;
+      if (stopped && !stopped.running) break;
+      await sleep(500);
+    }
+    check('run stops and status says so', !!stopped &&
+      !stopped.running &&
+      (stopped.phase === 'stopped' || stopped.phase === 'done' ||
+       (stopped.status &&
+        (stopped.status.phase === 'stopped' ||
+         stopped.status.phase === 'done'))));
+    const cleanLong = await admin.call('POST',
+      '/api/admin/loadtest/cleanup',
+      { runId: longStart.data.runId });
+    check('cleanup after stop works', cleanLong.status === 200);
+    const again = await admin.call('POST',
+      '/api/admin/loadtest/start',
+      { users: 5, duration: 5, voice: 0, ramp: 50 });
+    check('restart after stop starts', again.status === 200 &&
+      again.data.running === true &&
+      again.data.runId !== longStart.data.runId);
+    let againStatus = null;
+    for (let i = 0; i < 60; i++) {
+      const r = await admin.call('GET', '/api/admin/loadtest');
+      againStatus = r.data;
+      if (againStatus && !againStatus.running &&
+          againStatus.status &&
+          againStatus.status.phase === 'done') break;
+      await sleep(1000);
+    }
+    check('restart run finishes with its own counts',
+      !!againStatus && againStatus.status &&
+      againStatus.status.signedUp === 5 &&
+      againStatus.status.loggedIn === 5);
+    const cleanAgain = await admin.call('POST',
+      '/api/admin/loadtest/cleanup', { runId: again.data.runId });
+    check('restart cleanup removes users',
+      cleanAgain.status === 200 && cleanAgain.data.users === 5);
   } finally {
     server.kill('SIGTERM');
     await sleep(300);

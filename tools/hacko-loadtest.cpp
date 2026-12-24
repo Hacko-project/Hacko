@@ -130,7 +130,7 @@ static int connectTcp() {
   for (addrinfo* p = res; p; p = p->ai_next) {
     fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
     if (fd < 0) continue;
-    timeval tv{120, 0};
+    timeval tv{2, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
@@ -148,14 +148,36 @@ static bool sendAll(int fd, const std::string& data) {
   }
   return true;
 }
+static bool responseComplete(const std::string& raw) {
+  size_t headEnd = raw.find("\r\n\r\n");
+  if (headEnd == std::string::npos) return false;
+  std::string head = raw.substr(0, headEnd);
+  std::string body = raw.substr(headEnd + 4);
+  if (head.find("chunked") != std::string::npos)
+    return body.find("\r\n0\r\n\r\n") != std::string::npos ||
+           body.rfind("0\r\n\r\n", 0) == 0;
+  size_t at = head.find("Content-Length:");
+  if (at == std::string::npos) at = head.find("content-length:");
+  if (at == std::string::npos) return false;
+  long len = atol(head.c_str() + at + 15);
+  return static_cast<long>(body.size()) >= len;
+}
 static std::string recvAll(int fd) {
   std::string out;
   char buf[16384];
-  while (true) {
+  long long deadline = nowMs() + 30000;
+  while (!g_stop && nowMs() < deadline) {
     ssize_t n = recv(fd, buf, sizeof(buf), 0);
-    if (n <= 0) break;
-    out.append(buf, static_cast<size_t>(n));
-    if (out.size() > 8 * 1024 * 1024) break;
+    if (n > 0) {
+      out.append(buf, static_cast<size_t>(n));
+      if (out.size() > 8 * 1024 * 1024) break;
+      if (responseComplete(out)) break;
+      continue;
+    }
+    if (n == 0) break;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+      continue;
+    break;
   }
   return out;
 }
@@ -169,6 +191,7 @@ struct User {
   int sent = 0;
 };
 static std::vector<User> g_users;
+static std::vector<std::atomic<char>> g_userBusy;
 
 struct HttpResult {
   int status = 0;
@@ -506,10 +529,10 @@ static bool setupUser(User& user) {
       "\",\"password\":\"" + user.password + "\"}";
   HttpResult su = http(&user, "POST", "/api/signup", body);
   bool countedSignup = false;
-  if (su.status == 201 || su.status == 200 || su.status == 409) {
+  if (su.status == 201 || su.status == 200) {
     g_stats.signedUp++;
     countedSignup = true;
-  } else if (su.status != 0) {
+  } else if (su.status != 0 && su.status != 409) {
     g_stats.signupFail++;
     g_stats.err("signup-" + std::to_string(su.status));
     return false;
@@ -544,8 +567,10 @@ static void userAction(User& user) {
   user.sent++;
   std::string phrase = kPhrases[(user.index + user.sent) %
       (sizeof(kPhrases) / sizeof(kPhrases[0]))];
-  http(&user, "POST", "/api/typing", "{\"room\":\"c_general\"}");
-  g_stats.typing++;
+  HttpResult typing = http(&user, "POST", "/api/typing",
+      "{\"room\":\"c_general\"}");
+  if (typing.status == 200) g_stats.typing++;
+  else g_stats.err("typing-" + std::to_string(typing.status));
   sleepMs(120);
   std::string text = phrase + " (" + user.username + " #" +
       std::to_string(user.sent) + ")";
@@ -584,6 +609,11 @@ static void userAction(User& user) {
 static void sseLoop(std::vector<User*> users, long long endAt) {
   struct Stream { int fd; std::string buf; };
   std::vector<Stream> streams;
+  // Open every stream first, then read heads together. Reading
+  // each head one by one meant 200 users spent the whole run
+  // opening streams and counted zero events.
+  struct Pending { int fd; std::string head; };
+  std::vector<Pending> pending;
   for (User* user : users) {
     if (g_stop) break;
     int fd = connectTcp();
@@ -600,9 +630,61 @@ static void sseLoop(std::vector<User*> users, long long endAt) {
     if (!sendAll(fd, req)) { close(fd); continue; }
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    streams.push_back({fd, ""});
-    g_stats.sseOpen++;
+    pending.push_back({fd, ""});
   }
+  long long headDeadline = nowMs() + 15000;
+  while (!pending.empty() && !g_stop && nowMs() < headDeadline) {
+    std::vector<pollfd> pfds;
+    for (auto& s : pending) pfds.push_back({s.fd, POLLIN, 0});
+    int ready = poll(pfds.data(), pfds.size(), 200);
+    if (ready <= 0) continue;
+    for (size_t i = 0; i < pending.size();) {
+      bool done = false;
+      if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+        char buf[16384];
+        ssize_t n = recv(pending[i].fd, buf, sizeof(buf), 0);
+        if (n > 0) pending[i].head.append(buf,
+            static_cast<size_t>(n));
+        else if (n == 0) done = true;
+      }
+      size_t split = pending[i].head.find("\r\n\r\n");
+      if (split != std::string::npos) {
+        if (pending[i].head.find(" 200") == std::string::npos ||
+            pending[i].head.find(" 200") > split) {
+          g_stats.err("sse-status");
+          close(pending[i].fd);
+        } else {
+          streams.push_back({pending[i].fd,
+              pending[i].head.substr(split + 4)});
+          g_stats.sseOpen++;
+        }
+        done = true;
+      } else if (pending[i].head.size() > 16384) {
+        g_stats.err("sse-status");
+        close(pending[i].fd);
+        done = true;
+      }
+      if (done) {
+        pending.erase(pending.begin() + i);
+        pfds.erase(pfds.begin() + i);
+      } else i++;
+    }
+  }
+  for (auto& s : pending) {
+    g_stats.err("sse-status");
+    close(s.fd);
+  }
+  auto countEvents = [](Stream& s) {
+    size_t at;
+    while ((at = s.buf.find("\n\n")) != std::string::npos) {
+      if (s.buf.compare(0, 6, "event:") == 0 ||
+          s.buf.find("\nevent:") != std::string::npos)
+        g_stats.sseEvents++;
+      s.buf.erase(0, at + 2);
+    }
+    if (s.buf.size() > 262144) s.buf.clear();
+  };
+  for (auto& s : streams) countEvents(s);
   while (!g_stop && nowMs() < endAt && !streams.empty()) {
     std::vector<pollfd> pfds;
     for (auto& s : streams) pfds.push_back({s.fd, POLLIN, 0});
@@ -614,14 +696,7 @@ static void sseLoop(std::vector<User*> users, long long endAt) {
       ssize_t n = recv(streams[i].fd, buf, sizeof(buf), 0);
       if (n <= 0) continue;
       streams[i].buf.append(buf, static_cast<size_t>(n));
-      size_t at;
-      while ((at = streams[i].buf.find("\n\n")) != std::string::npos) {
-        if (streams[i].buf.compare(0, 6, "event:") == 0 ||
-            streams[i].buf.find("\nevent:") != std::string::npos)
-          g_stats.sseEvents++;
-        streams[i].buf.erase(0, at + 2);
-      }
-      if (streams[i].buf.size() > 262144) streams[i].buf.clear();
+      countEvents(streams[i]);
     }
   }
   for (auto& s : streams) close(s.fd);
@@ -634,7 +709,18 @@ static int percentile(std::vector<int> v, double p) {
   return v[at];
 }
 static std::string statusJson(const std::string& phase, long long startedAt) {
-  std::lock_guard<std::mutex> lock(g_stats.mu);
+  std::vector<int> msgLat, loginLat;
+  std::map<std::string, long long> errCopy;
+  {
+    std::lock_guard<std::mutex> lock(g_stats.mu);
+    msgLat = g_stats.msgLatencyMs;
+    loginLat = g_stats.loginLatencyMs;
+    errCopy = g_stats.errByType;
+  }
+  int msgP50 = percentile(msgLat, 0.50);
+  int msgP95 = percentile(msgLat, 0.95);
+  int loginP50 = percentile(loginLat, 0.50);
+  int loginP95 = percentile(loginLat, 0.95);
   std::string out = "{\"runId\":\"" + g_cfg.runId +
       "\",\"phase\":\"" + phase +
       "\",\"users\":" + std::to_string(g_cfg.users) +
@@ -657,15 +743,15 @@ static std::string statusJson(const std::string& phase, long long startedAt) {
           std::to_string(g_stats.voiceReceived.load()) +
       ",\"voiceKind\":\"" + g_voiceKind +
       "\",\"errors\":" + std::to_string(g_stats.errors.load()) +
-      ",\"msgP50Ms\":" + std::to_string(percentile(g_stats.msgLatencyMs, 0.50)) +
-      ",\"msgP95Ms\":" + std::to_string(percentile(g_stats.msgLatencyMs, 0.95)) +
+      ",\"msgP50Ms\":" + std::to_string(msgP50) +
+      ",\"msgP95Ms\":" + std::to_string(msgP95) +
       ",\"loginP50Ms\":" +
-          std::to_string(percentile(g_stats.loginLatencyMs, 0.50)) +
+std::to_string(loginP50) +
       ",\"loginP95Ms\":" +
-          std::to_string(percentile(g_stats.loginLatencyMs, 0.95)) +
+std::to_string(loginP95) +
       ",\"errorsByType\":{";
   bool first = true;
-  for (auto& kv : g_stats.errByType) {
+  for (auto& kv : errCopy) {
     if (!first) out += ",";
     out += "\"" + kv.first + "\":" + std::to_string(kv.second);
     first = false;
@@ -796,6 +882,7 @@ int main(int argc, char** argv) {
       healthBefore.body.substr(0, 200) << "\n" << std::flush;
 
   g_users.resize(g_cfg.users);
+  g_userBusy = std::vector<std::atomic<char>>(g_cfg.users);
   std::string runPassword = "Lt-" + randomHex(12);
   for (int i = 0; i < g_cfg.users; i++) {
     g_users[i].index = i;
@@ -818,20 +905,23 @@ int main(int argc, char** argv) {
   // Ramp: workers pull users at the ramp rate, each does the full
   // signup, login, me, join path.
   std::atomic<int> nextUser{0};
-  std::atomic<long long> rampGate{nowMs()};
+  std::atomic<long long> rampGateUs{nowMs() * 1000};
   auto setupWorker = [&]() {
     while (!g_stop && !stopFileHit()) {
       int i = nextUser.fetch_add(1);
       if (i >= g_cfg.users) return;
-      long long slot = rampGate.fetch_add(1000 / g_cfg.rampPerSec);
-      long long wait = slot - nowMs();
+      long long slotUs = rampGateUs.fetch_add(
+          1000000LL / g_cfg.rampPerSec);
+      long long wait = slotUs / 1000 - nowMs();
       if (wait > 0) sleepMs(static_cast<int>(std::min<long long>(wait, 5000)));
       setupUser(g_users[i]);
     }
   };
+  std::atomic<int> phaseCode{0};  // 0 ramp, 1 activity
   std::thread statusThread([&]() {
     while (!g_stop) {
-      writeStatus("running", startedAt);
+      writeStatus(phaseCode.load() == 0 ? "ramp" : "running",
+                  startedAt);
       if (stopFileHit()) g_stop = true;
       sleepMs(1000);
     }
@@ -848,6 +938,7 @@ int main(int argc, char** argv) {
       g_stats.signupFail.load() << " login " << g_stats.loginFail.load() <<
       ".\n" << std::flush;
 
+  phaseCode = 1;
   std::vector<User*> ready;
   for (auto& u : g_users) if (u.ready) ready.push_back(&u);
   long long endAt = nowMs() + g_cfg.durationSec * 1000LL;
@@ -870,7 +961,8 @@ int main(int argc, char** argv) {
       long long remain = (endAt - nowMs()) / 1000;
       if (remain <= 0) break;
       sliceSec = static_cast<int>(std::min<long long>(sliceSec, remain));
-      int count = std::min<int>(g_cfg.voiceUsers, ready.size());
+      int count = std::min<int>(
+          {g_cfg.voiceUsers, static_cast<int>(ready.size()), 256});
       std::vector<std::thread> pool;
       for (int i = 0; i < count; i++) {
         User* u = ready[(cursor + i) % ready.size()];
@@ -891,16 +983,23 @@ int main(int argc, char** argv) {
     for (User* u : ready)
       u->nextMsgAt = nowMs() + static_cast<long long>(
           std::uniform_real_distribution<double>(0, intervalMs)(rng));
+    std::atomic<int> rngSeed{0};
     std::atomic<size_t> cursor{0};
     auto actionWorker = [&]() {
       while (!g_stop && nowMs() < endAt) {
         size_t i = cursor.fetch_add(1) % std::max<size_t>(ready.size(), 1);
         if (ready.empty()) return;
         User* u = ready[i];
-        if (nowMs() >= u->nextMsgAt) {
+        char expected = 0;
+        if (nowMs() >= u->nextMsgAt &&
+            g_userBusy[u->index].compare_exchange_strong(expected, 1)) {
+          thread_local std::mt19937 localRng(
+              static_cast<unsigned>(startedAt) +
+              rngSeed.fetch_add(7919));
           u->nextMsgAt = nowMs() + static_cast<long long>(intervalMs *
-              std::uniform_real_distribution<double>(0.6, 1.4)(rng));
+              std::uniform_real_distribution<double>(0.6, 1.4)(localRng));
           userAction(*u);
+          g_userBusy[u->index] = 0;
         } else sleepMs(30);
       }
     };
@@ -916,7 +1015,9 @@ int main(int argc, char** argv) {
 
   User probe2;
   HttpResult healthAfter = http(&probe2, "GET", "/api/health", "");
-  writeStatus("done", startedAt);
+  writeStatus(g_stats.loggedIn.load() > 0 &&
+              nowMs() >= endAt - 1000 ? "done" : "stopped",
+              startedAt);
   std::cout << "Load test done in " << (nowMs() - startedAt) / 1000 <<
       "s. Users " << g_cfg.users << ", signed up " <<
       g_stats.signedUp.load() << ", logged in " << g_stats.loggedIn.load() <<

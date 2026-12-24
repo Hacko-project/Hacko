@@ -15,6 +15,8 @@ const dns = require('dns').promises;
 const net = require('net');
 const zlib = require('zlib');
 const { spawn } = require('child_process');
+const { AsyncLocalStorage } = require('async_hooks');
+const requestContext = new AsyncLocalStorage();
 let DatabaseSync = null;
 try { DatabaseSync = require('node:sqlite').DatabaseSync; } catch (e) {}
 // Load a .env file next to server.js when present, so double-clicking
@@ -326,6 +328,8 @@ let swarmSecret = process.env.HACKO_SHIELD_SECRET ||
   process.env.HACKO_SWARM_SHIELD_SECRET || '';
 const swarmBlocked = new Set();
 let swarmReports = 0;
+let swarmPollAt = 0;
+let swarmBlockedHits = 0;
 let swarmPollTimer = null;
 let swarmPollOk = false;
 const swarmReportAt = new Map();
@@ -373,6 +377,7 @@ function swarmPollBlocked() {
       for (const ip of json.blocked.slice(0, 100000))
         swarmBlocked.add(String(ip));
       swarmPollOk = true;
+      swarmPollAt = Date.now();
       if (!swarmReady) {
         swarmReady = true;
         console.log('Swarm Shield running at ' + swarmBase() +
@@ -390,15 +395,26 @@ function swarmPollBlocked() {
 function startSwarmClient() {
   if (!swarmClientOn() || swarmPollTimer) return;
   swarmPollBlocked();
-  swarmPollTimer = setInterval(swarmPollBlocked, 2000);
+  swarmPollTimer = setInterval(swarmPollBlocked, 1000);
   swarmPollTimer.unref();
 }
 // Called when a rate limit refuses a request. Only keys that
 // end in an address are reported, throttled per address, so a
 // flood cannot turn into a flood of reports.
+function isPrivateIp(ip) {
+  const clean = String(ip || '').replace(/^::ffff:/, '');
+  return clean === '::1' || clean.startsWith('127.') ||
+    clean.startsWith('10.') || clean.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(clean) ||
+    clean.startsWith('169.254.') || clean.startsWith('fe80:') ||
+    clean.startsWith('fc') || clean.startsWith('fd');
+}
 function shieldReportIp(ip, kind) {
   if (!swarmClientOn() || !ip) return;
   const clean = String(ip).replace(/^::ffff:/, '');
+  // Never report loopback or private addresses: load test and
+  // LAN traffic must not get the server itself blocked.
+  if (isPrivateIp(clean)) return;
   const throttleKey = clean + '|' + kind;
   const now = Date.now();
   if (now - (swarmReportAt.get(throttleKey) || 0) < 200) return;
@@ -516,9 +532,16 @@ function stopSwarmShield() {
 function swarmInfo() {
   // Protection is built in and always on. goService is the
   // optional Go service beside Hacko, 0 when it is not running.
-  return { on: true, level: shieldLevelNow,
+  return { on: true, level: shieldLevelRefresh(),
     goService: swarmReady ? swarmPort : 0,
-    blocked: swarmBlocked.size, reports: swarmReports };
+    goReady: swarmReady,
+    pollAgeMs: swarmPollAt ? Date.now() - swarmPollAt : -1,
+    blocked: swarmBlocked.size, reports: swarmReports,
+    blockedHits: swarmBlockedHits,
+    allowed: shieldMetrics.allowed, refused: shieldMetrics.refused,
+    refusedByKind: Object.assign({}, shieldMetrics.refusedByKind),
+    rateBuckets: rateMap.size, online: sseClients.size,
+    failMode: 'open on built in limits if Go service is down' };
 }
 function turnIceServers(user) {
   if (!turnHost || !turnSecret || !turnReady) return [];
@@ -1132,39 +1155,59 @@ function rateExceeded(key, limit, windowSec) {
 // stranger cannot spray offer/ice/hangup signals at any user.
 const recentCallRings = new Map();
 // Swarm Shield protection, built into Hacko, always on, no
-// setup: token bucket rate limits, and adaptive tightening when
-// protected routes get hammered. Busy halves every limit,
-// overload quarters it, so a flood slows itself down instead of
-// taking Hacko down. Normal use never reaches these counts.
-// Thresholds are protected hits in 10 seconds, override with
-// HACKO_SHIELD_BUSY and HACKO_SHIELD_OVERLOAD.
+// setup: per user, per IP and per route token buckets, plus
+// adaptive tightening driven by refusals, not by legit
+// traffic. A busy Hack Club scale day with 30000 real people
+// must not tighten limits just for being busy. Tightening
+// starts only when many requests are already being refused,
+// which is the shape of a flood. Busy halves limits,
+// overload quarters them. Override refusal thresholds with
+// HACKO_SHIELD_BUSY and HACKO_SHIELD_OVERLOAD (refusals per
+// 10 seconds).
 const shieldSecs = new Map();
 let shieldLevelNow = 'normal';
-function shieldHit() {
+const shieldMetrics = { allowed: 0, refused: 0, refusedByKind: {} };
+function shieldWindow() {
   const sec = Math.floor(Date.now() / 1000);
-  shieldSecs.set(sec, (shieldSecs.get(sec) || 0) + 1);
-  let hits = 0;
+  let allowed = 0, refused = 0;
   for (const [s, c] of shieldSecs) {
     if (sec - s >= 10) shieldSecs.delete(s);
-    else hits += c;
+    else { allowed += c.allowed; refused += c.refused; }
   }
-  const busy = Number(process.env.HACKO_SHIELD_BUSY || 2000);
-  const overload = Number(process.env.HACKO_SHIELD_OVERLOAD || 6000);
-  const level = hits >= overload ? 'overload'
-    : hits >= busy ? 'busy' : 'normal';
+  return { allowed, refused };
+}
+function shieldRecord(ok) {
+  const sec = Math.floor(Date.now() / 1000);
+  let slot = shieldSecs.get(sec);
+  if (!slot) { slot = { allowed: 0, refused: 0 }; shieldSecs.set(sec, slot); }
+  if (ok) { slot.allowed++; shieldMetrics.allowed++; }
+  else { slot.refused++; shieldMetrics.refused++; }
+  return shieldLevelRefresh();
+}
+function shieldLevelRefresh() {
+  const w = shieldWindow();
+  let busy = Number(process.env.HACKO_SHIELD_BUSY || 200);
+  let overload = Number(process.env.HACKO_SHIELD_OVERLOAD || 1000);
+  if (!Number.isFinite(busy) || busy <= 0) busy = 200;
+  if (!Number.isFinite(overload) || overload <= busy)
+    overload = Math.max(1000, busy + 1);
+  const ratio = w.refused / Math.max(1, w.allowed + w.refused);
+  const level = (w.refused >= overload && ratio >= 0.25) ? 'overload'
+    : (w.refused >= busy && ratio >= 0.1) ? 'busy' : 'normal';
   if (level !== shieldLevelNow) {
     shieldLevelNow = level;
-    console.error('Swarm Shield: load ' + level + ' (' + hits +
-      ' protected hits in 10s), rate limits ' +
+    console.error('Swarm Shield: load ' + level + ' (' + w.refused +
+      ' refused, ' + w.allowed + ' allowed in 10s), rate limits ' +
       (level === 'overload' ? 'quartered'
         : level === 'busy' ? 'halved' : 'back to normal') + '.');
   }
   return level;
 }
 function shieldLimit(limit) {
-  const level = shieldHit();
-  if (level === 'overload') return Math.max(2, Math.ceil(limit / 4));
-  if (level === 'busy') return Math.max(2, Math.ceil(limit / 2));
+  if (shieldLevelNow === 'overload')
+    return Math.max(2, Math.ceil(limit / 4));
+  if (shieldLevelNow === 'busy')
+    return Math.max(2, Math.ceil(limit / 2));
   return limit;
 }
 // Token bucket: burst up to the limit, refill steady over the
@@ -1177,6 +1220,9 @@ function rateAllow(key, limit, windowSec, ip) {
     if (loadtestOk(ip)) return true;
     ip = clientIp(ip);
   }
+  const ctx = requestContext.getStore();
+  if (!ip && ctx && ctx.ip) ip = ctx.ip;
+  if (ctx && ctx.loadtest) return true;
   const now = Date.now();
   const effective = shieldLimit(limit);
   let bucket = rateMap.get(key);
@@ -1184,19 +1230,30 @@ function rateAllow(key, limit, windowSec, ip) {
     bucket = { tokens: effective, limit, last: now };
     rateMap.set(key, bucket);
   }
-  const refill = (now - bucket.last) / 1000 * (limit / windowSec);
+  const refill = (now - bucket.last) / 1000 *
+    (effective / windowSec);
   bucket.tokens = Math.min(effective, bucket.tokens + refill);
   bucket.last = now;
-  if (rateMap.size > 10000) {
+  if (rateMap.size > 200000) {
     for (const [k, b] of rateMap)
-      if (now - b.last > 3600000) rateMap.delete(k);
+      if (now - b.last > 600000) rateMap.delete(k);
+    if (rateMap.size > 200000) {
+      const idle = [...rateMap.entries()]
+        .sort((a, b) => a[1].last - b[1].last).slice(0, 20000);
+      for (const [k] of idle) rateMap.delete(k);
+    }
   }
   if (bucket.tokens < 1) {
-    if (ip) shieldReportIp(ip, String(key).split(':')[0]);
+    const kind = String(key).split(':')[0];
+    shieldMetrics.refusedByKind[kind] =
+      (shieldMetrics.refusedByKind[kind] || 0) + 1;
+    shieldRecord(false);
+    if (ip) shieldReportIp(ip, kind);
     else shieldReportFromKey(key);
     return false;
   }
   bucket.tokens -= 1;
+  shieldRecord(true);
   return true;
 }
 
@@ -1211,7 +1268,8 @@ const loadtestRun = {
   child: null, tokenHash: '', expires: 0, runId: '',
   startedBy: '', startedAt: 0, params: null, lastStatus: null,
   statusFile: '', stopFile: '', building: false, buildChild: null,
-  buildError: '', buildCancelled: false
+  buildError: '', buildCancelled: false, stopping: false,
+  lastExit: null
 };
 function loadtestOk(req) {
   if (!loadtestRun.tokenHash || Date.now() > loadtestRun.expires)
@@ -1294,18 +1352,33 @@ function loadtestLaunch(bin, user, params) {
   loadtestRun.startedAt = Date.now();
   loadtestRun.params = params;
   loadtestRun.lastStatus = null;
+  loadtestRun.stopping = false;
+  loadtestRun.lastExit = null;
   loadtestRun.statusFile = statusFile;
   loadtestRun.stopFile = stopFile;
   child.stdout.on('data', d =>
     process.stdout.write('[loadtest] ' + d));
   child.stderr.on('data', d =>
     process.stderr.write('[loadtest] ' + d));
+  child.on('error', err => {
+    console.error('Load test could not start: ' + err.message);
+    if (loadtestRun.child === child) {
+      loadtestRun.child = null;
+      loadtestRun.tokenHash = '';
+      loadtestRun.expires = 0;
+      loadtestRun.lastExit = { code: -1, error: err.message };
+    }
+  });
   child.on('exit', code => {
     audit('loadtest_finished', 'user=' + user.username +
       ' run=' + runId + ' code=' + code);
-    if (loadtestRun.child === child) loadtestRun.child = null;
-    loadtestRun.tokenHash = '';
-    loadtestRun.expires = 0;
+    if (loadtestRun.child === child) {
+      loadtestRun.child = null;
+      loadtestRun.tokenHash = '';
+      loadtestRun.expires = 0;
+      loadtestRun.stopping = false;
+      loadtestRun.lastExit = { code, at: Date.now() };
+    }
   });
   audit('loadtest_started', 'user=' + user.username +
     ' run=' + runId + ' users=' + users +
@@ -1393,7 +1466,11 @@ function loadtestStatus() {
     running: !!loadtestRun.child,
     building: loadtestRun.building,
     phase: loadtestRun.building ? 'building'
-      : loadtestRun.child ? 'running' : 'idle',
+      : loadtestRun.child
+        ? (loadtestRun.stopping ? 'stopping' : 'running') : 'idle',
+    stopping: loadtestRun.stopping,
+    lastExit: loadtestRun.lastExit,
+    shield: swarmInfo(),
     runId: loadtestRun.runId,
     startedBy: loadtestRun.startedBy,
     startedAt: loadtestRun.startedAt,
@@ -2281,6 +2358,172 @@ function saveDb() {
 }
 saveDb();
 try { if (migrateMagicLinks()) saveDb(); } catch (e) {}
+// Coalesced save for volatile changes (presence, last seen).
+// Whole database rewrites on every disconnect do not scale.
+let saveSoonTimer = null;
+function saveDbSoon() {
+  if (saveSoonTimer) return;
+  saveSoonTimer = setTimeout(() => {
+    saveSoonTimer = null;
+    saveDb();
+  }, 2000);
+  if (saveSoonTimer.unref) saveSoonTimer.unref();
+}
+// Incremental message save for SQLite: insert just the new
+// message rows in one transaction instead of rewriting every
+// table. Falls back to a full save on any doubt. A coalesced
+// full save follows so other in memory changes still land.
+function saveMessagesFast(msgs, readerId, room, readTs) {
+  if (USE_MYSQL || !sql) return false;
+  try {
+    sql.exec('BEGIN IMMEDIATE');
+    try {
+      const insMsg = sql.prepare(
+        'INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      const insAttach = sql.prepare(
+        'INSERT OR IGNORE INTO attachments VALUES (?, ?, ?)');
+      const fileIds = new Set(db.files.map(f => f.id));
+      for (const m of msgs) {
+        if (!m) continue;
+        insMsg.run(m.id, m.room, m.authorId, enc('message.text', m.text),
+          m.ts, m.parentId || null, m.type || 'text', m.pinned ? 1 : 0,
+          m.edited ? 1 : 0, m.deleted ? 1 : 0,
+          enc('message.webhookName', m.webhookName || ''),
+          encJson('message.forwarded', m.forwardedFrom || null),
+          m.quoteId || null, encJson('message.history', m.history || []));
+        (m.attachments || []).forEach((a, i) => {
+          if (fileIds.has(a.id)) insAttach.run(m.id, a.id, i);
+        });
+      }
+      if (readerId && room) {
+        sql.prepare('INSERT INTO reads VALUES (?, ?, ?) ' +
+          'ON CONFLICT(user_id, room) DO UPDATE SET ts = excluded.ts')
+          .run(readerId, room, readTs || Date.now());
+      }
+      sql.exec('COMMIT');
+    } catch (e) {
+      try { sql.exec('ROLLBACK'); } catch (err) {}
+      throw e;
+    }
+    saveDbSoon();
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+// Incremental user/session save for SQLite: upsert one user,
+// their sessions, their channel memberships and the extras a
+// signup or login touches. Whole DB rewrites on every signup
+// capped Node at a few hundred joins. Fallback full save.
+function saveUserFast(user) {
+  if (USE_MYSQL || !sql || !user) return false;
+  try {
+    sql.exec('BEGIN IMMEDIATE');
+    try {
+      const u = user;
+      sql.prepare('DELETE FROM sessions WHERE user_id = ?').run(u.id);
+      sql.prepare('DELETE FROM channel_members WHERE user_id = ?')
+        .run(u.id);
+      sql.prepare('DELETE FROM users WHERE id = ?').run(u.id);
+      sql.prepare(`INSERT INTO users VALUES
+        (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(u.id, enc('user.username', u.username),
+          blindIndex(u.username), enc('user.displayName', u.displayName),
+          enc('user.email', u.email), enc('user.bio', u.bio),
+          enc('user.status', u.status), enc('user.pronouns', u.pronouns),
+          encJson('user.links', u.links), u.salt || '', u.passHash || '',
+          u.bot ? 1 : 0, u.admin ? 1 : 0, u.role || 'member',
+          u.banned ? 1 : 0, u.timeoutUntil || 0, u.presence || 'online',
+          u.timezone || '', u.dnd ? 1 : 0, u.statusEmoji || '',
+          u.avatarColor || '', u.lastSeen || 0, u.created || Date.now(),
+          enc('user.totp', u.totpSecret || ''), u.totpEnabled ? 1 : 0);
+      const insSession = sql.prepare(
+        'INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)');
+      for (const [hash, s] of Object.entries(db.sessions)) {
+        if (s.userId !== u.id) continue;
+        insSession.run(hash, s.userId, s.csrfHash || '', s.created || 0,
+          s.expires || 0, s.ip || '', s.userAgent || '');
+      }
+      const insMember = sql.prepare(
+        'INSERT OR IGNORE INTO channel_members VALUES (?, ?)');
+      for (const c of db.channels) {
+        if ((c.members || []).includes(u.id)) insMember.run(c.id, u.id);
+      }
+      const insExtra = sql.prepare(
+        'INSERT INTO extras_kv (k, v_enc) VALUES (?, ?)');
+      const delExtra = sql.prepare('DELETE FROM extras_kv WHERE k = ?');
+      const keys = ['orgs', 'owner_id', 'session_meta',
+        'user_meta:' + u.id, 'loginhist:' + u.id];
+      for (const k of Object.keys(db.extras || {})) {
+        if (k.startsWith('invite:')) keys.push(k);
+      }
+      for (const k of keys) {
+        delExtra.run(k);
+        const v = (db.extras || {})[k];
+        if (v !== undefined) insExtra.run(k, encJson('extras.value', v));
+      }
+      sql.prepare('DELETE FROM extras WHERE owner_id = ?').run(u.id);
+      const insSlack = sql.prepare(
+        'INSERT INTO extras VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+      for (const e of db.slackExtras || []) {
+        if (e.ownerId !== u.id) continue;
+        insSlack.run(e.id, e.kind, e.ownerId, e.room || '',
+          e.targetId || null, encJson('extras.data', e.data || {}),
+          e.created || Date.now(), e.updated || e.created || Date.now());
+      }
+      sql.exec('COMMIT');
+    } catch (e) {
+      try { sql.exec('ROLLBACK'); } catch (err) {}
+      throw e;
+    }
+    saveDbSoon();
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+// Incremental channel save: one channel row, its members and
+// the removed list. Join and leave used to rewrite everything.
+function saveChannelFast(channel) {
+  if (USE_MYSQL || !sql || !channel) return false;
+  try {
+    sql.exec('BEGIN IMMEDIATE');
+    try {
+      const c = channel;
+      const userIds = new Set(db.users.map(u => u.id));
+      sql.prepare('DELETE FROM channel_members WHERE channel_id = ?')
+        .run(c.id);
+      sql.prepare('DELETE FROM channels WHERE id = ?').run(c.id);
+      sql.prepare(
+        'INSERT INTO channels VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(c.id, c.name, enc('channel.topic', c.topic),
+          enc('channel.description', c.description), c.createdBy,
+          c.created, c.private ? 1 : 0, c.archived ? 1 : 0,
+          c.membersSet ? 1 : 0, c.slowModeSec || 0,
+          c.readOnly ? 1 : 0, c.category || '');
+      const insMember = sql.prepare(
+        'INSERT OR IGNORE INTO channel_members VALUES (?, ?)');
+      for (const id of c.members || []) {
+        if (userIds.has(id)) insMember.run(c.id, id);
+      }
+      const key = 'channel_removed:' + c.id;
+      sql.prepare('DELETE FROM extras_kv WHERE k = ?').run(key);
+      const v = (db.extras || {})[key];
+      if (v !== undefined) {
+        sql.prepare('INSERT INTO extras_kv (k, v_enc) VALUES (?, ?)')
+          .run(key, encJson('extras.value', v));
+      }
+      sql.exec('COMMIT');
+    } catch (e) {
+      try { sql.exec('ROLLBACK'); } catch (err) {}
+      throw e;
+    }
+    saveDbSoon();
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
 function makeId(prefix) {
   return prefix + '_' + crypto.randomBytes(8).toString('hex');
 }
@@ -2293,6 +2536,24 @@ function hashPassword(password, salt) {
       .toString('hex');
   }
   return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+// Async hash for signup and login: the sync version blocks
+// the whole event loop for every person signing in, which
+// caps Node joins at a few per second under a flood of
+// legit signups. Same output, thread pool does the work.
+function hashPasswordAsync(password, salt) {
+  return new Promise((resolve, reject) => {
+    if (USE_MYSQL) {
+      const saltBytes = /^[0-9a-fA-F]+$/.test(salt) &&
+          salt.length % 2 === 0
+        ? Buffer.from(salt, 'hex') : Buffer.from(String(salt), 'utf8');
+      crypto.pbkdf2(password, saltBytes, 600000, 32, 'sha256',
+        (err, key) => err ? reject(err) : resolve(key.toString('hex')));
+    } else {
+      crypto.scrypt(password, salt, 64,
+        (err, key) => err ? reject(err) : resolve(key.toString('hex')));
+    }
+  });
 }
 function publicUser(user, viewer) {
   const self = viewer && (viewer.id === user.id || viewer.admin ||
@@ -2318,8 +2579,33 @@ function publicUser(user, viewer) {
     theme: viewer && viewer.id === user.id ? themeFor(user.id) : ''
   };
 }
-function findUser(id) { return db.users.find(u => u.id === id); }
-function findChannel(id) { return db.channels.find(c => c.id === id); }
+let userIndex = null, userIndexSize = -1;
+function findUser(id) {
+  if (!userIndex || userIndexSize !== db.users.length) {
+    userIndex = new Map(db.users.map(u => [u.id, u]));
+    userIndexSize = db.users.length;
+  }
+  return userIndex.get(id);
+}
+let channelIndex = null, channelIndexSize = -1;
+function findChannel(id) {
+  if (!channelIndex || channelIndexSize !== db.channels.length) {
+    channelIndex = new Map(db.channels.map(c => [c.id, c]));
+    channelIndexSize = db.channels.length;
+  }
+  return channelIndex.get(id);
+}
+let replyIndex = null, replyIndexSize = -1;
+function replyCount(id) {
+  if (!replyIndex || replyIndexSize !== db.messages.length) {
+    replyIndex = new Map();
+    for (const m of db.messages)
+      if (m.parentId && !m.deleted)
+        replyIndex.set(m.parentId, (replyIndex.get(m.parentId) || 0) + 1);
+    replyIndexSize = db.messages.length;
+  }
+  return replyIndex.get(id) || 0;
+}
 // Orgs. Stored in the encrypted extras kv store, same shape the C++
 // server reads: key `orgs` is an array of {id, name, code, ownerId,
 // inviteOnly, members, created} and key `channel_orgs` maps a channel
@@ -2549,7 +2835,7 @@ function canPost(user, room) {
 }
 function decorateMessage(msg, viewer) {
   const author = findUser(msg.authorId);
-  const replies = db.messages.filter(m => m.parentId === msg.id && !m.deleted);
+  const replies = { length: replyCount(msg.id) };
   let poll = null;
   if (msg.type === 'poll' && msg.poll && !msg.deleted) {
     poll = {
@@ -2619,7 +2905,7 @@ function broadcast(event, data, onlyUsers) {
   const payload = 'id: ' + id + '\nevent: ' + event +
     '\ndata: ' + JSON.stringify(data) + '\n\n';
   if (Array.isArray(onlyUsers)) {
-    sseRing.push({ id, payload, onlyUsers: onlyUsers.slice() });
+    sseRing.push({ id, payload, onlyUsers: new Set(onlyUsers) });
     while (sseRing.length > 500) sseRing.shift();
   }
   let delivered = 0;
@@ -2750,7 +3036,7 @@ function handleCallRelayUpgrade(req, socket, head) {
   if (url.pathname !== '/api/call/relay') return deny(404, 'Not Found');
   const ip = clientIp(req);
   if (shieldBlockedIp(ip) && !loadtestOk(req)) {
-    shieldReportIp(ip, 'call-relay');
+    swarmBlockedHits++;
     return deny(429, 'Too Many Requests');
   }
   if (!checkOrigin(req)) return deny(403, 'Forbidden');
@@ -2858,13 +3144,12 @@ function handleCallRelayUpgrade(req, socket, head) {
       client.tokens = Math.min(1600000,
         client.tokens + (now - client.tokenAt) * 1200);
       client.tokenAt = now;
-      // Audio, presence and control are small and never punished.
-      // Video/screen over budget drop the frame, no strikes, no
-      // disconnect: the sender steps quality down and recovers.
-      if (full[0] === 2 || full[0] === 3) {
-        if (full.length > client.tokens) { client.dropped++; continue; }
-        client.tokens -= full.length;
-      }
+      // Every kind is charged. Audio is about 32 KB/s, far
+      // under the 1.2 MB/s refill, so real calls never notice.
+      // Charging only video left audio kind frames floodable
+      // at line rate. Over budget drops the frame only.
+      if (full.length > client.tokens) { client.dropped++; continue; }
+      client.tokens -= full.length;
       client.frames++;
       if (shieldBlockedIp(ip) && !loadtestOk(req)) { relayClose(client); return; }
       const idBuf = Buffer.from(user.id);
@@ -2900,6 +3185,23 @@ function markChannelRemoved(channelId, userId, removed) {
   let list = channelRemovedIds(channelId).filter(id => id !== userId);
   if (removed) list.push(userId);
   setExtra('channel_removed:' + channelId, list.length ? list : null);
+  audienceCache.delete(channelId);
+}
+// Room audience cache, 1 second. At Hack Club scale computing
+// the audience from every user on every message is the fanout
+// cost. Membership changes clear the room at once where they
+// happen; anything else is at most a second stale.
+const audienceCache = new Map();
+const typingSentAt = new Map();
+function roomAudienceCached(room) {
+  const hit = audienceCache.get(room);
+  if (hit && Date.now() - hit.at < 1000 &&
+      hit.users === db.users.length) return hit.ids;
+  const ids = roomAudience(room);
+  if (audienceCache.size > 5000) audienceCache.clear();
+  audienceCache.set(room,
+    { at: Date.now(), users: db.users.length, ids });
+  return ids;
 }
 function roomAudience(room) {
   const parts = dmParts(room);
@@ -2920,13 +3222,16 @@ function roomAudience(room) {
   // can see the channel get live messages (unread badges), but guests
   // who were not added, members who left/were removed, and banned
   // users do not.
-  const removed = channelRemovedIds(channel.id);
-  return db.users.filter(member =>
-    !member.bot && !member.banned && !removed.includes(member.id) &&
-    canSeeChannel(member, channel)).map(member => member.id);
+  const removed = new Set(channelRemovedIds(channel.id));
+  const out = [];
+  for (const member of db.users) {
+    if (member.bot || member.banned || removed.has(member.id)) continue;
+    if (canSeeChannel(member, channel)) out.push(member.id);
+  }
+  return out;
 }
 function broadcastToRoom(event, data, room) {
-  broadcast(event, data, roomAudience(room));
+  broadcast(event, data, roomAudienceCached(room));
 }
 function broadcastChannel(channel, viewer) {
   broadcastToRoom('channel_updated',
@@ -2939,7 +3244,8 @@ function broadcastPresence() {
   if (presenceTimer) return;
   presenceTimer = setTimeout(() => {
     presenceTimer = null;
-    broadcast('presence', { online: [...sseClients.keys()] });
+    broadcast('presence', { online: [...sseClients.keys()].slice(0, 1000),
+      onlineCount: sseClients.size });
   }, 1000);
   if (presenceTimer.unref) presenceTimer.unref();
 }
@@ -2991,10 +3297,17 @@ function currentUser(req) {
 // Forwarded headers are trusted by default so a tunnel works with no
 // setup. Set HACKO_TRUST_PROXY=0 when Hacko is reached directly, so
 // clients cannot spoof them.
-function trustProxy() {
+function trustProxy(req) {
   const value = String(process.env.HACKO_TRUST_PROXY || '')
     .trim().toLowerCase();
-  return !['0', 'false', 'no', 'off'].includes(value);
+  if (['0', 'false', 'no', 'off'].includes(value)) return false;
+  if (['1', 'true', 'yes', 'on'].includes(value)) return true;
+  // Default: trust forwarded headers only from a loopback or
+  // private socket peer, which is the tunnel and local proxy
+  // shape. A public client reaching Hacko directly cannot
+  // spoof its address to evade limits or frame someone else.
+  const peer = req && req.socket && req.socket.remoteAddress;
+  return !!peer && isPrivateIp(peer);
 }
 function firstHeader(req, name) {
   return String(req.headers[name] || '').split(',')[0].trim();
@@ -3022,11 +3335,11 @@ function publicOrigin() {
 function requestOrigin(req) {
   if (!req || !req.headers) return 'http://localhost:3000';
   let proto = 'http';
-  const forwarded = trustProxy()
+  const forwarded = trustProxy(req)
     ? firstHeader(req, 'x-forwarded-proto').toLowerCase() : '';
   if (forwarded === 'https' || forwarded === 'http') proto = forwarded;
   else if (process.env.COOKIE_SECURE === '1') proto = 'https';
-  let host = trustProxy()
+  let host = trustProxy(req)
     ? validHostHeader(firstHeader(req, 'x-forwarded-host'), proto) : '';
   if (!host)
     host = validHostHeader(String(req.headers.host || '').trim(), proto);
@@ -3037,11 +3350,13 @@ function secureCookieSuffix(req) {
     requestOrigin(req).startsWith('https://') ? '; Secure' : '';
 }
 function clientIp(req) {
-  const fallback = (req && req.socket && req.socket.remoteAddress) || '';
-  if (!trustProxy()) return fallback;
+  const fallback = String(
+    (req && req.socket && req.socket.remoteAddress) || '')
+    .replace(/^::ffff:/, '');
+  if (!trustProxy(req)) return fallback;
   for (const name of ['cf-connecting-ip', 'x-forwarded-for']) {
-    const value = firstHeader(req, name);
-    if (/^[0-9A-Fa-f.:]{2,45}$/.test(value)) return value;
+    const value = firstHeader(req, name).replace(/^::ffff:/, '');
+    if (require('net').isIP(value)) return value.toLowerCase();
   }
   return fallback;
 }
@@ -3166,7 +3481,7 @@ function startSession(req, user, opts) {
     pruneSessionMeta();
   }
   user.lastSeen = Date.now();
-  const saved = saveDb();
+  const saved = saveUserFast(user) || saveDb();
   const secure = secureCookieSuffix(req);
   const cookies = [
     'hacko_session=' + token + '; HttpOnly; Path=/; SameSite=Lax; Max-Age=' +
@@ -3263,6 +3578,18 @@ function scheduledJson(s) {
     repeatSec: s.repeatSec || 0, repeat: repeatName(s.repeatSec || 0)
   };
 }
+function dmUnreadCounts(user) {
+  const counts = {};
+  const reads = db.reads[user.id] || {};
+  for (const m of db.messages) {
+    if (m.parentId || m.deleted || m.authorId === user.id) continue;
+    const parts = dmParts(m.room);
+    if (!parts || !parts.includes(user.id)) continue;
+    if (m.ts > (reads[m.room] || 0))
+      counts[m.authorId] = (counts[m.authorId] || 0) + 1;
+  }
+  return counts;
+}
 function stateFor(user) {
   ensureOrgs();
   return {
@@ -3276,9 +3603,7 @@ function stateFor(user) {
     users: db.users.map(u => publicUser(u, user)),
     channels: db.channels.filter(c => canSeeChannel(user, c))
       .map(c => channelJson(c, user)),
-    dmUnread: Object.fromEntries(
-      db.users.filter(u => u.id !== user.id)
-        .map(u => [u.id, unreadCount(user, dmRoomId(user.id, u.id))])),
+    dmUnread: dmUnreadCounts(user),
     saved: (user.savedMessageIds || []).slice(),
     collapsed: collapsedFor(user.id),
     reminders: db.reminders.filter(r => r.userId === user.id && !r.done)
@@ -7684,10 +8009,13 @@ async function handleScim(req, res, url, scimPath) {
     if (password.length < 8)
       return scimError(res, 400, 'password is too short.', 'invalidValue');
     const salt = crypto.randomBytes(16).toString('hex');
+    const passHash = await hashPasswordAsync(password, salt);
+    if (db.users.some(u => u.username === username))
+      return sendError(res, 409, 'That username is taken.');
     const user = {
       id: makeId('u'), username,
       displayName: String(body.displayName || '').trim() || username,
-      status: '', salt, passHash: hashPassword(password, salt),
+      status: '', salt, passHash,
       bot: false, admin: false, role: 'member',
       bio: '', timezone: '', dnd: false, statusEmoji: '', avatarColor: '',
       lastSeen: 0, savedMessageIds: [], created: Date.now(),
@@ -11388,11 +11716,13 @@ async function handleApi(req, res, url) {
     const user = db.users.find(u => u.username === username && !u.bot);
     if (!user) {
       // Same work as a real check so timing does not reveal the account.
-      hashPassword(password, '00000000000000000000000000000000');
+      await hashPasswordAsync(password,
+        '00000000000000000000000000000000');
       rateAllow('login-fail:' + username + ':' + ip, 10, 600);
       return sendError(res, 401, 'Wrong username or password.');
     }
-    const attempt = Buffer.from(hashPassword(password, user.salt), 'hex');
+    const attempt = Buffer.from(
+      await hashPasswordAsync(password, user.salt), 'hex');
     const expected = Buffer.from(user.passHash, 'hex');
     if (attempt.length !== expected.length ||
         !crypto.timingSafeEqual(attempt, expected)) {
@@ -12011,6 +12341,11 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, stateFor(user));
   }
   if (route === '/api/events' && method === 'GET') {
+    const existing = sseClients.get(user.id);
+    if (existing && existing.size >=
+        Math.max(1, Number(process.env.HACKO_SSE_PER_USER || 8)) &&
+        !loadtestOk(req))
+      return sendError(res, 429, 'Too many live streams.');
     res.writeHead(200, Object.assign({
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-store, no-cache, must-revalidate',
@@ -12028,7 +12363,7 @@ async function handleApi(req, res, url) {
       url.searchParams.get('lastEventId') || 0);
     if (lastId > 0) {
       for (const entry of sseRing) {
-        if (entry.id > lastId && entry.onlyUsers.includes(user.id)) {
+        if (entry.id > lastId && entry.onlyUsers.has(user.id)) {
           try { res.write(entry.payload); } catch (e) {}
         }
       }
@@ -12044,6 +12379,11 @@ async function handleApi(req, res, url) {
     user.lastSeen = Date.now();
     broadcastPresence();
     const ping = setInterval(() => {
+      if (shieldBlockedIp(clientIp(req)) && !loadtestOk(req)) {
+        clearInterval(ping);
+        try { res.destroy(); } catch (e) {}
+        return;
+      }
       try {
         res.write('event: ping\ndata: ' +
           JSON.stringify({ ts: Date.now() }) + '\n\n');
@@ -12057,7 +12397,7 @@ async function handleApi(req, res, url) {
         if (set.size === 0) sseClients.delete(user.id);
       }
       user.lastSeen = Date.now();
-      saveDb();
+      saveDbSoon();
       broadcastPresence();
     });
     return;
@@ -12405,7 +12745,7 @@ async function handleApi(req, res, url) {
       materialize(channel);
       if (!channel.members.includes(user.id)) channel.members.push(user.id);
       markChannelRemoved(channel.id, user.id, false);
-      saveDb();
+      if (!saveChannelFast(channel)) saveDb();
       broadcastChannel(channel, user);
       return sendJson(res, 200, { channel: channelJson(channel, user) });
     }
@@ -12415,7 +12755,7 @@ async function handleApi(req, res, url) {
       materialize(channel);
       channel.members = channel.members.filter(id => id !== user.id);
       markChannelRemoved(channel.id, user.id, true);
-      saveDb();
+      if (!saveChannelFast(channel)) saveDb();
       broadcastChannel(channel, user);
       broadcast('channel_updated',
         { channel: channelJson(channel, user) }, [user.id]);
@@ -12448,7 +12788,7 @@ async function handleApi(req, res, url) {
       materialize(channel);
       if (!channel.members.includes(target.id)) channel.members.push(target.id);
       markChannelRemoved(channel.id, target.id, false);
-      saveDb();
+      if (!saveChannelFast(channel)) saveDb();
       audit('channel_invite', 'user=' + user.username + ' channel=' + channel.id +
         ' target=' + target.username);
       broadcastChannel(channel, user);
@@ -12901,9 +13241,11 @@ async function handleApi(req, res, url) {
     if (!db.reads[user.id]) db.reads[user.id] = {};
     db.reads[user.id][room] = msg.ts;
     const botMsg = botOnMessage(msg);
-    // Synchronous write (SQLite transaction / MySQL batch) before the
-    // response and before broadcasting, so a sent message is in SQL.
-    if (!saveDb())
+    // Synchronous write before the response and before
+    // broadcasting, so a sent message is in SQL. SQLite takes
+    // the incremental path, everything else a full save.
+    if (!saveMessagesFast([msg, botMsg], user.id, room, msg.ts) &&
+        !saveDb())
       return sendError(res, 500, 'Message could not be saved.');
     const decorated = decorateMessage(msg, user);
     broadcastToRoom('message', { message: decorated }, room);
@@ -13940,6 +14282,10 @@ async function handleApi(req, res, url) {
       route !== '/api/admin/audit') {
     if (!isAdmin(user)) return sendError(res, 403, 'Admins only.');
 
+    if (route === '/api/admin/shield' && method === 'GET') {
+      return sendJson(res, 200, { shield: swarmInfo(),
+        window10s: shieldWindow() });
+    }
     if (route === '/api/admin/loadtest' && method === 'GET') {
       return sendJson(res, 200, loadtestStatus());
     }
@@ -13983,7 +14329,15 @@ async function handleApi(req, res, url) {
         return sendError(res, 409, 'No load test is running.');
       try { fs.writeFileSync(loadtestRun.stopFile, 'stop\n'); }
       catch (e) {}
-      try { loadtestRun.child.kill('SIGTERM'); } catch (e) {}
+      loadtestRun.stopping = true;
+      const child = loadtestRun.child;
+      try { child.kill('SIGTERM'); } catch (e) {}
+      const killTimer = setTimeout(() => {
+        if (loadtestRun.child === child) {
+          try { child.kill('SIGKILL'); } catch (e) {}
+        }
+      }, 5000);
+      if (killTimer.unref) killTimer.unref();
       audit('loadtest_stopped', 'user=' + user.username +
         ' run=' + loadtestRun.runId);
       return sendJson(res, 200, { ok: true });
@@ -14847,7 +15201,13 @@ async function handleApi(req, res, url) {
   if (route === '/api/typing' && method === 'POST') {
     const body = await readBody(req);
     const room = String(body.room || '');
-    if (canPost(user, room) && rateAllow('typing:' + user.id, 60, 60, req)) {
+    const typingKey = user.id + ':' + room;
+    const typingFresh = Date.now() -
+      (typingSentAt.get(typingKey) || 0) >= 2000;
+    if (typingFresh && canPost(user, room) &&
+        rateAllow('typing:' + user.id, 60, 60, req)) {
+      if (typingSentAt.size > 50000) typingSentAt.clear();
+      typingSentAt.set(typingKey, Date.now());
       broadcastToRoom('typing', {
         room, userId: user.id, name: user.displayName || user.username
       }, room);
@@ -14936,7 +15296,7 @@ const backgroundTimer = setInterval(() => {
 }, 250);
 if (backgroundTimer.unref) backgroundTimer.unref();
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   requestCount++;
   let url;
   try {
@@ -14957,14 +15317,27 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('Expires', '0');
     }
   } catch (e) {}
+  // Swarm Shield gate on every path except health: blocked
+  // addresses get nothing, per IP and per route buckets stop
+  // floods before routing, uploads, webhooks, SSE, OAuth and
+  // SCIM included. Load test token from this machine skips.
   if (url.pathname !== '/api/health' &&
-      (url.pathname.startsWith('/api/') ||
-       url.pathname.startsWith('/oauth/') ||
-       url.pathname.startsWith('/scim/')) &&
       shieldBlockedIp(clientIp(req)) && !loadtestOk(req)) {
+    swarmBlockedHits++;
     res.setHeader('Retry-After', '60');
     return sendError(res, 429,
       'Too many attempts. Try again later.');
+  }
+  if (!loadtestOk(req)) {
+    const ip = clientIp(req);
+    const routeKey = url.pathname.split('/').slice(0, 3).join('/');
+    if (!rateAllow('ip:' + ip, 6000, 60, req) ||
+        !rateAllow('route:' + req.method + ':' + routeKey,
+          120000, 60, req)) {
+      res.setHeader('Retry-After', '60');
+      return sendError(res, 429,
+        'Too many attempts. Try again later.');
+    }
   }
   try {
     if (url.pathname === '/.well-known/openid-configuration' ||
@@ -14987,8 +15360,12 @@ const server = http.createServer(async (req, res) => {
       try { res.end(); } catch (e) {}
     }
   }
+}
+const server = http.createServer((req, res) => {
+  requestContext.run(
+    { ip: clientIp(req), loadtest: loadtestOk(req) },
+    () => { handleRequest(req, res); });
 });
-
 server.on('upgrade', handleCallRelayUpgrade);
 
 if (require.main === module) {

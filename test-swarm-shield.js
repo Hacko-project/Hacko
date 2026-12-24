@@ -135,8 +135,9 @@ async function startHacko(port, extraEnv) {
   catch (e) { swarmGone = true; }
   check('swarm stops with hacko', swarmGone);
 
-  // Adaptive tightening: busy threshold at 1 hit halves the
-  // signup limit from 10 to 5, so the 6th signup is refused.
+  // Adaptive tightening is refusal based: legit signups alone
+  // never tighten, even with the busy threshold at 1. Only a
+  // flood of refused requests moves the level to busy.
   run = await startHacko(18743, {
     HACKO_SHIELD_BUSY: '1', HACKO_SHIELD_OVERLOAD: '100000'
   });
@@ -158,12 +159,34 @@ async function startHacko(port, extraEnv) {
     lastStatus = res.status;
     await res.text();
   }
-  check('busy load halves signup limit, 6th refused',
-    lastStatus === 429);
-  const busyHealth = await (await fetch(
+  check('legit signups do not tighten limits',
+    lastStatus === 200 || lastStatus === 201);
+  let healthNow = await (await fetch(
     'http://127.0.0.1:18743/api/health')).json();
-  check('health reports busy level',
-    busyHealth.swarmShield.level === 'busy');
+  check('health stays normal on legit traffic',
+    healthNow.swarmShield.level === 'normal');
+  // Flood past the signup bucket: refusals pile up and the
+  // level moves to busy.
+  for (let i = 6; i < 30; i++) {
+    const res = await fetch('http://127.0.0.1:18743/api/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json',
+        Origin: 'http://127.0.0.1:18743',
+        Cookie: csrf, 'X-CSRF-Token': csrf.split('=')[1] },
+      body: JSON.stringify({ username: 'shield' + i,
+        displayName: 'Shield ' + i, password: 'password123' })
+    });
+    lastStatus = res.status;
+    await res.text();
+  }
+  check('signup flood refused', lastStatus === 429);
+  healthNow = await (await fetch(
+    'http://127.0.0.1:18743/api/health')).json();
+  check('health reports busy level under flood',
+    healthNow.swarmShield.level === 'busy' ||
+    healthNow.swarmShield.level === 'overload');
+  check('health counts refused requests',
+    healthNow.swarmShield.refused > 0);
   run.child.kill('SIGTERM');
   await sleep(300);
 

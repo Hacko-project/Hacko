@@ -731,8 +731,11 @@ of pretending.
 Set users, seconds and voice users in the admin panel and
 press Start load test. Counts update while it runs: signed up,
 logged in, messages, failures, voice frames sent and heard,
-errors, message p95 latency. Over 1000 users asks to confirm
-first. Stop ends it cleanly.
+errors, message p95 latency, plus the Swarm Shield counts
+under the run. The phase is shown plainly: ramp, running,
+stopping, stopped, done, building. Over 1000 users asks to
+confirm first. Stop ends it cleanly, and a stopped run can
+be cleaned up and started again straight away.
 
 By hand, same tester:
 
@@ -1022,10 +1025,13 @@ project, written into Hacko's own Node and C++ code:
   and polls the open room every 5 seconds as a safety net.
 
 Swarm Shield protection is built into Hacko and always on,
-nothing to set up: token bucket rate limits, plus adaptive
-tightening that halves then quarters every limit when
-protected routes get hammered. /api/health reports the load
-level.
+nothing to set up: token bucket rate limits per user, per
+address and per route, plus adaptive tightening that
+halves then quarters every limit only when many requests
+are already being refused. Legit busy traffic alone never
+tightens limits, so Hack Club scale does not block itself.
+/api/health reports the load level, and Settings, Admin,
+Swarm Shield shows the live counts.
 
 The Swarm Shield Go service is in the swarm-shield
 folder and runs beside Hacko on port 8080 where Go is
@@ -1033,8 +1039,10 @@ available. Actions builds and starts it automatically, local
 to the runner, with a shared secret made for the run. Hacko
 reports rate limit abuse to it, its reputation score drops a
 step per report, repeat abuse blocks the address, and Hacko
-reads the blocked list back and refuses those addresses. If
-it is down Hacko fails open on its built in limits. On a
+reads the blocked list back every second and refuses
+those addresses on every path except /api/health. If it
+is down Hacko fails open on its built in limits only:
+rate limits and auth stay on. On a
 server use scripts/start-swarm-shield.sh or
 swarm-shield.service, with the same HACKO_SHIELD_SECRET in
 hacko.env for both units. No Grafana, Prometheus, Postgres,

@@ -28,6 +28,7 @@ type ConsensusEngine struct {
 	peerID      string
 	stopChan    chan struct{}
 	stopOnce    sync.Once
+	startOnce   sync.Once
 	decayTicker *time.Ticker
 }
 
@@ -97,9 +98,11 @@ func (c *ConsensusEngine) Start() {
 		return
 	}
 
-	c.gossip.Start()
-	c.decayTicker = time.NewTicker(c.config.DecayInterval)
-	go c.decayLoop()
+	c.startOnce.Do(func() {
+		c.gossip.Start()
+		c.decayTicker = time.NewTicker(c.config.DecayInterval)
+		go c.decayLoop()
+	})
 }
 
 func (c *ConsensusEngine) Stop() {
@@ -137,10 +140,11 @@ func (c *ConsensusEngine) RecordObservation(ip string, rm RequestMetrics) {
 		return
 	}
 
+	wasBlocked := c.scorer.IsBlocked(ip)
 	score := c.scorer.Score(ip, rm)
 	if score < c.config.Threshold {
 		c.scorer.Block(ip)
-		if c.metrics != nil && c.metrics.ConsensusBlocks != nil {
+		if !wasBlocked && c.metrics != nil && c.metrics.ConsensusBlocks != nil {
 			c.metrics.ConsensusBlocks.Inc()
 		}
 		if c.audit != nil {
@@ -153,11 +157,8 @@ func (c *ConsensusEngine) RecordObservation(ip string, rm RequestMetrics) {
 		}
 	}
 
-	update := c.gossip.CreateUpdate(ip, score,
-		c.scorer.IsBlocked(ip), c.peerID, time.Now(), c.peerID)
-	c.gossip.PropagateUpdate(update)
-	if c.metrics != nil && c.metrics.ConsensusGossipMessages != nil {
-		c.metrics.ConsensusGossipMessages.Inc()
+	if entry := c.scorer.MarshalEntry(ip); entry != nil {
+		c.gossipEntry(*entry)
 	}
 }
 
@@ -168,15 +169,14 @@ func (c *ConsensusEngine) RecordAbuse(ip string, weight float64) (float64, bool)
 	if c == nil || ip == "" {
 		return 0, false
 	}
+	wasBlocked := c.scorer.IsBlocked(ip)
 	score, blocked := c.scorer.RecordAbuse(ip, weight)
-	if blocked && c.metrics != nil && c.metrics.ConsensusBlocks != nil {
+	if blocked && !wasBlocked && c.metrics != nil &&
+		c.metrics.ConsensusBlocks != nil {
 		c.metrics.ConsensusBlocks.Inc()
 	}
-	update := c.gossip.CreateUpdate(ip, score, blocked,
-		c.peerID, time.Now(), c.peerID)
-	c.gossip.PropagateUpdate(update)
-	if c.metrics != nil && c.metrics.ConsensusGossipMessages != nil {
-		c.metrics.ConsensusGossipMessages.Inc()
+	if entry := c.scorer.MarshalEntry(ip); entry != nil {
+		c.gossipEntry(*entry)
 	}
 	return score, blocked
 }
@@ -254,6 +254,13 @@ func (c *ConsensusEngine) HandleGossipMessage(data []byte) error {
 		len(batch.Updates) > 0 {
 		if len(batch.Updates) > 1000 {
 			return errors.New("gossip batch too large")
+		}
+		// Validate every signature before applying any, so
+		// a bad update cannot leave a half applied batch.
+		for _, update := range batch.Updates {
+			if err := c.scorer.verifySignature(update); err != nil {
+				return err
+			}
 		}
 		for _, update := range batch.Updates {
 			if err := c.scorer.UpdateFromGossip(update); err != nil {

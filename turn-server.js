@@ -743,6 +743,7 @@ function createTurnServer(opts) {
     }
     switch (msg.method) {
       case M.BINDING:
+        if (shieldBlocked(client.ip)) break;
         sendToClient(client, buildMessage(msg.method, C.SUCCESS, msg.txn,
           [addrAttr(A.XOR_MAPPED, client.ip, client.port)], null));
         break;

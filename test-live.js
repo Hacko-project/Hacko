@@ -97,7 +97,8 @@ async function main() {
   const env = Object.assign({}, process.env, {
     PORT: String(port), HOST: '127.0.0.1',
     DATA_FILE: path.join(dir, 'data.db'), HACKO_DATA_DIR: dir,
-    PUBLIC_DIR: path.join(__dirname, 'public')
+    PUBLIC_DIR: path.join(__dirname, 'public'),
+    HACKO_SSE_PER_USER: '250'
   });
   const server = spawn(useNode ? 'node' : './hacko-server',
     useNode ? ['server.js'] : [], { env, stdio: ['ignore', 'pipe', 'pipe'] });

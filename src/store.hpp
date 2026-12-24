@@ -1302,6 +1302,258 @@ static bool saveDbLocked() {
   return true;
 }
 
+// Fast path for new messages: insert only messages from fromIndex on
+// plus the reader read row, one transaction. Caller holds db mutex.
+// Falls back to full save on any failure. Other in memory changes
+// made alongside (bot replies are messages, so covered) still land
+// on the next full save.
+static bool saveNewMessagesLocked(size_t fromIndex,
+                                  const std::string& readerId,
+                                  const std::string& room,
+                                  long long readTs) {
+  if (!dbOpen()) return false;
+  if (fromIndex > g_db.messages.size()) return saveDbLocked();
+  if (!sqlExec(g_useMysql ? "START TRANSACTION" : "BEGIN IMMEDIATE"))
+    return saveDbLocked();
+  bool ok = true;
+  auto run = [&](const char* sql, auto bindFn) {
+    if (!ok) return;
+    Stmt st(sql);
+    if (!st.ok()) { ok = false; return; }
+    bindFn(st);
+    if (!st.stepDone()) ok = false;
+  };
+  for (size_t i = fromIndex; i < g_db.messages.size(); i++) {
+    const Message& m = g_db.messages[i];
+    run("INSERT INTO messages VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,"
+        "?10,?11,?12,?13,?14)",
+        [&](Stmt& st) {
+          st.bind(1, m.id); st.bind(2, m.room);
+          st.bind(3, m.authorId);
+          st.bind(4, encryptField(m.deleted ? "" : m.text));
+          st.bind(5, m.ts); st.bind(6, m.parentId);
+          st.bind(7, m.quoteId); st.bind(8, m.edited);
+          st.bind(9, m.deleted); st.bind(10, m.type);
+          st.bind(11, m.pinned);
+          st.bind(12, m.hasForward ? m.forwardedRoom : "");
+          st.bind(13, encryptField(
+              m.hasForward ? m.forwardedAuthor : ""));
+          st.bind(14, encryptField(m.webhookName));
+        });
+    for (auto& kv : m.reactions)
+      for (auto& uid : kv.second)
+        run("INSERT OR IGNORE INTO reactions VALUES(?1,?2,?3)",
+            [&](Stmt& st) {
+              st.bind(1, m.id); st.bind(2, kv.first);
+              st.bind(3, uid);
+            });
+    for (size_t j = 0; j < m.attachments.size(); j++) {
+      const auto& a = m.attachments[j];
+      run("INSERT INTO message_attachments VALUES(?1,?2,?3,?4,?5,"
+          "?6,?7,?8)",
+          [&](Stmt& st) {
+            st.bind(1, m.id);
+            st.bind(2, static_cast<long long>(j));
+            st.bind(3, a.id); st.bind(4, a.name);
+            st.bind(5, a.type); st.bind(6, a.url);
+            st.bind(7, a.size); st.bind(8, a.image);
+          });
+    }
+    if (m.pinned)
+      run("INSERT OR IGNORE INTO pins VALUES(?1)",
+          [&](Stmt& st) { st.bind(1, m.id); });
+    for (auto& uid : m.seenBy)
+      run("INSERT OR IGNORE INTO message_seen VALUES(?1,?2)",
+          [&](Stmt& st) { st.bind(1, m.id); st.bind(2, uid); });
+    if (m.type == "poll") {
+      run("INSERT INTO polls VALUES(?1,?2,?3,?4,?5)",
+          [&](Stmt& st) {
+            st.bind(1, m.id);
+            st.bind(2, encryptField(m.pollQuestion));
+            st.bind(3, m.pollAnonymous);
+            st.bind(4, m.pollMultiple);
+            st.bind(5, m.pollClosed);
+          });
+      for (size_t j = 0; j < m.pollOptions.size(); j++)
+        run("INSERT INTO poll_options VALUES(?1,?2,?3)",
+            [&](Stmt& st) {
+              st.bind(1, m.id);
+              st.bind(2, static_cast<long long>(j));
+              st.bind(3, m.pollOptions[j].text);
+            });
+    }
+  }
+  if (!readerId.empty()) {
+    run("DELETE FROM reads WHERE user_id=?1 AND room=?2",
+        [&](Stmt& st) { st.bind(1, readerId); st.bind(2, room); });
+    run("INSERT INTO reads VALUES(?1,?2,?3)",
+        [&](Stmt& st) {
+          st.bind(1, readerId); st.bind(2, room);
+          st.bind(3, readTs);
+        });
+  }
+  if (!ok) {
+    sqlExec("ROLLBACK");
+    return saveDbLocked();
+  }
+  if (!sqlExec("COMMIT")) {
+    sqlExec("ROLLBACK");
+    return saveDbLocked();
+  }
+  return true;
+}
+
+// Fast signup save: insert the new user, their sessions, the
+// orgs extra, their own extras and workspace invite rows, then
+// any welcome message. One transaction, fallback to full save.
+// Caller holds db mutex.
+static bool saveSignupLocked(const std::string& userId,
+                             size_t messagesBefore) {
+  const User* found = nullptr;
+  for (auto& u : g_db.users) if (u.id == userId) found = &u;
+  if (!found || !dbOpen()) return saveDbLocked();
+  const User& u = *found;
+  if (!sqlExec(g_useMysql ? "START TRANSACTION" : "BEGIN IMMEDIATE"))
+    return saveDbLocked();
+  bool ok = true;
+  auto run = [&](const char* sql, auto bindFn) {
+    if (!ok) return;
+    Stmt st(sql);
+    if (!st.ok()) { ok = false; return; }
+    bindFn(st);
+    if (!st.stepDone()) ok = false;
+  };
+  std::string lower = u.username;
+  for (auto& c : lower) c = std::tolower((unsigned char)c);
+  run("INSERT INTO users VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,"
+      "?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,"
+      "?24,?25,?26)",
+      [&](Stmt& st) {
+        st.bind(1, u.id); st.bind(2, usernameIndex(lower));
+        st.bind(3, encryptField(u.username));
+        st.bind(4, encryptField(u.displayName));
+        st.bind(5, encryptField(u.email));
+        st.bind(6, encryptField(u.bio));
+        st.bind(7, encryptField(u.status));
+        st.bind(8, encryptField(u.pronouns));
+        st.bind(9, encryptField(jsonStringify(strListJson(u.links))));
+        st.bind(10, u.saltHex); st.bind(11, u.hashHex);
+        st.bind(12, u.iterations); st.bind(13, u.bot);
+        st.bind(14, u.admin); st.bind(15, u.role);
+        st.bind(16, u.presence); st.bind(17, u.banned);
+        st.bind(18, u.timeoutUntil); st.bind(19, u.totpSecretEnc);
+        st.bind(20, u.totpEnabled); st.bind(21, u.timezone);
+        st.bind(22, u.dnd); st.bind(23, u.statusEmoji);
+        st.bind(24, u.avatarColor); st.bind(25, u.created);
+        st.bind(26, u.lastSeen);
+      });
+  for (auto& kv : g_db.sessions) {
+    if (kv.second.userId != userId) continue;
+    run("INSERT OR IGNORE INTO sessions VALUES(?1,?2,?3,?4)",
+        [&](Stmt& st) {
+          st.bind(1, kv.first); st.bind(2, kv.second.userId);
+          st.bind(3, kv.second.csrfHash);
+          st.bind(4, kv.second.expires);
+        });
+  }
+  for (auto& e : g_db.extras) {
+    bool mine = e.ownerId == userId ||
+        (e.kind == "__kv" && (e.id == "orgs" ||
+                              e.id == "channel_orgs"));
+    if (!mine) continue;
+    run("DELETE FROM extras WHERE id=?1 AND kind=?2",
+        [&](Stmt& st) { st.bind(1, e.id); st.bind(2, e.kind); });
+    run("INSERT INTO extras VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        [&](Stmt& st) {
+          st.bind(1, e.id); st.bind(2, e.kind);
+          st.bind(3, e.ownerId); st.bind(4, e.room);
+          st.bind(5, e.targetId);
+          st.bind(6, encryptField(e.dataJson));
+          st.bind(7, e.created); st.bind(8, e.updated);
+        });
+  }
+  for (auto& i : g_db.invites) {
+    if (!i.channelId.empty()) continue;
+    Json data = Json::object();
+    data.set("code", Json::string(i.code));
+    data.set("orgId", Json::string(i.orgId));
+    data.set("maxUses", Json::number(static_cast<double>(i.maxUses)));
+    data.set("uses", Json::number(static_cast<double>(i.uses)));
+    data.set("expiresAt",
+             Json::number(static_cast<double>(i.expiresAt)));
+    std::string dataJson = jsonStringify(data);
+    run("DELETE FROM extras WHERE id=?1",
+        [&](Stmt& st) { st.bind(1, "wsinvite:" + i.code); });
+    run("INSERT INTO extras VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        [&](Stmt& st) {
+          st.bind(1, "wsinvite:" + i.code);
+          st.bind(2, "workspace_invite");
+          st.bind(3, i.createdBy); st.bind(4, "");
+          st.bind(5, ""); st.bind(6, encryptField(dataJson));
+          st.bind(7, i.created); st.bind(8, i.created);
+        });
+  }
+  if (!ok) {
+    sqlExec("ROLLBACK");
+    return saveDbLocked();
+  }
+  if (!sqlExec("COMMIT")) {
+    sqlExec("ROLLBACK");
+    return saveDbLocked();
+  }
+  if (messagesBefore < g_db.messages.size())
+    return saveNewMessagesLocked(messagesBefore, "", "", 0);
+  return true;
+}
+
+// Fast channel join/leave save: rewrite that channel row and
+// its member rows only, plus any welcome message.
+static bool saveChannelMembersLocked(const std::string& channelId,
+                                     size_t messagesBefore) {
+  const Channel* found = nullptr;
+  for (auto& c : g_db.channels) if (c.id == channelId) found = &c;
+  if (!found || !dbOpen()) return saveDbLocked();
+  const Channel& c = *found;
+  if (!sqlExec(g_useMysql ? "START TRANSACTION" : "BEGIN IMMEDIATE"))
+    return saveDbLocked();
+  bool ok = true;
+  auto run = [&](const char* sql, auto bindFn) {
+    if (!ok) return;
+    Stmt st(sql);
+    if (!st.ok()) { ok = false; return; }
+    bindFn(st);
+    if (!st.stepDone()) ok = false;
+  };
+  run("DELETE FROM channel_members WHERE channel_id=?1",
+      [&](Stmt& st) { st.bind(1, c.id); });
+  run("DELETE FROM channels WHERE id=?1",
+      [&](Stmt& st) { st.bind(1, c.id); });
+  run("INSERT INTO channels VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,"
+      "?10,?11,?12)",
+      [&](Stmt& st) {
+        st.bind(1, c.id); st.bind(2, c.name); st.bind(3, c.topic);
+        st.bind(4, c.description); st.bind(5, c.category);
+        st.bind(6, c.slowModeSec); st.bind(7, c.readOnly);
+        st.bind(8, c.createdBy); st.bind(9, c.created);
+        st.bind(10, c.isPrivate); st.bind(11, c.archived);
+        st.bind(12, c.membersSet);
+      });
+  for (auto& member : c.members)
+    run("INSERT OR IGNORE INTO channel_members VALUES(?1,?2)",
+        [&](Stmt& st) { st.bind(1, c.id); st.bind(2, member); });
+  if (!ok) {
+    sqlExec("ROLLBACK");
+    return saveDbLocked();
+  }
+  if (!sqlExec("COMMIT")) {
+    sqlExec("ROLLBACK");
+    return saveDbLocked();
+  }
+  if (messagesBefore < g_db.messages.size())
+    return saveNewMessagesLocked(messagesBefore, "", "", 0);
+  return true;
+}
+
 static std::string dbPathFor(const std::string& dataFile) {
   if (dataFile.size() > 5 &&
       dataFile.compare(dataFile.size() - 5, 5, ".json") == 0)
@@ -1949,13 +2201,34 @@ static bool loadDb() {
   }
   return true;
 }
+// User index, rebuilt when the user count changes. Linear
+// scans per lookup made org loading and state building
+// quadratic at a few hundred users. Caller holds db mutex.
+static std::map<std::string, size_t> g_userIndex;
+static size_t g_userIndexSize = static_cast<size_t>(-1);
+static size_t userIndexLocked(const std::string& id) {
+  if (g_userIndexSize != g_db.users.size()) {
+    g_userIndex.clear();
+    for (size_t i = 0; i < g_db.users.size(); i++)
+      g_userIndex[g_db.users[i].id] = i;
+    g_userIndexSize = g_db.users.size();
+  }
+  auto it = g_userIndex.find(id);
+  if (it == g_userIndex.end()) return static_cast<size_t>(-1);
+  if (it->second >= g_db.users.size() ||
+      g_db.users[it->second].id != id) {
+    g_userIndexSize = static_cast<size_t>(-1);
+    return userIndexLocked(id);
+  }
+  return it->second;
+}
 static const User* findUserLocked(const std::string& id) {
-  for (auto& u : g_db.users) if (u.id == id) return &u;
-  return nullptr;
+  size_t at = userIndexLocked(id);
+  return at == static_cast<size_t>(-1) ? nullptr : &g_db.users[at];
 }
 static User* findUserMutLocked(const std::string& id) {
-  for (auto& u : g_db.users) if (u.id == id) return &u;
-  return nullptr;
+  size_t at = userIndexLocked(id);
+  return at == static_cast<size_t>(-1) ? nullptr : &g_db.users[at];
 }
 // Username lookup goes through the HMAC index column in SQL, so the
 // plaintext username is never needed to find or de-duplicate an account.

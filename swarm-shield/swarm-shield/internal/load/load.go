@@ -126,15 +126,15 @@ func (m *Monitor) AllowRequest() bool {
 		return false
 	}
 
+	if int32(m.activeConnections) >= int32(m.maxActiveConnections) {
+		return false
+	}
+
 	if m.state == CircuitHalfOpen {
 		if m.halfOpenRequests >= m.halfOpenMaxRequests {
 			return false
 		}
 		m.halfOpenRequests++
-	}
-
-	if int32(m.activeConnections) >= int32(m.maxActiveConnections) {
-		return false
 	}
 
 	m.activeConnections++
@@ -156,7 +156,6 @@ func (m *Monitor) RecordSuccess() {
 		m.failureCount = 0
 	}
 
-	m.activeConnections = maxInt32(m.activeConnections-1, 0)
 	m.lastSuccess = time.Now()
 }
 
@@ -177,8 +176,6 @@ func (m *Monitor) RecordFailure() {
 			m.openedAt = time.Now()
 		}
 	}
-
-	m.activeConnections = maxInt32(m.activeConnections-1, 0)
 }
 
 func (m *Monitor) ReleaseConnection() {
@@ -270,6 +267,13 @@ func (m *Monitor) monitorLoop() {
 		select {
 		case <-ticker.C:
 			goroutines := runtime.NumGoroutine()
+			if goroutines < m.goroutineWarn {
+				m.mu.Lock()
+				if m.state == CircuitClosed && m.failureCount > 0 {
+					m.failureCount--
+				}
+				m.mu.Unlock()
+			}
 			if goroutines >= m.goroutineWarn && goroutines < m.goroutineLimit {
 				m.mu.Lock()
 				if m.state == CircuitClosed {

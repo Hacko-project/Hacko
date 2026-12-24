@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -148,17 +149,37 @@ func (c *ConsensusConfig) Normalize() {
 		c.AntiEntropyInterval = 30 * time.Second
 	}
 	if c.MaxReputations <= 0 {
-		c.MaxReputations = 1_000_000
+		c.MaxReputations = 100_000
 	}
 	if c.MaxPeers <= 0 {
 		c.MaxPeers = 1000
+	}
+	// Reject NaN, Inf and out of range values from env. A bad
+	// threshold must never block everyone or nobody forever.
+	if math.IsNaN(c.Threshold) || math.IsInf(c.Threshold, 0) ||
+		c.Threshold <= 0 || c.Threshold >= 1 {
+		c.Threshold = 0.75
+	}
+	if math.IsNaN(c.DecayRate) || math.IsInf(c.DecayRate, 0) ||
+		c.DecayRate <= 0 || c.DecayRate >= 1 {
+		c.DecayRate = 0.95
+	}
+	if math.IsNaN(c.MaxScore) || math.IsInf(c.MaxScore, 0) || c.MaxScore <= 0 {
+		c.MaxScore = 1.0
+	}
+	if math.IsNaN(c.MinScore) || math.IsInf(c.MinScore, 0) ||
+		c.MinScore < 0 || c.MinScore >= c.MaxScore {
+		c.MinScore = 0
+	}
+	if c.MaxReputations > 1000000 {
+		c.MaxReputations = 1000000
 	}
 }
 
 func Load() *Config {
 	return &Config{
 		Server: ServerConfig{
-			Host:              getEnv("HOST", "0.0.0.0"),
+			Host:              getEnv("HOST", "127.0.0.1"),
 			Port:              getEnv("PORT", "8080"),
 			ReadTimeout:       getDurationEnv("READ_TIMEOUT", 5*time.Second),
 			WriteTimeout:      getDurationEnv("WRITE_TIMEOUT", 10*time.Second),
@@ -236,7 +257,7 @@ func Load() *Config {
 			MinScore:            getFloat64Env("CONSENSUS_MIN_SCORE", 0.0),
 			PeerTimeout:         getDurationEnv("CONSENSUS_PEER_TIMEOUT", 30*time.Second),
 			AntiEntropyInterval: getDurationEnv("CONSENSUS_ANTI_ENTROPY_INTERVAL", 30*time.Second),
-			MaxReputations:      getIntEnv("CONSENSUS_MAX_REPUTATIONS", 1000000),
+			MaxReputations:      getIntEnv("CONSENSUS_MAX_REPUTATIONS", 100000),
 			MaxPeers:            getIntEnv("CONSENSUS_MAX_PEERS", 1000),
 		},
 	}

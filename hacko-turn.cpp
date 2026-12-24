@@ -1164,6 +1164,7 @@ static void handleMessage(const Client& client, const std::string& raw) {
   }
   switch (msg.method) {
     case M_BINDING: {
+      if (shieldBlocked(client)) break;
       std::string attrs;
       attrs += addrAttr(A_XOR_MAPPED, ntohl(client.addr.sin_addr.s_addr),
                         ntohs(client.addr.sin_port), true);

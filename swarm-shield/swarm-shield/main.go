@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -192,7 +193,9 @@ func loadAwareHandler(metricTracker *metrics.Metrics, monitor *load.Monitor, nex
 		rw := &statusResponseWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rw, r)
 
-		if r.URL.Path == "/api/data" && monitor != nil && rw.status >= 200 && rw.status < 300 {
+		if monitor != nil && rw.status >= 500 {
+			monitor.RecordFailure()
+		} else if monitor != nil && rw.status >= 200 && rw.status < 300 {
 			monitor.RecordSuccess()
 		}
 	})
@@ -204,10 +207,11 @@ func loadAwareHandler(metricTracker *metrics.Metrics, monitor *load.Monitor, nex
 // proof of work drop the score under the threshold and the
 // IP gets blocked and gossiped to peer servers.
 func recordAbuse(ip string) {
-	if consensusEngine == nil || ip == "" {
+	clean, ok := canonicalPublicIP(ip)
+	if consensusEngine == nil || !ok {
 		return
 	}
-	consensusEngine.RecordAbuse(ip, 1)
+	consensusEngine.RecordAbuse(clean, 1)
 }
 
 func consensusAwareHandler(engine *swarm.ConsensusEngine, next http.Handler) http.Handler {
@@ -272,7 +276,18 @@ func hackoAllowed(r *http.Request) bool {
 	}
 	if secret != "" {
 		got := r.Header.Get("X-Hacko-Shield-Secret")
-		return subtle.ConstantTimeCompare([]byte(got), []byte(secret)) == 1
+		// Hash both sides so compare time does not leak length.
+		gotHash := sha256.Sum256([]byte(got))
+		secretHash := sha256.Sum256([]byte(secret))
+		return subtle.ConstantTimeCompare(gotHash[:], secretHash[:]) == 1
+	}
+	// No secret: direct loopback only. Forwarded headers mean a
+	// proxy is in front, so every outside client would look
+	// local. Refuse those, a secret is required behind a proxy.
+	if r.Header.Get("X-Forwarded-For") != "" ||
+		r.Header.Get("X-Real-IP") != "" ||
+		r.Header.Get("Forwarded") != "" {
+		return false
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -280,6 +295,21 @@ func hackoAllowed(r *http.Request) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// canonicalPublicIP parses and normalises an address for
+// reputation keys. Loopback, unspecified and multicast are
+// refused so abuse reports cannot block this machine itself.
+func canonicalPublicIP(raw string) (string, bool) {
+	ip := net.ParseIP(raw)
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() ||
+		ip.IsMulticast() {
+		return "", false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String(), true
+	}
+	return ip.String(), true
 }
 
 func (s *APIServer) handleHackoAbuse(w http.ResponseWriter, r *http.Request) {
@@ -301,10 +331,20 @@ func (s *APIServer) handleHackoAbuse(w http.ResponseWriter, r *http.Request) {
 		Kind   string  `json:"kind"`
 		Weight float64 `json:"weight"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
-		net.ParseIP(req.IP) == nil {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, "bad ip")
 		return
+	}
+	cleanIP, ok := canonicalPublicIP(req.IP)
+	if !ok {
+		respondError(w, http.StatusBadRequest, "bad ip")
+		return
+	}
+	req.IP = cleanIP
+	// Weight is server decided. One report never blocks:
+	// caller weight is clamped to at most one step.
+	if req.Weight <= 0 || req.Weight > 1 {
+		req.Weight = 1
 	}
 	atomic.AddUint64(&hackoReports, 1)
 	if metricTracker != nil && metricTracker.RateLimitHits != nil {
@@ -344,8 +384,8 @@ func (s *APIServer) handleHackoCheck(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusForbidden, "not allowed")
 		return
 	}
-	ip := r.URL.Query().Get("ip")
-	if net.ParseIP(ip) == nil {
+	ip, ok := canonicalPublicIP(r.URL.Query().Get("ip"))
+	if !ok {
 		respondError(w, http.StatusBadRequest, "bad ip")
 		return
 	}
@@ -367,6 +407,16 @@ type statusResponseWriter struct {
 func (w *statusResponseWriter) WriteHeader(code int) {
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusResponseWriter) Write(b []byte) (int, error) {
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 func (s *APIServer) Start() error {
@@ -413,9 +463,17 @@ func extractClientIP(r *http.Request) string {
 	}
 
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		// Walk right to left skipping trusted hops. The
+		// leftmost value is caller controlled and spoofable.
 		ips := strings.Split(xff, ",")
-		ip := strings.TrimSpace(ips[0])
-		if net.ParseIP(ip) != nil {
+		for i := len(ips) - 1; i >= 0; i-- {
+			ip := strings.TrimSpace(ips[i])
+			if net.ParseIP(ip) == nil {
+				continue
+			}
+			if isTrustedProxy(ip) {
+				continue
+			}
 			return ip
 		}
 	}
@@ -526,6 +584,7 @@ func (s *APIServer) handleVerify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !validator.Verify(req.Token, req.Nonce, clientIP, req.Difficulty) {
+		recordAbuse(clientIP)
 		auditLogger.LogAuthFailure(clientIP, r.URL.Path, "invalid_pow")
 		respondError(w, http.StatusForbidden, "invalid PoW solution")
 		return
