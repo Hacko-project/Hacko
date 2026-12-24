@@ -281,7 +281,14 @@ function makeAudioContextClass(tab) {
         getByteTimeDomainData(d) { d.fill(128); } };
     }
     createGain() {
-      return { gain: { value: 1 }, connect() {}, disconnect() {} };
+      return { gain: { value: 1, setValueAtTime() {},
+        exponentialRampToValueAtTime() {} },
+        connect() {}, disconnect() {} };
+    }
+    createOscillator() {
+      tab.oscillators = (tab.oscillators || 0) + 1;
+      return { type: '', frequency: { value: 0 }, connect() {},
+        start() {}, stop() {} };
     }
     createScriptProcessor(size) {
       const node = { onaudioprocess: null, connect() {}, disconnect() {} };
@@ -436,6 +443,8 @@ function makeTab(me, users, routeSignal, opts) {
       revokeObjectURL: () => {} },
     Image: class {},
     AbortController,
+    localStorage: { _v: {}, getItem(k) { return this._v[k] || null; },
+      setItem(k, v) { this._v[k] = v; } },
     setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask
   };
   vm.createContext(sandbox);
@@ -553,7 +562,38 @@ async function main() {
             el.className && el.className.includes('call-relay-frame') &&
             !el.classList.contains('hidden')));
       }, 2000));
+    check('sounds: share-start on sharer and receiver',
+      A.H.callSoundLog().includes('share-start') &&
+      B.H.callSoundLog().includes('share-start'));
+    check('sounds: join heard', A.H.callSoundLog().includes('join') ||
+      B.H.callSoundLog().includes('join'));
+    check('sounds: oscillators actually made',
+      (A.oscillators || 0) > 0 && (B.oscillators || 0) > 0);
+    // Mute and unmute sounds, audio stops and restarts.
+    A.clickAction('Mute');
+    check('sounds: mute', A.H.callSoundLog().includes('mute'));
+    await sleep(400);
+    A.clickAction('Unmute');
+    check('sounds: unmute', A.H.callSoundLog().includes('unmute'));
+    // Audio continuity: played count keeps rising, no stall.
+    const playedBefore = B.played;
+    await sleep(600);
+    check('audio: playback keeps going (' + playedBefore + ' -> ' +
+      B.played + ')', B.played > playedBefore + 3);
     A.clickAction('Stop sharing');
+    check('screen: stop clears receiver tile', await waitFor(() => {
+      const grid = B.registry['call-grid'];
+      return grid && grid.children.every(tile =>
+        tile.children.every(el =>
+          !(el.className && el.className.includes('call-relay-frame')) ||
+          el.classList.contains('hidden')));
+    }, 2000));
+    check('sounds: share-stop', A.H.callSoundLog().includes('share-stop'));
+    // Sounds toggle exists and persists.
+    check('sounds: toggle button present', A.clickAction('Sounds on'));
+    check('sounds: toggle off works', A.H.callSoundsOn() === false);
+    A.clickAction('Sounds off');
+    check('sounds: toggle back on', A.H.callSoundsOn() === true);
     await sleep(100);
 
     // Minimise: call keeps running, overlay becomes mini bar,

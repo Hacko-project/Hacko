@@ -541,14 +541,21 @@ between different networks anywhere, through the tunnel media
 relay: the page opens a WebSocket on the same Hacko origin
 (`/api/call/relay`) in parallel with WebRTC as soon as the call
 rings or is accepted, so there is no waiting for an ICE timeout.
-First path that connects wins; a direct WebRTC connection stops
-the relay. Audio (16kHz PCM), video (JPEG frames, 8 a second, max
-480 wide) and screen share (JPEG frames, max 960 wide) travel
-browser to Hacko to browser, with a presence frame every second
-so Connected does not depend on mic frames. Status shows
-Connecting through Hacko, then Connected. The C++ backend fans
-frames out directly and drops video for slow receivers instead
-of blocking audio. It is authenticated, room checked, Swarm
+First path that connects wins for audio and camera. The relay
+socket stays open for the whole call, because screen share frames
+travel on it: stopping the relay when WebRTC connected left the
+receiver with nowhere for a later screen share to land. Audio
+(16kHz PCM in 50ms chunks, jitter buffered on playback), camera
+(JPEG frames, 4 a second, max 480 wide) and screen share (JPEG
+frames, 5 a second, max 1280 wide, quality steps down when frames
+run big) travel browser to Hacko to browser, with a presence
+frame every second so Connected does not depend on mic frames.
+Status shows Connecting through Hacko, then Connected. Both
+backends drop stale media for slow receivers instead of queueing
+it in front of audio, and one oversize frame drops that frame
+only, never the socket. Call sounds (mute, unmute, share, join,
+leave, ring) are made in the browser with WebAudio, no sound
+files, and can be turned off in the call bar. It is authenticated, room checked, Swarm
 Shield blocked addresses are refused, guests are denied, and
 per call, per user, frame size and byte rate caps apply. Frames
 are relayed in memory only, never recorded or stored. Screen
@@ -701,6 +708,61 @@ server or VPS with a public IP and open UDP ports. Set
 `TURN_PUBLIC_IP` and `HACKO_TURN_SECRET` to that outside server and
 call config will point at it instead.
 
+## Load test
+
+Settings, Admin, Load test. Admins only. It makes real test
+users through the real endpoints: each one signs up, logs in,
+joins general, types, sends messages, reacts, sends DMs, holds
+a live event stream, and a rotating set joins voice through the
+call relay talking with text to speech. Nothing is faked server
+side. Test users are named loadtest_ plus the run id, and Clean
+up test users deletes them and their messages.
+
+Build the tester once on the server:
+
+    g++ -O2 -std=c++17 -pthread -o tools/hacko-loadtest tools/hacko-loadtest.cpp
+
+Then set users, seconds and voice users in the admin panel and
+press Start load test. Counts update while it runs: signed up,
+logged in, messages, failures, voice frames sent and heard,
+errors, message p95 latency. Over 1000 users asks to confirm
+first. Stop ends it cleanly.
+
+By hand, same tester:
+
+    tools/hacko-loadtest --url http://127.0.0.1:3000 --users 100 --duration 60
+
+Options: --ramp signups per second, --msg-rate messages per
+user per minute, --voice concurrent voice users (rotated, voice
+for everyone at once is not how real calls work), --sse live
+streams held open, --status-file, --stop-file, --run-file saves
+usernames and passwords with mode 600, --cleanup with
+--admin-user deletes a run. Ctrl-C stops cleanly.
+
+Voice uses espeak-ng or espeak text to speech when the server
+has it. Without it, a synthetic speech-like voice is made from
+the text and the report says so plainly.
+
+Safety: only an admin can start, stop or clean up. The server
+makes a random token for each run, gives it to the tester
+through its environment, and forgets it when the run ends.
+Load test requests skip rate limits only when they come from
+the server machine itself and carry that token, so Swarm
+Shield does not block our own test and nobody else can use the
+exemption. The token is never shown in the page or logs. Every
+start, stop and cleanup is in the audit log.
+
+Ramp in steps and read the numbers: 100, then 1000, 5000, then
+30000. What a run needs grows with the count. Each test user is
+a real account, session and message rows in the database, each
+live stream is a held connection, and each voice user sends
+about 32 KB/s of audio that the relay fans out to their call
+group. Watch server CPU, RAM, database size and the p95
+latency in the report at each step. The GitHub Actions tunnel
+is for trying Hacko, not load testing: runs there are
+temporary and the tunnel is the bottleneck. Run big tests on
+the real server, against localhost, like the admin button does.
+
 ## Docker
 
 Make a `.env` next to `docker-compose.yml` first. Compose reads
@@ -788,6 +850,58 @@ lock itself out. Slack export import takes the parsed export from the
 browser import tool. Workspace export is JSON or a zip.
 
 ## Updates
+
+### Auto update, no server reset
+
+When main updates, the server updates itself. A timer checks
+every 5 minutes. If there is a new commit it pulls fast forward
+only, rebuilds the C++ server, TURN and Swarm Shield, restarts
+Hacko, and checks it answers on localhost. If the build or the
+check fails it goes back to the previous commit and binaries and
+restarts again. Data, `hacko.env`, keys and uploads are untracked
+files and are never touched. If tracked files on the server have
+local changes it stops and logs why instead of overwriting.
+
+This needs `/opt/hacko` to be the git checkout itself, with
+`data/` and `hacko.env` inside it. If your install copied
+binaries into `/opt/hacko` from a clone elsewhere, move `data/`
+and `hacko.env` aside, clone into `/opt/hacko`, then move them
+back before installing the timer.
+
+Install in 3 steps:
+
+```
+sudo cp /opt/hacko/hacko-auto-update.service /opt/hacko/hacko-auto-update.timer /etc/systemd/system/
+echo 'hacko ALL=(root) NOPASSWD: /usr/bin/systemctl restart hacko, /usr/bin/systemctl restart swarm-shield, /usr/bin/systemctl restart hacko-turn' | sudo tee /etc/sudoers.d/hacko-auto-update
+sudo systemctl daemon-reload && sudo systemctl enable --now hacko-auto-update.timer
+```
+
+That is it. Check it with
+`systemctl list-timers hacko-auto-update.timer` and read update
+logs with `journalctl -u hacko-auto-update -n 50 --no-pager`.
+Run one check by hand any time with
+`sudo -u hacko /opt/hacko/scripts/auto-update.sh`.
+If Hacko lives in a different folder, edit `WorkingDirectory`
+and `ExecStart` in the service file first. The sudoers line only
+lets the `hacko` user restart those three units, nothing else.
+If Go is not installed, Swarm Shield keeps its old binary and
+Hacko carries on, install Go to keep it current too.
+
+Windows PC (Node server): run
+`powershell -ExecutionPolicy Bypass -File scripts\auto-update-windows.ps1`
+for one check, or add `-Watch` to keep checking every 5 minutes
+in that window. It pulls main, restarts only the Node process
+running this Hacko, health checks localhost, and rolls back if
+the new version does not answer. No admin needed. `.env`,
+database and uploads are untouched.
+
+GitHub Actions tunnel runs are temporary. Auto update cannot
+keep a tunnel alive or carry a run past its time limit, and the
+tunnel address changes every run. On Actions a fresh run is
+still needed for a new version. Auto update is for a real
+server and the Windows PC, where Hacko stays up between updates.
+
+### By hand
 
 Back up first (see Backups), then rebuild and copy both binaries
 and the web files over:

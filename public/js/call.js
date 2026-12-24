@@ -883,6 +883,82 @@
     } catch (e) {}
     return ctx;
   }
+  // Call sounds, made with WebAudio, no sound files. Short beeps:
+  // up for on/join/share, down for off/leave/stop. Own actions and
+  // join/leave only, throttled so a group join is not a siren.
+  var callSoundsOn = true;
+  try {
+    if (typeof localStorage !== 'undefined' &&
+        localStorage.getItem('hacko-call-sounds') === 'off')
+      callSoundsOn = false;
+  } catch (e) {}
+  var lastSoundAt = {};
+  var soundLog = [];
+  function callSound(name) {
+    soundLog.push(name);
+    if (soundLog.length > 50) soundLog.shift();
+    if (!callSoundsOn) return false;
+    var nowMs = Date.now();
+    if (lastSoundAt[name] && nowMs - lastSoundAt[name] < 350) return false;
+    lastSoundAt[name] = nowMs;
+    var ctx = ensureAudioCtx();
+    if (!ctx || !ctx.createOscillator || !ctx.createGain) return false;
+    if (ctx.state === 'suspended' && ctx.resume)
+      ctx.resume().catch(function () {});
+    var notes = {
+      mute: [[660, 0], [440, 0.09]],
+      unmute: [[440, 0], [660, 0.09]],
+      'share-start': [[523, 0], [784, 0.1]],
+      'share-stop': [[784, 0], [523, 0.1]],
+      join: [[587, 0], [880, 0.1]],
+      leave: [[587, 0], [392, 0.1]],
+      ring: [[880, 0], [880, 0.25]],
+      camera: [[494, 0], [659, 0.09]]
+    }[name];
+    if (!notes) return false;
+    try {
+      var t0 = ctx.currentTime + 0.01;
+      notes.forEach(function (note) {
+        var osc = ctx.createOscillator();
+        var gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = note[0];
+        gain.gain.setValueAtTime(0.0001, t0 + note[1]);
+        gain.gain.exponentialRampToValueAtTime(0.12, t0 + note[1] + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + note[1] + 0.16);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t0 + note[1]);
+        osc.stop(t0 + note[1] + 0.18);
+      });
+      return true;
+    } catch (e) { return false; }
+  }
+  H.callSound = callSound;
+  H.callSoundsOn = function () { return callSoundsOn; };
+  H.setCallSounds = function (on) {
+    callSoundsOn = !!on;
+    try {
+      if (typeof localStorage !== 'undefined')
+        localStorage.setItem('hacko-call-sounds', on ? 'on' : 'off');
+    } catch (e) {}
+    if (call) renderActions();
+    return callSoundsOn;
+  };
+  H.callSoundLog = function () { return soundLog.slice(); };
+  var ringSoundTimer = null;
+  function startRingSound() {
+    stopRingSound();
+    callSound('ring');
+    ringSoundTimer = setInterval(function () {
+      if (!call || call.phase !== 'incoming') { stopRingSound(); return; }
+      callSound('ring');
+    }, 2000);
+  }
+  function stopRingSound() {
+    if (ringSoundTimer) clearInterval(ringSoundTimer);
+    ringSoundTimer = null;
+  }
   function analyserFor(stream) {
     if (!stream || !stream.getAudioTracks || !stream.getAudioTracks().length) {
       return null;
@@ -1071,6 +1147,12 @@
       'btn-secondary', toggleCamera));
     box.appendChild(actionButton('Call check', 'btn-secondary',
       function () { return showCallDiagnostics(); }));
+    box.appendChild(actionButton(
+      callSoundsOn ? 'Sounds on' : 'Sounds off', 'btn-secondary',
+      function () {
+        H.setCallSounds(!callSoundsOn);
+        if (callSoundsOn) callSound('unmute');
+      }));
     var md = nav().mediaDevices;
     if (md && md.getDisplayMedia) {
       box.appendChild(actionButton(call.sharing ? 'Stop sharing' : 'Share screen',
@@ -1271,9 +1353,12 @@
     return call && call.sharing ? call.screenTrack
       : (call ? call.cameraTrack : null);
   }
-  function setMuted(muted) {
+  function setMuted(muted, silent) {
     if (!call) return false;
+    var changed = call.muted !== !!muted;
     call.muted = !!muted;
+    if (changed && call.relay) call.relay.pcm = [];
+    if (changed && !silent) callSound(call.muted ? 'mute' : 'unmute');
     if (call.localStream && call.localStream.getAudioTracks) {
       call.localStream.getAudioTracks().forEach(function (t) {
         t.enabled = !call.muted;
@@ -1295,6 +1380,7 @@
   }
   async function toggleCamera() {
     if (!call) return;
+    callSound('camera');
     if (call.cameraOn) {
       call.cameraOn = false;
       if (call.cameraTrack) {
@@ -1393,7 +1479,12 @@
     if (!call.screenTrack) { toast('Could not share your screen.'); return; }
     call.sharing = true;
     call.screenTrack.onended = function () { stopScreenShare(true); };
+    callSound('share-start');
+    // Relay stays up for the whole call now (see onPeerState), so
+    // screen frames always have somewhere to land. Force a frame
+    // straight away instead of waiting for the next tick.
     startRelay(true);
+    if (call.relay) call.relay.lastFrameAt = 0;
     replaceVideoTrack(call.screenTrack);
     signalPeers('screen-start', {});
     refreshLocalTile();
@@ -1402,6 +1493,10 @@
   function stopScreenShare(notify) {
     if (!call || !call.sharing) return;
     call.sharing = false;
+    callSound('share-stop');
+    // Tell receivers over the relay too: the signal can lag behind
+    // the frames, and a stale screen tile looks broken.
+    relaySend(4, new Uint8Array([1]));
     if (call.screenTrack) {
       call.screenTrack.onended = null;
       try { call.screenTrack.stop(); } catch (e) {}
@@ -1555,7 +1650,14 @@
   function relaySend(kind, bytes) {
     var relay = call && call.relay;
     if (!relay || !relay.ws || relay.ws.readyState !== 1) return false;
-    if (relay.ws.bufferedAmount > 1048576 && kind !== 1) return false;
+    // Backpressure: a screen frame is big. Queueing audio behind
+    // megabytes of old frames is what made audio arrive in bursts
+    // and then gap. Drop stale media instead of queueing it:
+    // video/screen first, then audio, presence/control always go.
+    var buffered = relay.ws.bufferedAmount || 0;
+    if ((kind === 2 || kind === 3) && buffered > 262144) return false;
+    if (kind === 1 && buffered > 524288) return false;
+    if (bytes.length > 200000) return false;
     var out = new Uint8Array(bytes.length + 1);
     out[0] = kind;
     out.set(bytes, 1);
@@ -1595,33 +1697,63 @@
       var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       for (var i = 0; i < samples; i++)
         data[i] = view.getInt16(i * 2, true) / 32768;
+      if (!rec.relayGain && rec.relayCtx.createGain) {
+        rec.relayGain = rec.relayCtx.createGain();
+        rec.relayGain.gain.value = 0.9;
+        rec.relayGain.connect(rec.relayCtx.destination);
+        if (rec.relayDest) rec.relayGain.connect(rec.relayDest);
+      }
       var src = rec.relayCtx.createBufferSource();
       src.buffer = buffer;
-      src.connect(rec.relayCtx.destination);
-      if (rec.relayDest) src.connect(rec.relayDest);
+      src.connect(rec.relayGain || rec.relayCtx.destination);
       var now = rec.relayCtx.currentTime;
-      if (!rec.relayNextAt || rec.relayNextAt < now + 0.03)
-        rec.relayNextAt = now + 0.08;
-      if (rec.relayNextAt > now + 0.6) return; // too far ahead, drop
+      // Jitter buffer: keep about 120ms queued so tunnel jitter
+      // does not chop words. If we fall behind, restart the queue
+      // at 120ms. If we run more than 450ms ahead (a burst after
+      // a stall), drop this chunk and pull the queue back instead
+      // of leaving nextAt stranded in the future, which muted
+      // everything until the clock caught up.
+      if (!rec.relayNextAt || rec.relayNextAt < now + 0.02)
+        rec.relayNextAt = now + 0.12;
+      if (rec.relayNextAt > now + 0.45) {
+        rec.relayNextAt = now + 0.12;
+        return;
+      }
       src.start(rec.relayNextAt);
       rec.relayNextAt += samples / 16000;
+      rec.relayPlayed = (rec.relayPlayed || 0) + 1;
     } catch (e) {}
   }
   function relayShowFrame(rec, bytes, isScreen) {
     try {
+      if (!bytes || bytes.length < 4 || bytes[0] !== 0xff ||
+          bytes[1] !== 0xd8) return; // not a JPEG frame
+      ensurePeerTile(rec);
       var blob = new Blob([bytes], { type: 'image/jpeg' });
       var url = URL.createObjectURL(blob);
       rec.hasVideo = true;
       rec.screen = !!isScreen;
+      rec.lastFrameAt = Date.now();
       if (rec.tile && rec.tile.relayImg) {
         var img = rec.tile.relayImg;
         var oldUrl = rec.relayFrameUrl;
+        var seq = (rec.frameSeq = (rec.frameSeq || 0) + 1);
         rec.relayFrameUrl = url;
         rec.relayFrameShown = true;
         img.onload = function () {
-          if (oldUrl) URL.revokeObjectURL(oldUrl);
+          if (oldUrl && oldUrl !== rec.relayFrameUrl)
+            URL.revokeObjectURL(oldUrl);
         };
-        img.onerror = function () { URL.revokeObjectURL(url); };
+        img.onerror = function () {
+          // A frame that will not decode must not leave a black
+          // tile pretending to be a screen. Fall back to the
+          // initial until the next good frame lands.
+          if (rec.frameSeq === seq) {
+            rec.relayFrameShown = false;
+            refreshPeerTile(rec);
+          }
+          URL.revokeObjectURL(url);
+        };
         img.src = url;
       } else {
         URL.revokeObjectURL(url);
@@ -1631,6 +1763,7 @@
   }
   function relayClearFrame(rec) {
     rec.relayFrameShown = false;
+    rec.frameSeq = (rec.frameSeq || 0) + 1;
     if (rec.relayFrameUrl) {
       try { URL.revokeObjectURL(rec.relayFrameUrl); } catch (e) {}
       rec.relayFrameUrl = null;
@@ -1641,6 +1774,10 @@
   function relayMarkConnected(rec) {
     if (!call || call.peers.get(rec.id) !== rec) return;
     if (call.relay) call.relay.peerSeen = true;
+    if (!rec.joinSoundDone && call.phase !== 'incoming') {
+      rec.joinSoundDone = true;
+      callSound('join');
+    }
     if (rec.directConnected) return;
     rec.relayConnected = true;
     rec.state = 'connected';
@@ -1666,6 +1803,17 @@
     if (call.relay) call.relay.peerSeen = true;
     if (kind === 0) { relayMarkConnected(rec); return; }
     var payload = bytes.slice(2 + idLen);
+    if (kind === 4) {
+      // Control: 1 = screen stopped. Clear at once.
+      if (payload[0] === 1) {
+        rec.screen = false;
+        relayClearFrame(rec);
+        rec.hasVideo = false;
+        refreshPeerTile(rec);
+      }
+      relayMarkConnected(rec);
+      return;
+    }
     var stream = relayPeerStream(rec);
     if (stream && !rec.directConnected) rec.remoteStream = stream;
     if (kind === 1) {
@@ -1675,8 +1823,24 @@
     }
     relayMarkConnected(rec);
   }
+  function relayAnyPeerNeedsRelay() {
+    // Audio/camera relay frames only when someone cannot hear us
+    // direct. Screen frames always go on the relay: the receiver
+    // may have no direct video track at all (audio-only call, then
+    // share), and that is exactly where screen share showed
+    // nothing. Presence keeps the socket warm either way.
+    if (!call || call.peers.size === 0) return true;
+    var need = false;
+    call.peers.forEach(function (rec) {
+      if (!rec.directConnected) need = true;
+    });
+    return need;
+  }
   function relayStartCapture(relay) {
-    // Audio: mic to 16kHz PCM in 100ms chunks.
+    // Audio: mic to 16kHz PCM in 50ms chunks. Resample by averaging
+    // the samples in each output step (plain decimation aliased and
+    // sounded rough at 44.1kHz). Backlog is capped: stale audio is
+    // dropped, never queued behind a stall.
     try {
       if (!relay.audioNode && call.localStream && hasLocalAudio()) {
         relay.audioCtx = ensureAudioCtx();
@@ -1686,19 +1850,31 @@
         relay.audioNode = relay.audioCtx.createScriptProcessor(4096, 1, 1);
         relay.pcm = [];
         relay.audioNode.onaudioprocess = function (e) {
-          if (!call || call.relay !== relay || call.muted || call.noMedia) return;
+          if (!call || call.relay !== relay) return;
+          if (call.muted || call.noMedia || !relayAnyPeerNeedsRelay()) {
+            relay.pcm = [];
+            return;
+          }
           if (!relay.peerSeen && call.phase !== 'active') return;
           var input = e.inputBuffer.getChannelData(0);
           var ratio = relay.audioCtx.sampleRate / 16000;
-          for (var i = 0; i < input.length; i += ratio) {
-            var v = Math.max(-1, Math.min(1, input[Math.floor(i)]));
+          var outLen = Math.floor(input.length / ratio);
+          for (var i = 0; i < outLen; i++) {
+            var from = Math.floor(i * ratio);
+            var to = Math.min(input.length,
+              Math.max(from + 1, Math.floor((i + 1) * ratio)));
+            var sum = 0;
+            for (var k = from; k < to; k++) sum += input[k];
+            var v = Math.max(-1, Math.min(1, sum / (to - from)));
             relay.pcm.push(v < 0 ? v * 32768 : v * 32767);
           }
-          while (relay.pcm.length >= 1600) {
-            var chunk = relay.pcm.splice(0, 1600);
-            var buf = new ArrayBuffer(3200);
+          if (relay.pcm.length > 4800)
+            relay.pcm.splice(0, relay.pcm.length - 4800);
+          while (relay.pcm.length >= 800) {
+            var chunk = relay.pcm.splice(0, 800);
+            var buf = new ArrayBuffer(1600);
             var view = new DataView(buf);
-            for (var j = 0; j < 1600; j++) view.setInt16(j * 2, chunk[j], true);
+            for (var j = 0; j < 800; j++) view.setInt16(j * 2, chunk[j], true);
             relaySend(1, new Uint8Array(buf));
           }
         };
@@ -1714,27 +1890,94 @@
         }
       }
     } catch (e) { recordError(e, 'relay audio capture'); }
-    // Video and screen: JPEG frames, 8 a second, max 480 wide.
+    // Video and screen: JPEG frames. Screen 5 a second, camera 4.
+    // One encode at a time, size capped well under the server frame
+    // limit, quality and scale step down when frames run big and
+    // back up when they run small. Sending 960px quality 0.72 at
+    // 8fps produced frames over the server limit, which closed the
+    // relay socket: screen share died and audio went with it.
     if (relay.videoTimer) return;
+    if (!relay.capCanvas) relay.capCanvas = document.createElement('canvas');
+    relay.quality = 0.6;
+    relay.scaleStep = 1;
+    relay.encoding = false;
+    relay.lastFrameAt = 0;
+    var sendFrame = function (kind) {
+      relay.encoding = true;
+      relay.capCanvas.toBlob(function (blob) {
+        relay.encoding = false;
+        if (!blob || !call || call.relay !== relay) return;
+        if (blob.size > 160000) {
+          // Too big to send. Step down and let the next tick retry
+          // smaller instead of killing the socket.
+          relay.quality = Math.max(0.35, relay.quality - 0.12);
+          if (relay.quality <= 0.36)
+            relay.scaleStep = Math.max(0.5, relay.scaleStep - 0.15);
+          return;
+        }
+        if (blob.size < 60000 && relay.quality < 0.68)
+          relay.quality = Math.min(0.68, relay.quality + 0.03);
+        relay.lastFrameAt = Date.now();
+        blob.arrayBuffer().then(function (buf) {
+          if (call && call.relay === relay)
+            relaySend(kind, new Uint8Array(buf));
+        }).catch(function () {});
+      }, 'image/jpeg', relay.quality);
+    };
+    var drawAndSend = function (source, vw, vh, kind) {
+      var maxW = (kind === 3 ? 1280 : 480) * relay.scaleStep;
+      var maxH = (kind === 3 ? 720 : 270) * relay.scaleStep;
+      var scale = Math.min(1, maxW / vw, maxH / vh);
+      relay.capCanvas.width = Math.max(2, Math.round(vw * scale));
+      relay.capCanvas.height = Math.max(2, Math.round(vh * scale));
+      relay.capCanvas.getContext('2d')
+        .drawImage(source, 0, 0, relay.capCanvas.width, relay.capCanvas.height);
+      sendFrame(kind);
+    };
     relay.videoTimer = setInterval(function () {
-      if (!call || call.relay !== relay) return;
+      if (!call || call.relay !== relay || relay.encoding) return;
       if (!relay.peerSeen && call.phase !== 'active') return;
+      var sharing = !!call.sharing;
+      if (!sharing && !relayAnyPeerNeedsRelay()) return;
+      var minGap = sharing ? 200 : 250;
+      if (Date.now() - relay.lastFrameAt < minGap) return;
       var track = outgoingVideoTrack();
       if (!track || track.readyState !== 'live' || track.enabled === false)
         return;
+      var kind = sharing ? 3 : 2;
       try {
+        // ImageCapture grabs the track frame directly. Drawing from
+        // a tiny hidden video element is the path that can stay
+        // black in Chrome, so it is only the fallback now.
+        if (typeof ImageCapture !== 'undefined' && track.kind === 'video') {
+          if (relay.capTrack !== track) {
+            relay.capTrack = track;
+            try { relay.imageCapture = new ImageCapture(track); }
+            catch (e) { relay.imageCapture = null; }
+          }
+          if (relay.imageCapture && relay.imageCapture.grabFrame) {
+            relay.encoding = true;
+            relay.imageCapture.grabFrame().then(function (bitmap) {
+              relay.encoding = false;
+              if (!call || call.relay !== relay || !bitmap) return;
+              drawAndSend(bitmap, bitmap.width, bitmap.height, kind);
+              if (bitmap.close) bitmap.close();
+            }).catch(function () {
+              relay.imageCapture = null;
+              relay.encoding = false;
+            });
+            return;
+          }
+        }
         if (!relay.capVideo) {
           relay.capVideo = document.createElement('video');
           relay.capVideo.muted = true;
           relay.capVideo.playsInline = true;
           relay.capVideo.autoplay = true;
-          // Attached (hidden) so Chrome actually decodes the screen
-          // track; a detached video element can stay black.
           relay.capVideo.style.cssText =
-            'position:fixed;width:2px;height:2px;opacity:0;' +
-            'pointer-events:none;left:0;bottom:0';
+            'position:fixed;width:160px;height:90px;opacity:0;' +
+            'pointer-events:none;left:0;bottom:0;z-index:-1';
           if (document.body) document.body.appendChild(relay.capVideo);
-          relay.capCanvas = document.createElement('canvas');
         }
         var MS = mediaStreamCtor();
         if (relay.capTrack !== track) {
@@ -1750,22 +1993,9 @@
         if (relay.capVideo.readyState < 2) return;
         var vw = relay.capVideo.videoWidth, vh = relay.capVideo.videoHeight;
         if (!vw || !vh) return;
-        var maxW = call.sharing ? 960 : 480;
-        var maxH = call.sharing ? 540 : 270;
-        var scale = Math.min(1, maxW / vw, maxH / vh);
-        relay.capCanvas.width = Math.max(2, Math.round(vw * scale));
-        relay.capCanvas.height = Math.max(2, Math.round(vh * scale));
-        relay.capCanvas.getContext('2d')
-          .drawImage(relay.capVideo, 0, 0, relay.capCanvas.width, relay.capCanvas.height);
-        var kind = call.sharing ? 3 : 2;
-        relay.capCanvas.toBlob(function (blob) {
-          if (!blob || !call || call.relay !== relay) return;
-          blob.arrayBuffer().then(function (buf) {
-            relaySend(kind, new Uint8Array(buf));
-          }).catch(function () {});
-        }, 'image/jpeg', call.sharing ? 0.72 : 0.55);
-      } catch (e) {}
-    }, 125);
+        drawAndSend(relay.capVideo, vw, vh, kind);
+      } catch (e) { relay.encoding = false; }
+    }, 100);
   }
   function stopRelay() {
     if (!call || !call.relay) return;
@@ -1778,6 +2008,8 @@
     try { if (relay.audioSrc) relay.audioSrc.disconnect(); } catch (e) {}
     // Shared AudioContext stays open for the next call; closing it
     // would need a fresh user gesture to ever run again.
+    relay.imageCapture = null;
+    relay.encoding = false;
     try {
       if (relay.capVideo) {
         relay.capVideo.srcObject = null;
@@ -1845,8 +2077,28 @@
           try {
             var msg = JSON.parse(e.data);
             var seenIds = [];
-            if (msg.type === 'peer-join' && msg.userId)
+            if (msg.type === 'peer-join' && msg.userId) {
               seenIds = [msg.userId];
+              // Late joiner while we share: tell them, and push a
+              // frame now instead of leaving a blank tile.
+              if (call.sharing) {
+                signal(msg.userId, 'screen-start', {}, { quiet: true });
+                relay.lastFrameAt = 0;
+              }
+            }
+            if (msg.type === 'peer-leave' && msg.userId) {
+              var gone = call.peers.get(msg.userId);
+              if (gone) {
+                // Their relay dropped: clear any screen frame they
+                // left behind and reset playback queue. The call
+                // itself stays up on signaling/direct.
+                gone.relayConnected = false;
+                gone.screen = false;
+                gone.relayNextAt = 0;
+                relayClearFrame(gone);
+                refreshPeerTile(gone);
+              }
+            }
             if (msg.type === 'hello' && msg.peers) seenIds = msg.peers;
             if (seenIds.length) {
               relay.peerSeen = true;
@@ -1865,11 +2117,7 @@
       ws.onclose = function () {
         if (!call || call.relay !== relay) return;
         clearInterval(relay.keepTimer);
-        var allDirect = call.peers.size > 0;
-        call.peers.forEach(function (rec) {
-          if (!rec.directConnected) allDirect = false;
-        });
-        if (allDirect) { stopRelay(); return; }
+        relay.peerSeen = false;
         // Tunnel hiccup must not kill the call. Keep reconnecting
         // with backoff while the call is up; presence frames mark
         // connected again when the socket returns.
@@ -2067,11 +2315,16 @@
       rec.established = true;
       rec.directConnected = true;
       rec.relayConnected = false;
-      var allDirect = true;
-      call.peers.forEach(function (r) {
-        if (!r.directConnected) allDirect = false;
-      });
-      if (allDirect) stopRelay();
+      // Relay socket stays up for the whole call. Stopping it here
+      // left the receiver with no relay when the other side later
+      // shared their screen: frames were sent to a room the
+      // receiver had left, and screen share showed nothing.
+      // Audio/camera frames are gated instead, presence is tiny.
+      if (!rec.joinSoundDone) {
+        rec.joinSoundDone = true;
+        callSound('join');
+      }
+      startRelay(true);
       rec.iceRestarts = 0;
       if (call.phase === 'outgoing') call.phase = 'active';
       refreshPeerTile(rec);
@@ -2142,6 +2395,8 @@
   }
   function dropPeer(rec, announce) {
     if (!call || call.peers.get(rec.id) !== rec) return;
+    callSound('leave');
+    relayClearFrame(rec);
     clearTimeout(rec.dropTimer);
     clearTimeout(rec.connectTimer);
     dropAnalyser(rec.analyser);
@@ -2249,6 +2504,7 @@
     return call;
   }
   function cleanup() {
+    stopRingSound();
     refreshEls();
     if (!call) {
       if (!diagOnly) overlay.classList.add('hidden');
@@ -2312,6 +2568,8 @@
   // Leave, cancel, or hang up, telling the right people the right kind.
   function leaveCall() {
     if (!call) return;
+    stopRingSound();
+    callSound('leave');
     try {
       if (call.mode === 'dm') {
         var peerId = call.callerId ||
@@ -2665,6 +2923,7 @@
         }).filter(Boolean)
       : [fromId, myId()];
     call.incoming = { fromId: fromId, offer: offerDesc || null, channelName: channelName };
+    startRingSound();
     setStatus((isGroup
       ? 'Incoming group call from ' + nameOf(fromId, payload.fromName)
       : 'Incoming ' + (payload.video ? 'video ' : '') + 'call') +
@@ -2681,6 +2940,8 @@
   }
   async function acceptIncoming() {
     unlockCallAudio();
+    stopRingSound();
+    callSound('join');
     if (!call || call.phase !== 'incoming') return false;
     var owner = call;
     var incoming = call.incoming || {};
@@ -2744,6 +3005,8 @@
   }
   function declineIncoming() {
     if (!call || call.phase !== 'incoming') return;
+    stopRingSound();
+    callSound('leave');
     var fromId = call.incoming && call.incoming.fromId;
     if (fromId) signal(fromId, 'decline', {}, { quiet: true });
     cleanup();
@@ -2972,13 +3235,21 @@
       return;
     }
     if (kind === 'screen-start' || kind === 'screen-stop') {
-      var screenPeer = call.peers.get(fromId);
+      var screenPeer = call.peers.get(fromId) || createPeer(fromId, false);
       if (screenPeer) {
         screenPeer.screen = kind === 'screen-start';
-        if (kind === 'screen-stop') {
+        if (kind === 'screen-start') {
+          // Screen frames travel on the relay. If our relay socket
+          // is down (direct WebRTC connected earlier), bring it back
+          // or the share has nowhere to land and shows nothing.
+          startRelay(true);
+          callSound('share-start');
+        } else {
           relayClearFrame(screenPeer);
           screenPeer.hasVideo = false;
+          callSound('share-stop');
         }
+        ensurePeerTile(screenPeer);
         refreshPeerTile(screenPeer);
       }
       return;
@@ -3038,7 +3309,7 @@
     }
     if (call !== owner) return false;
     startRelay();
-    if (opts.muted) setMuted(true);
+    if (opts.muted) setMuted(true, true);
     var others = arr(opts.participants).map(function (id) {
       return id && typeof id === 'object' ? (id.id || id.userId) : id;
     }).filter(function (id, i, list) {

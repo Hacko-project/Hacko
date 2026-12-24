@@ -1035,6 +1035,83 @@ static bool shieldBlockedIp(const std::string& ip) {
   std::lock_guard<std::mutex> lock(g_swarmMutex);
   return g_swarmBlocked.count(clean) > 0;
 }
+
+// Load test runs, same rules as Node: an admin starts one, the
+// server makes a random token for that run only and hands it to
+// the tester through its environment. Requests count as load
+// test only from this machine itself (socket address, never a
+// forwarded header) with the token. Stored hashed, never logged,
+// forgotten when the run ends.
+static std::mutex g_loadtestMutex;
+static std::string g_loadtestTokenHash;
+static long long g_loadtestExpires = 0;
+static pid_t g_loadtestPid = 0;
+static std::string g_loadtestRunId, g_loadtestStartedBy;
+static long long g_loadtestStartedAt = 0;
+static Json g_loadtestParams;
+static int g_listenPort = 3000;
+static bool loadtestOk(const std::string& socketIp,
+                       const std::string& given) {
+  std::string ip = socketIp;
+  if (ip.rfind("::ffff:", 0) == 0) ip = ip.substr(7);
+  if (ip != "127.0.0.1" && ip != "::1") return false;
+  if (given.size() != 64) return false;
+  for (char c : given) {
+    bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    if (!ok) return false;
+  }
+  std::lock_guard<std::mutex> lock(g_loadtestMutex);
+  if (g_loadtestTokenHash.empty() || nowMs() > g_loadtestExpires)
+    return false;
+  return constantTimeEqual(toHex(sha256(given)), g_loadtestTokenHash);
+}
+static std::string loadtestBin() {
+  std::vector<std::string> candidates;
+  if (const char* env = std::getenv("HACKO_LOADTEST_BIN"))
+    candidates.push_back(env);
+  candidates.push_back("tools/hacko-loadtest");
+  candidates.push_back("./hacko-loadtest");
+  for (const std::string& bin : candidates)
+    if (access(bin.c_str(), X_OK) == 0) return bin;
+  return "";
+}
+static Json loadtestStatusJson() {
+  Json root = Json::object();
+  bool running = false;
+  {
+    std::lock_guard<std::mutex> lock(g_loadtestMutex);
+    if (g_loadtestPid > 0) {
+      int status = 0;
+      pid_t done = waitpid(g_loadtestPid, &status, WNOHANG);
+      if (done == g_loadtestPid) {
+        g_loadtestPid = 0;
+        g_loadtestTokenHash.clear();
+        g_loadtestExpires = 0;
+      } else running = true;
+    }
+    root.set("running", Json::boolean(running));
+    root.set("runId", Json::string(g_loadtestRunId));
+    root.set("startedBy", Json::string(g_loadtestStartedBy));
+    root.set("startedAt", Json::number(
+        static_cast<double>(g_loadtestStartedAt)));
+    root.set("params", g_loadtestParams.type == Json::Obj
+        ? g_loadtestParams : Json());
+  }
+  std::ifstream in(".loadtest-status.json");
+  if (in) {
+    std::string text((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    Json status;
+    JsonParser parser(text);
+    if (parser.parse(status)) root.set("status", status);
+  }
+  root.set("binaryReady", Json::boolean(!loadtestBin().empty()));
+  root.set("buildCommand", Json::string(
+      "g++ -O2 -std=c++17 -pthread -o tools/hacko-loadtest "
+      "tools/hacko-loadtest.cpp"));
+  return root;
+}
+
 static void shieldReportIp(const std::string& ipIn,
                            const std::string& kindIn);
 static void shieldReportFromKey(const std::string& key) {
@@ -3361,6 +3438,9 @@ struct RelayClient {
   double tokens = 1600000;
   long long tokenAt = 0;
   int strikes = 0;
+  long long frames = 0;
+  long long dropped = 0;
+  bool loadtest = false;
 };
 static std::mutex g_relayMutex;
 static std::vector<std::shared_ptr<RelayClient>> g_relayClients;
@@ -3388,21 +3468,25 @@ static bool relaySend(const std::shared_ptr<RelayClient>& client,
   std::string frame = relayFrame(opcode, payload);
   std::lock_guard<std::mutex> lock(client->writeMutex);
   size_t off = 0;
-  long long deadline = nowMs() + 2000;
+  // A slow receiver must never stall the sender thread: that stall
+  // held up every later audio chunk from the same person. Media
+  // that cannot go now is dropped whole. Only a frame already
+  // partly written is finished, briefly, so the stream stays valid.
+  long long deadline = nowMs() + 250;
   while (off < frame.size()) {
     ssize_t n = send(client->fd, frame.data() + off,
         frame.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (n > 0) { off += static_cast<size_t>(n); continue; }
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
-        off == 0 && opcode == 2 && !payload.empty() &&
-        payload[0] != 1) {
-      return true;  // slow receiver: drop video/presence, keep audio
+        off == 0 && opcode == 2) {
+      client->dropped++;
+      return true;  // slow receiver: drop this media frame
     }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
         nowMs() < deadline) {
       pollfd pfd{}; pfd.fd = client->fd; pfd.events = POLLOUT;
-      poll(&pfd, 1, 50);
+      poll(&pfd, 1, 10);
       continue;
     }
     client->dead = true;
@@ -3459,6 +3543,7 @@ static void serveCallRelay(int fd, const Request& req,
   client->room = res.wsRoom;
   client->callId = res.wsCallId;
   client->ip = clientIp(req);
+  client->loadtest = loadtestOk(req.ip, req.header("x-hacko-loadtest"));
   client->tokenAt = nowMs();
   {
     std::lock_guard<std::mutex> lock(g_relayMutex);
@@ -3502,7 +3587,7 @@ static void serveCallRelay(int fd, const Request& req,
           len = (len << 8) | static_cast<unsigned char>(buf[off + i]);
         off += 8;
       }
-      if (len > 262144 || !masked) { client->dead = true; break; }
+      if (len > 2097152 || !masked) { client->dead = true; break; }
       if (buf.size() < off + 4 + len) { needMore = true; break; }
       std::string mask = buf.substr(off, 4); off += 4;
       std::string payload = buf.substr(off, static_cast<size_t>(len));
@@ -3517,7 +3602,7 @@ static void serveCallRelay(int fd, const Request& req,
       }
       if (opcode != 0) { fragOp = opcode; frag.clear(); }
       frag += payload;
-      if (frag.size() > 262144) { client->dead = true; break; }
+      if (frag.size() > 2097152) { client->dead = true; break; }
       if (!fin) continue;
       std::string full = frag;
       int op = fragOp;
@@ -3531,21 +3616,28 @@ static void serveCallRelay(int fd, const Request& req,
         continue;
       }
       if (full.empty()) continue;
+      // 0 presence, 1 audio, 2 video, 3 screen, 4 control
       unsigned char kind = static_cast<unsigned char>(full[0]);
-      if (kind > 3) continue;  // 0 presence, 1 audio, 2 video, 3 screen
+      if (kind > 4) continue;
+      if (kind == 4 && full.size() > 16) continue;
+      // One oversize frame drops that frame only. Closing here
+      // killed screen share outright and took audio with it.
+      if (full.size() > 262144) { client->dropped++; continue; }
       long long now = nowMs();
       client->tokens = std::min(1600000.0,
           client->tokens + (now - client->tokenAt) * 1200.0);
       client->tokenAt = now;
-      if (static_cast<double>(full.size()) > client->tokens) {
-        if (++client->strikes > 50) {
-          shieldReportIp(client->ip, "call-relay");
-          client->dead = true;
+      // Audio, presence and control never punished. Video/screen
+      // over budget drop the frame; sender steps quality down.
+      if (kind == 2 || kind == 3) {
+        if (static_cast<double>(full.size()) > client->tokens) {
+          client->dropped++;
+          continue;
         }
-        continue;
+        client->tokens -= static_cast<double>(full.size());
       }
-      client->tokens -= static_cast<double>(full.size());
-      if (shieldBlockedIp(client->ip)) { client->dead = true; break; }
+      client->frames++;
+      if (shieldBlockedIp(client->ip) && !client->loadtest) { client->dead = true; break; }
       std::string out;
       out.push_back(full[0]);
       out.push_back(static_cast<char>(client->userId.size()));
@@ -3573,6 +3665,9 @@ static void serveCallRelay(int fd, const Request& req,
     }
   }
   client->dead = true;
+  std::cout << "Call relay closed: " << client->frames
+            << " frames, " << client->dropped << " dropped.\n"
+            << std::flush;
   relayRemove(client);
 }
 
@@ -5126,8 +5221,9 @@ static bool signupInviteOkLocked(const std::string& code,
   return false;
 }
 static Response handleSignup(const Request& req) {
-  if (!rateAllow("signup-ip:" + clientIp(req), 10, 3600) ||
-      !rateAllow("auth-ip:" + clientIp(req), 30, 600)) {
+  if (!loadtestOk(req.ip, req.header("x-hacko-loadtest")) &&
+      (!rateAllow("signup-ip:" + clientIp(req), 10, 3600) ||
+       !rateAllow("auth-ip:" + clientIp(req), 30, 600))) {
     audit("signup_rate_limited", req.ip, "");
     return errorResponse(429, "Too many attempts. Try again later.");
   }
@@ -5219,7 +5315,8 @@ static Response handleSignup(const Request& req) {
   return res;
 }
 static Response handleLogin(const Request& req) {
-  if (!rateAllow("auth-ip:" + clientIp(req), 30, 600)) {
+  if (!loadtestOk(req.ip, req.header("x-hacko-loadtest")) &&
+      !rateAllow("auth-ip:" + clientIp(req), 30, 600)) {
     audit("login_rate_limited", req.ip, "");
     return errorResponse(429, "Too many attempts. Try again later.");
   }
@@ -16143,7 +16240,8 @@ static bool handleFeatures(const Request& req, const AuthContext& auth,
     };
     if (!cleanId(room) || !cleanId(callId))
       return featErr(out, 400, "Call relay room is not valid.");
-    if (!rateAllow("call-relay:" + user.id, 30, 60, clientIp(req)))
+    if (!loadtestOk(req.ip, req.header("x-hacko-loadtest")) &&
+        !rateAllow("call-relay:" + user.id, 30, 60, clientIp(req)))
       return featErr(out, 429, "Slow down a bit.");
     {
       std::lock_guard<std::mutex> lock(g_dbMutex);
@@ -17413,6 +17511,176 @@ static Response handleApi(const Request& req) {
   Json okJson = Json::object();
   okJson.set("ok", Json::boolean(true));
 
+
+  if (route.rfind("/api/admin/loadtest", 0) == 0) {
+    if (!isAdminOrAbove(user))
+      return errorResponse(403, "Admins only.");
+    if (route == "/api/admin/loadtest" && method == "GET")
+      return jsonResponse(200, loadtestStatusJson());
+    Json body;
+    if (method == "POST" && !parseJsonBody(req, body))
+      return errorResponse(400, "Invalid request.");
+    if (route == "/api/admin/loadtest/start" && method == "POST") {
+      long long users = body.getInt("users", 100);
+      long long duration = body.getInt("duration", 60);
+      long long voice = body.find("voice") ? body.getInt("voice") : 24;
+      long long ramp = body.getInt("ramp", 50);
+      double msgRate = 2;
+      if (const Json* v = body.find("msgRate"))
+        if (v->type == Json::Num) msgRate = v->num;
+      if (users < 1 || users > 30000)
+        return errorResponse(400, "Users must be 1 to 30000.");
+      if (duration < 5 || duration > 3600)
+        return errorResponse(400, "Duration must be 5 to 3600 seconds.");
+      if (voice < 0 || voice > 2000)
+        return errorResponse(400, "Voice users must be 0 to 2000.");
+      if (ramp < 1 || ramp > 5000)
+        return errorResponse(400, "Ramp must be 1 to 5000 per second.");
+      if (!(msgRate > 0 && msgRate <= 60))
+        return errorResponse(400, "Message rate must be up to 60.");
+      if (users > 1000 && !body.getBool("confirm"))
+        return errorResponse(400, "Confirm the big run first.");
+      std::string bin = loadtestBin();
+      if (bin.empty())
+        return errorResponse(400,
+          "Load tester is not built yet. Build it on the server: "
+          "g++ -O2 -std=c++17 -pthread -o tools/hacko-loadtest "
+          "tools/hacko-loadtest.cpp");
+      std::string runId = randomHex(3);
+      std::string token = randomHex(32);
+      {
+        std::lock_guard<std::mutex> lock(g_loadtestMutex);
+        if (g_loadtestPid > 0) {
+          int status = 0;
+          if (waitpid(g_loadtestPid, &status, WNOHANG) == 0)
+            return errorResponse(409, "A load test is already running.");
+          g_loadtestPid = 0;
+        }
+      }
+      unlink(".loadtest-stop");
+      unlink(".loadtest-status.json");
+      std::string url = "http://127.0.0.1:" +
+          std::to_string(g_listenPort);
+      std::string usersS = std::to_string(users);
+      std::string durationS = std::to_string(duration);
+      std::string rampS = std::to_string(ramp);
+      std::string voiceS = std::to_string(voice);
+      std::string msgRateS = std::to_string(msgRate);
+      pid_t pid = fork();
+      if (pid < 0) return errorResponse(500, "Could not start load test.");
+      if (pid == 0) {
+        setenv("HACKO_LOADTEST_TOKEN", token.c_str(), 1);
+        execl(bin.c_str(), bin.c_str(), "--url", url.c_str(),
+              "--users", usersS.c_str(), "--duration", durationS.c_str(),
+              "--ramp", rampS.c_str(), "--msg-rate", msgRateS.c_str(),
+              "--voice", voiceS.c_str(), "--run-id", runId.c_str(),
+              "--status-file", ".loadtest-status.json",
+              "--stop-file", ".loadtest-stop",
+              static_cast<char*>(nullptr));
+        _exit(127);
+      }
+      {
+        std::lock_guard<std::mutex> lock(g_loadtestMutex);
+        g_loadtestPid = pid;
+        g_loadtestTokenHash = toHex(sha256(token));
+        g_loadtestExpires = nowMs() +
+            (duration + users / ramp + 300) * 1000;
+        g_loadtestRunId = runId;
+        g_loadtestStartedBy = user.username;
+        g_loadtestStartedAt = nowMs();
+        Json params = Json::object();
+        params.set("users", Json::number(users));
+        params.set("duration", Json::number(duration));
+        params.set("voice", Json::number(voice));
+        params.set("ramp", Json::number(ramp));
+        params.set("msgRate", Json::number(msgRate));
+        g_loadtestParams = params;
+      }
+      audit("loadtest_started", req.ip, user.username);
+      return jsonResponse(200, loadtestStatusJson());
+    }
+    if (route == "/api/admin/loadtest/stop" && method == "POST") {
+      pid_t pid = 0;
+      {
+        std::lock_guard<std::mutex> lock(g_loadtestMutex);
+        pid = g_loadtestPid;
+      }
+      if (pid <= 0)
+        return errorResponse(409, "No load test is running.");
+      { std::ofstream out(".loadtest-stop"); out << "stop\n"; }
+      kill(pid, SIGTERM);
+      audit("loadtest_stopped", req.ip, user.username);
+      return jsonResponse(200, okJson);
+    }
+    if (route == "/api/admin/loadtest/cleanup" && method == "POST") {
+      std::string runId = trim(body.getStr("runId"));
+      for (char c : runId) {
+        bool ok = (c >= 'a' && c <= 'f') || (c >= '0' && c <= '9');
+        if (!ok || runId.size() > 16)
+          return errorResponse(400, "Run id is not valid.");
+      }
+      {
+        std::lock_guard<std::mutex> lock(g_loadtestMutex);
+        if (g_loadtestPid > 0 &&
+            (runId.empty() || runId == g_loadtestRunId)) {
+          int status = 0;
+          if (waitpid(g_loadtestPid, &status, WNOHANG) == 0)
+            return errorResponse(409,
+              "Stop the load test before cleaning up.");
+          g_loadtestPid = 0;
+          g_loadtestTokenHash.clear();
+        }
+      }
+      std::string prefix = runId.empty()
+          ? "loadtest_" : "loadtest_" + runId + "_";
+      long long goneUsers = 0, goneMessages = 0;
+      {
+        std::lock_guard<std::mutex> lock(g_dbMutex);
+        std::set<std::string> ids;
+        for (const User& u : g_db.users)
+          if (!u.bot && u.username.rfind(prefix, 0) == 0)
+            ids.insert(u.id);
+        goneUsers = static_cast<long long>(ids.size());
+        if (!ids.empty()) {
+          size_t before = g_db.messages.size();
+          g_db.messages.erase(std::remove_if(g_db.messages.begin(),
+              g_db.messages.end(),
+              [&](const Message& m) { return ids.count(m.authorId); }),
+              g_db.messages.end());
+          goneMessages = static_cast<long long>(
+              before - g_db.messages.size());
+          g_db.users.erase(std::remove_if(g_db.users.begin(),
+              g_db.users.end(),
+              [&](const User& u) { return ids.count(u.id); }),
+              g_db.users.end());
+          for (auto it = g_db.sessions.begin();
+               it != g_db.sessions.end();) {
+            if (ids.count(it->second.userId))
+              it = g_db.sessions.erase(it);
+            else ++it;
+          }
+          for (const std::string& id : ids) g_db.reads.erase(id);
+          for (Channel& channel : g_db.channels)
+            channel.members.erase(std::remove_if(
+                channel.members.begin(), channel.members.end(),
+                [&](const std::string& id) { return ids.count(id); }),
+                channel.members.end());
+          g_db.extras.erase(std::remove_if(g_db.extras.begin(),
+              g_db.extras.end(),
+              [&](const Extra& e) { return ids.count(e.ownerId); }),
+              g_db.extras.end());
+          saveDbLocked();
+        }
+      }
+      audit("loadtest_cleanup", req.ip, user.username);
+      Json root = Json::object();
+      root.set("ok", Json::boolean(true));
+      root.set("users", Json::number(goneUsers));
+      root.set("messages", Json::number(goneMessages));
+      return jsonResponse(200, root);
+    }
+    return errorResponse(404, "Not found.");
+  }
   {
     Response sqlRes;
     if (handleSqlViewer(user, route, method, query, sqlRes))
@@ -18128,7 +18396,8 @@ static Response handleApi(const Request& req) {
     return jsonResponse(200, root);
   }
   if (route == "/api/messages" && method == "POST") {
-    if (!rateAllow("msg:" + user.id, 120, 60))
+    if (!loadtestOk(req.ip, req.header("x-hacko-loadtest")) &&
+        !rateAllow("msg:" + user.id, 120, 60))
       return errorResponse(429, "Slow down a bit.");
     Json body;
     if (!parseJsonBody(req, body)) return errorResponse(400, "Invalid request.");
@@ -18366,7 +18635,8 @@ static Response handleApi(const Request& req) {
     return jsonResponse(201, root);
   }
   if (route == "/api/polls" && method == "POST") {
-    if (!rateAllow("msg:" + user.id, 120, 60))
+    if (!loadtestOk(req.ip, req.header("x-hacko-loadtest")) &&
+        !rateAllow("msg:" + user.id, 120, 60))
       return errorResponse(429, "Slow down a bit.");
     Json body;
     if (!parseJsonBody(req, body)) return errorResponse(400, "Invalid request.");
@@ -18485,7 +18755,8 @@ static Response handleApi(const Request& req) {
       if (!parseJsonBody(req, body)) return errorResponse(400, "Invalid request.");
     }
     if (sub == "forward" && method == "POST") {
-      if (!rateAllow("msg:" + user.id, 120, 60))
+      if (!loadtestOk(req.ip, req.header("x-hacko-loadtest")) &&
+        !rateAllow("msg:" + user.id, 120, 60))
         return errorResponse(429, "Slow down a bit.");
       std::string destRoom = body.getStr("room");
       Json decorated;
@@ -18850,7 +19121,8 @@ static Response handleApi(const Request& req) {
       std::lock_guard<std::mutex> lock(g_dbMutex);
       allowed = canPostRoomLocked(user, room);
     }
-    if (allowed && rateAllow("typing:" + user.id, 60, 60)) {
+    if (allowed && (loadtestOk(req.ip, req.header("x-hacko-loadtest")) ||
+        rateAllow("typing:" + user.id, 60, 60))) {
       Json data = Json::object();
       data.set("room", Json::string(room));
       data.set("userId", Json::string(user.id));
@@ -19296,7 +19568,8 @@ static void handleConnection(int fd, std::string ip) {
       (req.path.rfind("/api/", 0) == 0 ||
        req.path.rfind("/oauth/", 0) == 0 ||
        req.path.rfind("/scim/", 0) == 0) &&
-      shieldBlockedIp(clientIp(req))) {
+      shieldBlockedIp(clientIp(req)) &&
+      !loadtestOk(req.ip, req.header("x-hacko-loadtest"))) {
     Response blocked = errorResponse(
         429, "Too many attempts. Try again later.");
     blocked.headers.emplace_back("Retry-After", "60");
@@ -19305,7 +19578,8 @@ static void handleConnection(int fd, std::string ip) {
     g_connections--;
     return;
   }
-  if (!rateAllow("general-ip:" + clientIp(req), 900, 60)) {
+  if (!loadtestOk(req.ip, req.header("x-hacko-loadtest")) &&
+      !rateAllow("general-ip:" + clientIp(req), 900, 60)) {
     writeResponse(fd, req, errorResponse(429, "Too many requests."));
     close(fd);
     g_connections--;
@@ -19339,6 +19613,7 @@ int main(int argc, char** argv) {
   const char* portEnv = std::getenv("PORT");
   int port = portEnv ? std::atoi(portEnv) : 3000;
   if (argc > 1) port = std::atoi(argv[1]);
+  g_listenPort = port;
   if (port < 1 || port > 65535) {
     std::cerr << "Bad port.\n";
     return 1;

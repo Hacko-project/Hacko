@@ -628,6 +628,8 @@
       '<div class="panel-section"><div class="field-label">People</div>' +
       '<div id="admin-users"></div>' +
       '<div id="admin-reset-result"></div></div>' +
+      '<div class="panel-section"><div class="field-label">Load test</div>' +
+      '<div id="admin-loadtest"><p class="panel-note">Loading...</p></div></div>' +
       '<div class="panel-section"><div class="field-label">Word filter</div>' +
       '<div id="admin-wordfilter"></div></div>' +
       '<div class="panel-section"><div class="field-label">Custom commands</div>' +
@@ -765,6 +767,119 @@
         } catch (err) { H.toast(err.message); }
       };
     });
+
+
+    // Load test: real test users through real endpoints, started
+    // by an admin only. Counts update while it runs.
+    (function loadtestSection() {
+      var box = body.querySelector('#admin-loadtest');
+      if (!box) return;
+      var timer = null;
+      function draw(data) {
+        if (!document.body.contains(box)) {
+          if (timer) clearInterval(timer);
+          return;
+        }
+        var st = (data && data.status) || {};
+        var running = !!(data && data.running);
+        var lines = '';
+        if (data && !data.binaryReady) {
+          lines += '<p class="panel-note">Load tester is not built ' +
+            'yet. Build it on the server: ' + esc(data.buildCommand) +
+            '</p>';
+        }
+        if (running || st.phase) {
+          lines += '<p class="panel-note">' +
+            (running ? 'Running' : 'Last run') + ' ' +
+            esc(data.runId || st.runId || '') + ': signed up ' +
+            (st.signedUp || 0) + ' of ' + (st.users || 0) +
+            ', logged in ' + (st.loggedIn || 0) +
+            ', messages ' + (st.messages || 0) +
+            ' (' + (st.messageFail || 0) + ' failed)' +
+            ', DMs ' + (st.dms || 0) +
+            ', reactions ' + (st.reactions || 0) +
+            ', live streams ' + (st.sseOpen || 0) +
+            ', voice joins ' + (st.voiceJoins || 0) +
+            ', voice frames ' + (st.voiceFrames || 0) +
+            ' sent, ' + (st.voiceReceived || 0) + ' heard' +
+            ', errors ' + (st.errors || 0) +
+            ', message p95 ' + (st.msgP95Ms || 0) + ' ms.</p>';
+          if (st.voiceKind)
+            lines += '<p class="panel-note">Voice: ' +
+              esc(st.voiceKind) + '.</p>';
+        }
+        box.innerHTML = lines +
+          '<label>Users <input id="lt-users" type="number" min="1" ' +
+          'max="30000" value="100"></label>' +
+          '<label>Seconds <input id="lt-duration" type="number" ' +
+          'min="5" max="3600" value="60"></label>' +
+          '<label>Voice users at once <input id="lt-voice" ' +
+          'type="number" min="0" max="2000" value="24"></label>' +
+          '<p class="panel-note">Test users sign up, log in, join ' +
+          'general, type, message, react, DM and talk in voice. ' +
+          'They stay until you clean up. Ramp 100, then 1000, ' +
+          '5000, then 30000.</p>' +
+          '<div class="modal-actions" style="justify-content:flex-start">' +
+          '<button type="button" class="btn-primary" id="lt-start"' +
+          (running ? ' disabled' : '') + '>Start load test</button>' +
+          '<button type="button" class="btn-secondary" id="lt-stop"' +
+          (running ? '' : ' disabled') + '>Stop</button>' +
+          '<button type="button" class="btn-secondary" id="lt-clean">' +
+          'Clean up test users</button></div>';
+        box.querySelector('#lt-start').onclick = async function () {
+          var users = Number(box.querySelector('#lt-users').value);
+          var duration = Number(box.querySelector('#lt-duration').value);
+          var voice = Number(box.querySelector('#lt-voice').value);
+          var confirmBig = false;
+          if (users > 1000) {
+            confirmBig = window.confirm('Start a load test with ' +
+              users + ' real test users? They will sign up, message ' +
+              'and talk on this server.');
+            if (!confirmBig) return;
+          }
+          try {
+            var data2 = await H.api('/api/admin/loadtest/start', {
+              method: 'POST',
+              body: { users: users, duration: duration, voice: voice,
+                confirm: confirmBig }
+            });
+            H.toast('Load test started');
+            draw(data2);
+            poll();
+          } catch (err) { H.toast(err.message); }
+        };
+        box.querySelector('#lt-stop').onclick = async function () {
+          try {
+            await H.api('/api/admin/loadtest/stop',
+              { method: 'POST', body: {} });
+            H.toast('Stopping load test');
+            poll();
+          } catch (err) { H.toast(err.message); }
+        };
+        box.querySelector('#lt-clean').onclick = async function () {
+          if (!window.confirm('Delete all load test users and ' +
+              'their messages?')) return;
+          try {
+            var data3 = await H.api('/api/admin/loadtest/cleanup',
+              { method: 'POST', body: {} });
+            H.toast('Cleaned up ' + data3.users + ' test users');
+            poll();
+          } catch (err) { H.toast(err.message); }
+        };
+      }
+      function poll() {
+        H.api('/api/admin/loadtest').then(function (data) {
+          draw(data);
+          if (timer) clearInterval(timer);
+          if (data.running)
+            timer = setInterval(poll, 2000);
+        }).catch(function (err) {
+          box.innerHTML = '<p class="panel-note">' +
+            esc(err.message) + '</p>';
+        });
+      }
+      poll();
+    })();
 
     crudSection(body, 'admin-wordfilter', 'Word filter', '/api/admin/wordfilter',
       ['words', 'wordfilter', 'items'],

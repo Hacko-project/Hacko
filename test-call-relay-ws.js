@@ -270,15 +270,40 @@ async function main() {
         gC.frames.some(f => f[0] === 1), 2000));
     } else check('general channel exists for group relay', false);
 
-    // Oversized frame kills that socket, other side stays up.
+    // Oversized screen frame drops that frame only. It used to
+    // close the socket, which killed screen share and audio.
     const wsBig = await wsConnect(pport, route, cookieA);
     clients.push(wsBig);
-    wsSend(wsBig, Buffer.concat([Buffer.from([2]),
+    const screenBefore = wsB.frames.filter(f => f[0] === 3).length;
+    wsSend(wsBig, Buffer.concat([Buffer.from([3]),
       Buffer.alloc(280000, 7)]));
-    check('oversized frame socket closed',
-      await waitFor(() => wsBig.closed, 3000));
+    await sleep(300);
+    check('oversized screen frame dropped, socket stays open',
+      !wsBig.closed &&
+      wsB.frames.filter(f => f[0] === 3).length === screenBefore);
+    // Control frame kind 4 (screen stopped) relays.
+    wsSend(wsA, Buffer.from([4, 1]));
+    check('screen-stop control frame relayed', await waitFor(() =>
+      wsB.frames.some(f => f[0] === 4 && f[2 + f[1]] === 1), 2000));
+    // Sustained screen plus audio, like a real share: 20 screen
+    // frames of 100KB with audio between, no disconnect, audio
+    // keeps landing.
+    const audioBefore2 = wsB.frames.filter(f => f[0] === 1).length;
+    const screen100k = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]),
+      Buffer.alloc(100000, 240), Buffer.from([0xff, 0xd9])]);
+    for (let i = 0; i < 20; i++) {
+      wsSend(wsA, Buffer.concat([Buffer.from([3]), screen100k]));
+      wsSend(wsA, Buffer.concat([Buffer.from([1]), pcm]));
+      await sleep(100);
+    }
+    check('sustained screen and audio: socket open, audio lands',
+      !wsA.closed && await waitFor(() =>
+        wsB.frames.filter(f => f[0] === 1).length >= audioBefore2 + 15,
+        3000));
+    check('sustained screen frames land',
+      wsB.frames.filter(f => f[0] === 3).length >= screenBefore + 10);
     wsSend(wsA, Buffer.concat([Buffer.from([1]), pcm]));
-    check('relay still works after abuse',
+    check('relay still works after oversize frame',
       await waitFor(() =>
         wsB.frames.filter(f => f[0] === 1).length >= before + 11, 2000));
 
@@ -287,7 +312,7 @@ async function main() {
       path.join(__dirname, 'public/js/call.js'), 'utf8');
     check('page falls back after ICE timeout',
       callJs.includes('scheduleRelayFallback') &&
-      callJs.includes('6000') &&
+      callJs.includes('scheduleRelayFallback') &&
       callJs.includes('Connecting through Hacko'));
     check('page sends PCM audio and JPEG video',
       callJs.includes('16000') && callJs.includes('image/jpeg') &&

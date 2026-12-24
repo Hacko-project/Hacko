@@ -12,7 +12,12 @@ hacko-server: hacko-server.cpp src/crypto.hpp src/json.hpp src/store.hpp src/sql
 hacko-turn: hacko-turn.cpp
 	$(CXX) $(CXXFLAGS) -o hacko-turn hacko-turn.cpp -lcrypto
 
-.PHONY: all test test-node test-real test-turn clean
+tools/hacko-loadtest: tools/hacko-loadtest.cpp
+	$(CXX) $(CXXFLAGS) -o tools/hacko-loadtest tools/hacko-loadtest.cpp
+
+loadtest: tools/hacko-loadtest
+
+.PHONY: all test test-node test-real test-turn loadtest clean
 test: hacko-server
 	node test-cpp.js
 
@@ -26,4 +31,4 @@ test-turn: hacko-server hacko-turn
 	node test-turn.js
 
 clean:
-	rm -f hacko-server hacko-turn
+	rm -f hacko-server hacko-turn tools/hacko-loadtest

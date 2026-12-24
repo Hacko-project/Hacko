@@ -22,3 +22,13 @@ swarm-shield/swarm-shield/swarm-shield-bin.exe
 swarm-shield/secrets/
 swarm-shield/swarm-shield/secrets/
 swarm-shield.log
+
+# Auto update state
+.auto-update/
+.auto-update.lock
+.hacko-node.pid
+
+# Load test
+tools/hacko-loadtest
+.loadtest-status.json
+.loadtest-stop

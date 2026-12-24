@@ -1170,6 +1170,13 @@ function shieldLimit(limit) {
 // Token bucket: burst up to the limit, refill steady over the
 // window, idle buckets expire so the map cannot grow forever.
 function rateAllow(key, limit, windowSec, ip) {
+  // Load test run started by an admin: requests from this machine
+  // with the per run token skip rate limits, so Swarm Shield does
+  // not block our own test. Everyone else is limited as normal.
+  if (ip && typeof ip === 'object') {
+    if (loadtestOk(ip)) return true;
+    ip = clientIp(ip);
+  }
   const now = Date.now();
   const effective = shieldLimit(limit);
   let bucket = rateMap.get(key);
@@ -1191,6 +1198,86 @@ function rateAllow(key, limit, windowSec, ip) {
   }
   bucket.tokens -= 1;
   return true;
+}
+
+// Load test runs. An admin starts one from Settings, Admin, Load
+// test. The server makes a random token for that run only, hands
+// it to the tester program through its environment, and forgets
+// it when the run ends. Requests count as load test only when
+// they come from this machine itself (socket address, never a
+// forwarded header) and carry the token. The token is stored
+// hashed, never logged, never sent to the page.
+const loadtestRun = {
+  child: null, tokenHash: '', expires: 0, runId: '',
+  startedBy: '', startedAt: 0, params: null, lastStatus: null,
+  statusFile: '', stopFile: ''
+};
+function loadtestOk(req) {
+  if (!loadtestRun.tokenHash || Date.now() > loadtestRun.expires)
+    return false;
+  const remote = String(
+    (req.socket && req.socket.remoteAddress) || '');
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote))
+    return false;
+  const given = String(req.headers['x-hacko-loadtest'] || '');
+  if (!/^[a-f0-9]{64}$/.test(given)) return false;
+  const hash = sha256Hex(given);
+  return hash.length === loadtestRun.tokenHash.length &&
+    crypto.timingSafeEqual(Buffer.from(hash),
+      Buffer.from(loadtestRun.tokenHash));
+}
+function loadtestBin() {
+  const candidates = [
+    process.env.HACKO_LOADTEST_BIN,
+    path.join(__dirname, 'tools', 'hacko-loadtest'),
+    path.join(__dirname, 'hacko-loadtest')
+  ].filter(Boolean);
+  for (const bin of candidates) {
+    try { fs.accessSync(bin, fs.constants.X_OK); return bin; }
+    catch (e) {}
+  }
+  return '';
+}
+function loadtestStatus() {
+  let status = loadtestRun.lastStatus;
+  if (loadtestRun.statusFile) {
+    try {
+      status = JSON.parse(
+        fs.readFileSync(loadtestRun.statusFile, 'utf8'));
+      loadtestRun.lastStatus = status;
+    } catch (e) {}
+  }
+  return {
+    running: !!loadtestRun.child,
+    runId: loadtestRun.runId,
+    startedBy: loadtestRun.startedBy,
+    startedAt: loadtestRun.startedAt,
+    params: loadtestRun.params,
+    status,
+    binaryReady: !!loadtestBin(),
+    buildCommand:
+      'g++ -O2 -std=c++17 -pthread -o tools/hacko-loadtest ' +
+      'tools/hacko-loadtest.cpp'
+  };
+}
+function loadtestCleanup(runId) {
+  const prefix = runId ? 'loadtest_' + runId + '_' : 'loadtest_';
+  const gone = db.users.filter(u =>
+    u.username && u.username.startsWith(prefix) && !u.bot);
+  const ids = new Set(gone.map(u => u.id));
+  if (!ids.size) return { users: 0, messages: 0 };
+  const beforeMsgs = db.messages.length;
+  db.messages = db.messages.filter(m => !ids.has(m.authorId));
+  db.users = db.users.filter(u => !ids.has(u.id));
+  for (const hash of Object.keys(db.sessions))
+    if (ids.has(db.sessions[hash].userId)) delete db.sessions[hash];
+  for (const id of ids) delete db.reads[id];
+  for (const channel of db.channels)
+    channel.members = (channel.members || []).filter(id => !ids.has(id));
+  if (Array.isArray(db.slackExtras))
+    db.slackExtras = db.slackExtras.filter(e => !ids.has(e.ownerId));
+  saveDb();
+  return { users: gone.length, messages: beforeMsgs - db.messages.length };
 }
 
 function normalizeDb(store) {
@@ -2470,12 +2557,16 @@ function relayFrame(opcode, payload) {
 }
 function relaySend(client, opcode, payload) {
   if (client.dead) return false;
-  if (client.socket.writableLength > 2097152) {
+  if (client.socket.writableLength > 4194304) {
     relayClose(client); return false;
   }
-  // Slow receiver: drop video frames, keep audio.
-  if (opcode === 2 && payload[0] !== 1 &&
-      client.socket.writableLength > 1048576) return false;
+  // Slow receiver: drop media, newest first wins. Queueing old
+  // screen frames in front of audio is what made calls burst and
+  // gap. Presence/control text is tiny and always goes.
+  if (opcode === 2 && payload[0] === 1 &&
+      client.socket.writableLength > 524288) { client.dropped++; return false; }
+  if (opcode === 2 && (payload[0] === 2 || payload[0] === 3) &&
+      client.socket.writableLength > 262144) { client.dropped++; return false; }
   try { client.socket.write(relayFrame(opcode, payload)); return true; }
   catch (e) { relayClose(client); return false; }
 }
@@ -2489,6 +2580,8 @@ function relayPeers(client) {
 function relayClose(client) {
   if (client.dead) return;
   client.dead = true;
+  console.log('Call relay closed: ' + (client.frames || 0) +
+    ' frames, ' + (client.dropped || 0) + ' dropped.');
   relayClients.delete(client);
   try { client.socket.destroy(); } catch (e) {}
   for (const peer of relayPeers(client))
@@ -2507,7 +2600,7 @@ function handleCallRelayUpgrade(req, socket, head) {
   catch (e) { return deny(400, 'Bad Request'); }
   if (url.pathname !== '/api/call/relay') return deny(404, 'Not Found');
   const ip = clientIp(req);
-  if (shieldBlockedIp(ip)) {
+  if (shieldBlockedIp(ip) && !loadtestOk(req)) {
     shieldReportIp(ip, 'call-relay');
     return deny(429, 'Too Many Requests');
   }
@@ -2529,7 +2622,7 @@ function handleCallRelayUpgrade(req, socket, head) {
         blockedIds(other).includes(user.id))
       return deny(403, 'Forbidden');
   }
-  if (!rateAllow('call-relay:' + user.id, 30, 60, ip))
+  if (!rateAllow('call-relay:' + user.id, 30, 60, req))
     return deny(429, 'Too Many Requests');
   const key = String(req.headers['sec-websocket-key'] || '');
   if (!key || String(req.headers.upgrade || '').toLowerCase() !== 'websocket')
@@ -2549,7 +2642,8 @@ function handleCallRelayUpgrade(req, socket, head) {
   const client = { socket, userId: user.id, room, callId, ip,
     dead: false, buf: head && head.length ? Buffer.from(head) : Buffer.alloc(0),
     fragOp: 0, frags: [], fragLen: 0,
-    tokens: 1600000, tokenAt: Date.now(), strikes: 0 };
+    tokens: 1600000, tokenAt: Date.now(), strikes: 0,
+    frames: 0, dropped: 0 };
   relayClients.add(client);
   relayText(client, { type: 'hello',
     peers: relayPeers(client).map(c => c.userId) });
@@ -2569,10 +2663,10 @@ function handleCallRelayUpgrade(req, socket, head) {
       } else if (len === 127) {
         if (client.buf.length < off + 8) return;
         const big = client.buf.readBigUInt64BE(off); off += 8;
-        if (big > 262144n) { relayClose(client); return; }
+        if (big > 2097152n) { relayClose(client); return; }
         len = Number(big);
       }
-      if (len > 262144 || !masked) { relayClose(client); return; }
+      if (!masked) { relayClose(client); return; }
       if (client.buf.length < off + 4 + len) return;
       const mask = client.buf.slice(off, off + 4); off += 4;
       const payload = Buffer.from(client.buf.slice(off, off + len));
@@ -2587,7 +2681,7 @@ function handleCallRelayUpgrade(req, socket, head) {
       }
       if (opcode !== 0) { client.fragOp = opcode; client.frags = []; client.fragLen = 0; }
       client.frags.push(payload); client.fragLen += payload.length;
-      if (client.fragLen > 262144) { relayClose(client); return; }
+      if (client.fragLen > 2097152) { relayClose(client); return; }
       if (!fin) continue;
       const full = Buffer.concat(client.frags);
       const op = client.fragOp;
@@ -2602,22 +2696,28 @@ function handleCallRelayUpgrade(req, socket, head) {
         continue;
       }
       // Binary media: first byte is kind (0 presence, 1 audio,
-      // 2 video, 3 screen). Presence marks connected even when a
-      // peer is muted or has no mic and sends no audio frames.
-      if (!full.length || full[0] > 3) continue;
+      // 2 video, 3 screen, 4 control). Presence marks connected
+      // even when a peer is muted or has no mic.
+      if (!full.length || full[0] > 4) continue;
+      if (full[0] === 4 && full.length > 16) continue;
+      // One oversize frame drops that frame only. Closing the
+      // socket here is what killed screen share outright: a big
+      // detailed screen JPEG crossed the limit and the whole
+      // relay, audio included, went down with it.
+      if (full.length > 262144) { client.dropped++; continue; }
       const now = Date.now();
       client.tokens = Math.min(1600000,
         client.tokens + (now - client.tokenAt) * 1200);
       client.tokenAt = now;
-      if (full.length > client.tokens) {
-        if (++client.strikes > 50) {
-          shieldReportIp(ip, 'call-relay');
-          relayClose(client); return;
-        }
-        continue;
+      // Audio, presence and control are small and never punished.
+      // Video/screen over budget drop the frame, no strikes, no
+      // disconnect: the sender steps quality down and recovers.
+      if (full[0] === 2 || full[0] === 3) {
+        if (full.length > client.tokens) { client.dropped++; continue; }
+        client.tokens -= full.length;
       }
-      client.tokens -= full.length;
-      if (shieldBlockedIp(ip)) { relayClose(client); return; }
+      client.frames++;
+      if (shieldBlockedIp(ip) && !loadtestOk(req)) { relayClose(client); return; }
       const idBuf = Buffer.from(user.id);
       const out = Buffer.concat([
         Buffer.from([full[0], idBuf.length]), idBuf, full.slice(1)]);
@@ -6135,7 +6235,7 @@ function oauthFormAuthenticate(req, form) {
   const username = String(form.username || '').trim().toLowerCase();
   const password = String(form.password || '');
   if (form.action === 'signup') {
-    if (!rateAllow('signup-ip:' + ip, 10, 3600))
+    if (!rateAllow('signup-ip:' + ip, 10, 3600, req))
       return { error: 'Too many attempts. Try again later.', status: 429 };
     if (!validUsernameValue(username))
       return { error: 'Username is not valid.', status: 400 };
@@ -6175,7 +6275,7 @@ function oauthFormAuthenticate(req, form) {
     broadcast('user_joined', { user: publicUser(user) });
     return { user, cookies };
   }
-  if (!rateAllow('auth-ip:' + ip, 30, 600))
+  if (!rateAllow('auth-ip:' + ip, 30, 600, req))
     return { error: 'Too many attempts. Try again later.', status: 429 };
   const user = db.users.find(u => u.username === username && !u.bot);
   if (!user) {
@@ -11066,7 +11166,7 @@ async function handleApi(req, res, url) {
     }
   }
   if (route === '/api/signup' && method === 'POST') {
-    if (!rateAllow('signup-ip:' + ip, 10, 3600))
+    if (!rateAllow('signup-ip:' + ip, 10, 3600, req))
       return sendError(res, 429, 'Too many attempts. Try again later.');
     const body = await readBody(req);
     const username = String(body.username || '').trim().toLowerCase();
@@ -11085,7 +11185,10 @@ async function handleApi(req, res, url) {
       return sendError(res, 400, 'Email is not valid.');
     const policy = authPolicy();
     const isFirstUser = !db.users.some(u => !u.bot);
+    const isLoadtestUser = loadtestOk(req) &&
+      username.startsWith('loadtest_');
     if (policy.approvedDomains.length && !isFirstUser &&
+        !isLoadtestUser &&
         !policy.approvedDomains.includes(emailDomain(email)))
       return sendError(res, 403, 'That email domain is not approved.');
     const links = normalizeLinks(body.links);
@@ -11093,7 +11196,7 @@ async function handleApi(req, res, url) {
     const isFirst = !db.users.some(u => !u.bot);
     const inviteCode = body.inviteCode || body.invite || body.code;
     let invite = inviteCode ? findUsableInvite(inviteCode) : null;
-    if (inviteOnlyEnabled() && !isFirst && !invite)
+    if (inviteOnlyEnabled() && !isFirst && !invite && !isLoadtestUser)
       return sendError(res, 403, inviteSignupError(inviteCode));
     const salt = crypto.randomBytes(16).toString('hex');
     const user = {
@@ -11126,7 +11229,7 @@ async function handleApi(req, res, url) {
       { 'Set-Cookie': cookies });
   }
   if (route === '/api/login' && method === 'POST') {
-    if (!rateAllow('auth-ip:' + ip, 30, 600))
+    if (!rateAllow('auth-ip:' + ip, 30, 600, req))
       return sendError(res, 429, 'Too many attempts. Try again later.');
     const body = await readBody(req);
     const username = String(body.username || '').trim().toLowerCase();
@@ -11909,7 +12012,7 @@ async function handleApi(req, res, url) {
   if (route === '/api/orgs/join' && method === 'POST') {
     if (isGuest(user) || user.banned)
       return sendError(res, 403, 'Guests cannot join orgs.');
-    if (!rateAllow('org-join-user:' + user.id, 30, 600, clientIp(req)))
+    if (!rateAllow('org-join-user:' + user.id, 30, 600, req))
       return sendError(res, 429, 'Too many attempts. Try again later.');
     const body = await readBody(req);
     const code = String(body.code || '').trim();
@@ -12589,7 +12692,7 @@ async function handleApi(req, res, url) {
     });
   }
   if (route === '/api/messages' && method === 'POST') {
-    if (!rateAllow('msg:' + user.id, 120, 60, clientIp(req)))
+    if (!rateAllow('msg:' + user.id, 120, 60, req))
       return sendError(res, 429, 'Slow down a bit.');
     const body = await readBody(req);
     const room = String(body.room || '');
@@ -13687,6 +13790,114 @@ async function handleApi(req, res, url) {
   if (route.startsWith('/api/admin/') &&
       route !== '/api/admin/audit') {
     if (!isAdmin(user)) return sendError(res, 403, 'Admins only.');
+
+    if (route === '/api/admin/loadtest' && method === 'GET') {
+      return sendJson(res, 200, loadtestStatus());
+    }
+    if (route === '/api/admin/loadtest/start' && method === 'POST') {
+      const body = await readBody(req);
+      const users = Math.floor(Number(body.users || 100));
+      const duration = Math.floor(Number(body.duration || 60));
+      const voice = Math.floor(Number(
+        body.voice === undefined ? 24 : body.voice));
+      const ramp = Math.floor(Number(body.ramp || 50));
+      const msgRate = Number(body.msgRate || 2);
+      if (!(users >= 1 && users <= 30000))
+        return sendError(res, 400, 'Users must be 1 to 30000.');
+      if (!(duration >= 5 && duration <= 3600))
+        return sendError(res, 400, 'Duration must be 5 to 3600 seconds.');
+      if (!(voice >= 0 && voice <= 2000))
+        return sendError(res, 400, 'Voice users must be 0 to 2000.');
+      if (!(ramp >= 1 && ramp <= 5000))
+        return sendError(res, 400, 'Ramp must be 1 to 5000 per second.');
+      if (!(msgRate > 0 && msgRate <= 60))
+        return sendError(res, 400, 'Message rate must be up to 60.');
+      if (users > 1000 && body.confirm !== true)
+        return sendError(res, 400,
+          'Confirm the big run first: ' + users + ' users.');
+      if (loadtestRun.child)
+        return sendError(res, 409, 'A load test is already running.');
+      const bin = loadtestBin();
+      if (!bin)
+        return sendError(res, 400,
+          'Load tester is not built yet. Build it on the server: ' +
+          loadtestStatus().buildCommand);
+      const runId = crypto.randomBytes(3).toString('hex');
+      const token = crypto.randomBytes(32).toString('hex');
+      const statusFile = path.join(__dirname,
+        '.loadtest-status.json');
+      const stopFile = path.join(__dirname, '.loadtest-stop');
+      try { fs.unlinkSync(stopFile); } catch (e) {}
+      try { fs.unlinkSync(statusFile); } catch (e) {}
+      const child = spawn(bin, [
+        '--url', 'http://127.0.0.1:' + PORT,
+        '--users', String(users),
+        '--duration', String(duration),
+        '--ramp', String(ramp),
+        '--msg-rate', String(msgRate),
+        '--voice', String(voice),
+        '--run-id', runId,
+        '--status-file', statusFile,
+        '--stop-file', stopFile
+      ], {
+        cwd: __dirname,
+        env: Object.assign({}, process.env,
+          { HACKO_LOADTEST_TOKEN: token }),
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      loadtestRun.child = child;
+      loadtestRun.tokenHash = sha256Hex(token);
+      // Token lives only for the run plus a short tail.
+      loadtestRun.expires = Date.now() +
+        (duration + Math.ceil(users / ramp) + 300) * 1000;
+      loadtestRun.runId = runId;
+      loadtestRun.startedBy = user.username;
+      loadtestRun.startedAt = Date.now();
+      loadtestRun.params = { users, duration, voice, ramp, msgRate };
+      loadtestRun.lastStatus = null;
+      loadtestRun.statusFile = statusFile;
+      loadtestRun.stopFile = stopFile;
+      child.stdout.on('data', d =>
+        process.stdout.write('[loadtest] ' + d));
+      child.stderr.on('data', d =>
+        process.stderr.write('[loadtest] ' + d));
+      child.on('exit', code => {
+        audit('loadtest_finished', 'user=' + user.username +
+          ' run=' + runId + ' code=' + code);
+        loadtestRun.child = null;
+        loadtestRun.tokenHash = '';
+        loadtestRun.expires = 0;
+      });
+      audit('loadtest_started', 'user=' + user.username +
+        ' run=' + runId + ' users=' + users +
+        ' duration=' + duration + ' voice=' + voice);
+      return sendJson(res, 200, loadtestStatus());
+    }
+    if (route === '/api/admin/loadtest/stop' && method === 'POST') {
+      await readBody(req);
+      if (!loadtestRun.child)
+        return sendError(res, 409, 'No load test is running.');
+      try { fs.writeFileSync(loadtestRun.stopFile, 'stop\n'); }
+      catch (e) {}
+      try { loadtestRun.child.kill('SIGTERM'); } catch (e) {}
+      audit('loadtest_stopped', 'user=' + user.username +
+        ' run=' + loadtestRun.runId);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (route === '/api/admin/loadtest/cleanup' && method === 'POST') {
+      const body = await readBody(req);
+      const runId = String(body.runId || '').trim();
+      if (runId && !/^[a-f0-9]{1,16}$/.test(runId))
+        return sendError(res, 400, 'Run id is not valid.');
+      if (loadtestRun.child && (!runId || runId === loadtestRun.runId))
+        return sendError(res, 409,
+          'Stop the load test before cleaning up.');
+      const result = loadtestCleanup(runId);
+      audit('loadtest_cleanup', 'user=' + user.username +
+        ' run=' + (runId || 'all') + ' users=' + result.users +
+        ' messages=' + result.messages);
+      return sendJson(res, 200, Object.assign({ ok: true }, result));
+    }
     if (route === '/api/admin/users' && method === 'GET') {
       return sendJson(res, 200,
         { users: db.users.map(u => publicUser(u, user)) });
@@ -14446,7 +14657,8 @@ async function handleApi(req, res, url) {
       // single target. Relay to the other room members only.
       const roomKinds = ['raise-hand', 'call-reaction', 'call-chat',
         'huddle-join', 'huddle-leave', 'ring', 'end'];
-      if (room && roomKinds.includes(kind) && isJoined(user, room)) {
+      if (!body.toUserId && room && roomKinds.includes(kind) &&
+          isJoined(user, room)) {
         if (JSON.stringify(body.data || null).length > 64000)
           return sendError(res, 400, 'Call signal is too large.');
         if (!dmParts(room) && !findChannel(room))
@@ -14530,7 +14742,7 @@ async function handleApi(req, res, url) {
   if (route === '/api/typing' && method === 'POST') {
     const body = await readBody(req);
     const room = String(body.room || '');
-    if (canPost(user, room) && rateAllow('typing:' + user.id, 60, 60)) {
+    if (canPost(user, room) && rateAllow('typing:' + user.id, 60, 60, req)) {
       broadcastToRoom('typing', {
         room, userId: user.id, name: user.displayName || user.username
       }, room);
@@ -14644,7 +14856,7 @@ const server = http.createServer(async (req, res) => {
       (url.pathname.startsWith('/api/') ||
        url.pathname.startsWith('/oauth/') ||
        url.pathname.startsWith('/scim/')) &&
-      shieldBlockedIp(clientIp(req))) {
+      shieldBlockedIp(clientIp(req)) && !loadtestOk(req)) {
     res.setHeader('Retry-After', '60');
     return sendError(res, 429,
       'Too many attempts. Try again later.');

@@ -85,7 +85,7 @@ const scriptSrcs = [...html.matchAll(/<script[^>]*src="([^"]+)"[^>]*>/g)]
   .map((m) => m[1]);
 check('only login scripts load up front',
   JSON.stringify(scriptSrcs) === JSON.stringify([
-    '/js/api.js?v=11', '/js/state.js?v=11', '/js/auth.js?v=11', '/js/app.js?v=11']));
+    '/js/api.js?v=13', '/js/state.js?v=13', '/js/auth.js?v=13', '/js/app.js?v=13']));
 for (const heavy of ['render', 'messages', 'composer', 'modals', 'search',
                      'panels', 'settings', 'call', 'slack', 'memory']) {
   check(heavy + '.js not in initial HTML',
@@ -107,8 +107,8 @@ for (const marker of ['passkey-login-btn', 'magic-btn', 'qr-login-btn',
 }
 
 // Service worker precaches only the login shell, versioned.
-check('sw cache version bumped', swJs.includes("hacko-shell-v12"));
-check('sw precaches auth.js', swJs.includes('/js/auth.js?v=11'));
+check('sw cache version bumped', swJs.includes("hacko-shell-v14"));
+check('sw precaches auth.js', swJs.includes('/js/auth.js?v=13'));
 for (const heavy of ['slack', 'memory', 'call', 'panels', 'settings']) {
   check('sw does not precache ' + heavy + '.js',
     !swJs.slice(swJs.indexOf('var SHELL'), swJs.indexOf('];'))

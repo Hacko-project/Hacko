@@ -1,0 +1,21 @@
+[Unit]
+Description=Hacko auto update from main
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=hacko
+# Edit this if Hacko lives somewhere else. It must be the git
+# checkout, with data/ and hacko.env inside it (both untracked).
+WorkingDirectory=/opt/hacko
+ExecStart=/opt/hacko/scripts/auto-update.sh
+# The script restarts hacko with sudo, so NoNewPrivileges must
+# stay off here. The sudoers line is in SERVER.md, Auto update.
+NoNewPrivileges=false
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/hacko
+
+[Install]
+WantedBy=multi-user.target
