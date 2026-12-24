@@ -3,6 +3,11 @@ set -e
 cd "$(dirname "$0")/.."
 
 make
+if [ -x tools/hacko-loadtest ]; then
+  echo "Load tester built: tools/hacko-loadtest (Settings, Admin, Load test)."
+else
+  echo "Load tester did not build. Hacko carries on, admin Start will try building it."
+fi
 mkdir -p data/uploads
 
 # Empty key from a workflow secret that is not set must not kill the server.

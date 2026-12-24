@@ -4,7 +4,7 @@ CXXFLAGS ?= -O2 -std=c++17 -pthread -Wall -Wextra
 # library directly. On a system with libsqlite3-dev, -lsqlite3 also works.
 LDLIBS ?= -l:libsqlite3.so.0 -lcrypto -lssl -lz
 
-all: hacko-server hacko-turn
+all: hacko-server hacko-turn tools/hacko-loadtest
 
 hacko-server: hacko-server.cpp src/crypto.hpp src/json.hpp src/store.hpp src/sqlite.hpp src/mysql.hpp src/encrypt.hpp src/features.hpp src/httpclient.hpp src/oidc.hpp
 	$(CXX) $(CXXFLAGS) -o hacko-server hacko-server.cpp $(LDLIBS)

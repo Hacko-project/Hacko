@@ -782,11 +782,24 @@
         }
         var st = (data && data.status) || {};
         var running = !!(data && data.running);
+        var building = !!(data && data.building);
         var lines = '';
-        if (data && !data.binaryReady) {
-          lines += '<p class="panel-note">Load tester is not built ' +
-            'yet. Build it on the server: ' + esc(data.buildCommand) +
-            '</p>';
+        if (building) {
+          lines += '<p class="panel-note">Building load test. ' +
+            'It starts by itself when the build finishes.</p>';
+        } else if (data && data.binaryState === 'ready') {
+          lines += '<p class="panel-note">Load tester: Ready.</p>';
+        } else if (data && data.binaryState === 'will-build') {
+          lines += '<p class="panel-note">Load tester: Will build ' +
+            'on start.</p>';
+        } else if (data && data.binaryState === 'no-compiler') {
+          lines += '<p class="panel-note">Load tester: No compiler ' +
+            'on this server, so it cannot build. Install g++ ' +
+            'first.</p>';
+        }
+        if (data && data.buildError && !building && !running) {
+          lines += '<p class="panel-note">Build failed: ' +
+            esc(String(data.buildError).slice(-500)) + '</p>';
         }
         if (running || st.phase) {
           lines += '<p class="panel-note">' +
@@ -821,9 +834,11 @@
           '5000, then 30000.</p>' +
           '<div class="modal-actions" style="justify-content:flex-start">' +
           '<button type="button" class="btn-primary" id="lt-start"' +
-          (running ? ' disabled' : '') + '>Start load test</button>' +
+          ((running || building) ? ' disabled' : '') +
+          '>Start load test</button>' +
           '<button type="button" class="btn-secondary" id="lt-stop"' +
-          (running ? '' : ' disabled') + '>Stop</button>' +
+          ((running || building) ? '' : ' disabled') +
+          '>Stop</button>' +
           '<button type="button" class="btn-secondary" id="lt-clean">' +
           'Clean up test users</button></div>';
         box.querySelector('#lt-start').onclick = async function () {
@@ -843,7 +858,8 @@
               body: { users: users, duration: duration, voice: voice,
                 confirm: confirmBig }
             });
-            H.toast('Load test started');
+            H.toast(data2.building ? 'Building load test'
+              : 'Load test started');
             draw(data2);
             poll();
           } catch (err) { H.toast(err.message); }
@@ -871,7 +887,7 @@
         H.api('/api/admin/loadtest').then(function (data) {
           draw(data);
           if (timer) clearInterval(timer);
-          if (data.running)
+          if (data.running || data.building)
             timer = setInterval(poll, 2000);
         }).catch(function (err) {
           box.innerHTML = '<p class="panel-note">' +

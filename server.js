@@ -1210,7 +1210,8 @@ function rateAllow(key, limit, windowSec, ip) {
 const loadtestRun = {
   child: null, tokenHash: '', expires: 0, runId: '',
   startedBy: '', startedAt: 0, params: null, lastStatus: null,
-  statusFile: '', stopFile: ''
+  statusFile: '', stopFile: '', building: false, buildChild: null,
+  buildError: '', buildCancelled: false
 };
 function loadtestOk(req) {
   if (!loadtestRun.tokenHash || Date.now() > loadtestRun.expires)
@@ -1238,6 +1239,146 @@ function loadtestBin() {
   }
   return '';
 }
+// Fixed compiler list, fixed arguments, no user input in the
+// build command. Used only when an admin presses Start and the
+// binary is missing, so a fresh server needs no manual build.
+function loadtestCompiler() {
+  const names = process.platform === 'win32'
+    ? ['g++.exe', 'c++.exe', 'clang++.exe']
+    : ['g++', 'c++', 'clang++'];
+  const dirs = String(process.env.PATH || '')
+    .split(path.delimiter).filter(Boolean);
+  for (const name of names)
+    for (const dir of dirs) {
+      const full = path.join(dir, name);
+      try { fs.accessSync(full, fs.constants.X_OK); return full; }
+      catch (e) {}
+    }
+  return '';
+}
+function loadtestBinaryState() {
+  if (loadtestRun.building) return 'building';
+  if (loadtestBin()) return 'ready';
+  return loadtestCompiler() ? 'will-build' : 'no-compiler';
+}
+function loadtestLaunch(bin, user, params) {
+  const { users, duration, voice, ramp, msgRate } = params;
+  const runId = crypto.randomBytes(3).toString('hex');
+  const token = crypto.randomBytes(32).toString('hex');
+  const statusFile = path.join(__dirname, '.loadtest-status.json');
+  const stopFile = path.join(__dirname, '.loadtest-stop');
+  try { fs.unlinkSync(stopFile); } catch (e) {}
+  try { fs.unlinkSync(statusFile); } catch (e) {}
+  const child = spawn(bin, [
+    '--url', 'http://127.0.0.1:' + PORT,
+    '--users', String(users),
+    '--duration', String(duration),
+    '--ramp', String(ramp),
+    '--msg-rate', String(msgRate),
+    '--voice', String(voice),
+    '--run-id', runId,
+    '--status-file', statusFile,
+    '--stop-file', stopFile
+  ], {
+    cwd: __dirname,
+    env: Object.assign({}, process.env,
+      { HACKO_LOADTEST_TOKEN: token }),
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  loadtestRun.child = child;
+  loadtestRun.tokenHash = sha256Hex(token);
+  loadtestRun.expires = Date.now() +
+    (duration + Math.ceil(users / ramp) + 300) * 1000;
+  loadtestRun.runId = runId;
+  loadtestRun.startedBy = user.username;
+  loadtestRun.startedAt = Date.now();
+  loadtestRun.params = params;
+  loadtestRun.lastStatus = null;
+  loadtestRun.statusFile = statusFile;
+  loadtestRun.stopFile = stopFile;
+  child.stdout.on('data', d =>
+    process.stdout.write('[loadtest] ' + d));
+  child.stderr.on('data', d =>
+    process.stderr.write('[loadtest] ' + d));
+  child.on('exit', code => {
+    audit('loadtest_finished', 'user=' + user.username +
+      ' run=' + runId + ' code=' + code);
+    if (loadtestRun.child === child) loadtestRun.child = null;
+    loadtestRun.tokenHash = '';
+    loadtestRun.expires = 0;
+  });
+  audit('loadtest_started', 'user=' + user.username +
+    ' run=' + runId + ' users=' + users +
+    ' duration=' + duration + ' voice=' + voice);
+}
+// Returns an error string, or '' when building or running.
+function loadtestStart(user, params) {
+  if (loadtestRun.child) return 'A load test is already running.';
+  if (loadtestRun.building)
+    return 'Load tester is already building.';
+  const bin = loadtestBin();
+  if (bin) { loadtestLaunch(bin, user, params); return ''; }
+  const src = path.join(__dirname, 'tools', 'hacko-loadtest.cpp');
+  if (!fs.existsSync(src))
+    return 'Load tester source is missing: tools/hacko-loadtest.cpp';
+  const compiler = loadtestCompiler();
+  if (!compiler)
+    return 'No C++ compiler on this server, so the load tester ' +
+      'cannot build. Install g++ (on Windows, install MSYS2 g++ ' +
+      'or build tools/hacko-loadtest.cpp on a Linux server), ' +
+      'then press Start again.';
+  const out = path.join(__dirname, 'tools', 'hacko-loadtest');
+  const tmpOut = out + '.building-' + process.pid;
+  loadtestRun.building = true;
+  loadtestRun.buildCancelled = false;
+  loadtestRun.buildError = '';
+  loadtestRun.startedBy = user.username;
+  loadtestRun.startedAt = Date.now();
+  loadtestRun.params = params;
+  audit('loadtest_build_started', 'user=' + user.username);
+  const build = spawn(compiler,
+    ['-O2', '-std=c++17', '-pthread', '-o', tmpOut, src],
+    { cwd: __dirname, stdio: ['ignore', 'pipe', 'pipe'] });
+  loadtestRun.buildChild = build;
+  let log = '';
+  const keep = d => { log = (log + d).slice(-4000); };
+  build.stdout.on('data', keep);
+  build.stderr.on('data', keep);
+  const timer = setTimeout(() => {
+    keep('\nBuild timed out after 120 seconds.');
+    try { build.kill('SIGKILL'); } catch (e) {}
+  }, 120000);
+  build.on('error', err => keep('\n' + err.message));
+  build.on('exit', code => {
+    clearTimeout(timer);
+    loadtestRun.building = false;
+    loadtestRun.buildChild = null;
+    if (loadtestRun.buildCancelled) {
+      try { fs.unlinkSync(tmpOut); } catch (e) {}
+      audit('loadtest_build_stopped', 'user=' + user.username);
+      return;
+    }
+    if (code !== 0) {
+      try { fs.unlinkSync(tmpOut); } catch (e) {}
+      loadtestRun.buildError = log.trim() ||
+        'Build failed with code ' + code + '.';
+      audit('loadtest_build_failed', 'user=' + user.username);
+      return;
+    }
+    try {
+      fs.renameSync(tmpOut, out);
+      fs.chmodSync(out, 0o755);
+    } catch (e) {
+      loadtestRun.buildError = 'Built, but could not save ' +
+        'tools/hacko-loadtest: ' + e.message;
+      audit('loadtest_build_failed', 'user=' + user.username);
+      return;
+    }
+    audit('loadtest_built', 'user=' + user.username);
+    if (!loadtestRun.child) loadtestLaunch(out, user, params);
+  });
+  return '';
+}
 function loadtestStatus() {
   let status = loadtestRun.lastStatus;
   if (loadtestRun.statusFile) {
@@ -1247,14 +1388,22 @@ function loadtestStatus() {
       loadtestRun.lastStatus = status;
     } catch (e) {}
   }
+  const state = loadtestBinaryState();
   return {
     running: !!loadtestRun.child,
+    building: loadtestRun.building,
+    phase: loadtestRun.building ? 'building'
+      : loadtestRun.child ? 'running' : 'idle',
     runId: loadtestRun.runId,
     startedBy: loadtestRun.startedBy,
     startedAt: loadtestRun.startedAt,
     params: loadtestRun.params,
     status,
     binaryReady: !!loadtestBin(),
+    binaryState: state,
+    compiler: state === 'no-compiler' ? ''
+      : path.basename(loadtestCompiler() || ''),
+    buildError: loadtestRun.buildError,
     buildCommand:
       'g++ -O2 -std=c++17 -pthread -o tools/hacko-loadtest ' +
       'tools/hacko-loadtest.cpp'
@@ -13815,66 +13964,21 @@ async function handleApi(req, res, url) {
       if (users > 1000 && body.confirm !== true)
         return sendError(res, 400,
           'Confirm the big run first: ' + users + ' users.');
-      if (loadtestRun.child)
-        return sendError(res, 409, 'A load test is already running.');
-      const bin = loadtestBin();
-      if (!bin)
-        return sendError(res, 400,
-          'Load tester is not built yet. Build it on the server: ' +
-          loadtestStatus().buildCommand);
-      const runId = crypto.randomBytes(3).toString('hex');
-      const token = crypto.randomBytes(32).toString('hex');
-      const statusFile = path.join(__dirname,
-        '.loadtest-status.json');
-      const stopFile = path.join(__dirname, '.loadtest-stop');
-      try { fs.unlinkSync(stopFile); } catch (e) {}
-      try { fs.unlinkSync(statusFile); } catch (e) {}
-      const child = spawn(bin, [
-        '--url', 'http://127.0.0.1:' + PORT,
-        '--users', String(users),
-        '--duration', String(duration),
-        '--ramp', String(ramp),
-        '--msg-rate', String(msgRate),
-        '--voice', String(voice),
-        '--run-id', runId,
-        '--status-file', statusFile,
-        '--stop-file', stopFile
-      ], {
-        cwd: __dirname,
-        env: Object.assign({}, process.env,
-          { HACKO_LOADTEST_TOKEN: token }),
-        stdio: ['ignore', 'pipe', 'pipe']
-      });
-      loadtestRun.child = child;
-      loadtestRun.tokenHash = sha256Hex(token);
-      // Token lives only for the run plus a short tail.
-      loadtestRun.expires = Date.now() +
-        (duration + Math.ceil(users / ramp) + 300) * 1000;
-      loadtestRun.runId = runId;
-      loadtestRun.startedBy = user.username;
-      loadtestRun.startedAt = Date.now();
-      loadtestRun.params = { users, duration, voice, ramp, msgRate };
-      loadtestRun.lastStatus = null;
-      loadtestRun.statusFile = statusFile;
-      loadtestRun.stopFile = stopFile;
-      child.stdout.on('data', d =>
-        process.stdout.write('[loadtest] ' + d));
-      child.stderr.on('data', d =>
-        process.stderr.write('[loadtest] ' + d));
-      child.on('exit', code => {
-        audit('loadtest_finished', 'user=' + user.username +
-          ' run=' + runId + ' code=' + code);
-        loadtestRun.child = null;
-        loadtestRun.tokenHash = '';
-        loadtestRun.expires = 0;
-      });
-      audit('loadtest_started', 'user=' + user.username +
-        ' run=' + runId + ' users=' + users +
-        ' duration=' + duration + ' voice=' + voice);
+      const startError = loadtestStart(user,
+        { users, duration, voice, ramp, msgRate });
+      if (startError)
+        return sendError(res,
+          startError.includes('already') ? 409 : 400, startError);
       return sendJson(res, 200, loadtestStatus());
     }
     if (route === '/api/admin/loadtest/stop' && method === 'POST') {
       await readBody(req);
+      if (loadtestRun.building && loadtestRun.buildChild) {
+        loadtestRun.buildCancelled = true;
+        try { loadtestRun.buildChild.kill('SIGTERM'); } catch (e) {}
+        audit('loadtest_build_stop', 'user=' + user.username);
+        return sendJson(res, 200, { ok: true });
+      }
       if (!loadtestRun.child)
         return sendError(res, 409, 'No load test is running.');
       try { fs.writeFileSync(loadtestRun.stopFile, 'stop\n'); }
@@ -13889,7 +13993,8 @@ async function handleApi(req, res, url) {
       const runId = String(body.runId || '').trim();
       if (runId && !/^[a-f0-9]{1,16}$/.test(runId))
         return sendError(res, 400, 'Run id is not valid.');
-      if (loadtestRun.child && (!runId || runId === loadtestRun.runId))
+      if ((loadtestRun.child || loadtestRun.building) &&
+          (!runId || runId === loadtestRun.runId))
         return sendError(res, 409,
           'Stop the load test before cleaning up.');
       const result = loadtestCleanup(runId);

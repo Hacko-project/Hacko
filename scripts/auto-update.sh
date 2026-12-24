@@ -2,7 +2,7 @@
 # Hacko auto update for a Linux hand server (systemd plus Caddy).
 #
 # Checks origin main. If there is a new commit it pulls fast
-# forward only, rebuilds the C++ server, TURN and Swarm Shield,
+# forward only, rebuilds the C++ server, TURN, load tester and Swarm Shield,
 # restarts Hacko, and checks it answers on localhost. If the
 # build or the health check fails it goes back to the previous
 # commit and the previous binaries and restarts again.
@@ -100,7 +100,7 @@ log "new version found: $(git_h rev-parse --short "$LOCAL") to $(git_h rev-parse
 
 # Keep the working binaries so a bad update can go straight back.
 mkdir -p "$BACKUP_DIR"
-for bin in hacko-server hacko-turn swarm-shield/swarm-shield/swarm-shield-bin; do
+for bin in hacko-server hacko-turn tools/hacko-loadtest swarm-shield/swarm-shield/swarm-shield-bin; do
   if [ -f "$HACKO_DIR/$bin" ]; then
     mkdir -p "$BACKUP_DIR/$(dirname "$bin")"
     cp -a "$HACKO_DIR/$bin" "$BACKUP_DIR/$bin"
@@ -162,7 +162,7 @@ rollback() {
     log "rollback of the code failed, check by hand: git -C $HACKO_DIR status"
     return 1
   fi
-  for bin in hacko-server hacko-turn swarm-shield/swarm-shield/swarm-shield-bin; do
+  for bin in hacko-server hacko-turn tools/hacko-loadtest swarm-shield/swarm-shield/swarm-shield-bin; do
     if [ -f "$BACKUP_DIR/$bin" ]; then
       cp -a "$BACKUP_DIR/$bin" "$HACKO_DIR/$bin"
     fi
@@ -192,7 +192,7 @@ build_all() {
     eval "$HACKO_BUILD_CMD"
     return $?
   fi
-  log "building C++ server and TURN."
+  log "building C++ server, TURN and load tester."
   if ! make -C "$HACKO_DIR" all; then
     return 1
   fi

@@ -32,3 +32,5 @@ swarm-shield.log
 tools/hacko-loadtest
 .loadtest-status.json
 .loadtest-stop
+.loadtest-build.log
+tools/hacko-loadtest.building-*

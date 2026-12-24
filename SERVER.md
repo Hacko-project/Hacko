@@ -718,11 +718,17 @@ call relay talking with text to speech. Nothing is faked server
 side. Test users are named loadtest_ plus the run id, and Clean
 up test users deletes them and their messages.
 
-Build the tester once on the server:
+The tester builds by itself. `make` builds it next to the
+server and TURN, the Actions boot script builds it, and auto
+update rebuilds it. If the binary is still missing when an
+admin presses Start, the server builds it once with the fixed
+command below, shows Building load test, then starts the run.
+No compiler on the server means Start says so plainly instead
+of pretending.
 
     g++ -O2 -std=c++17 -pthread -o tools/hacko-loadtest tools/hacko-loadtest.cpp
 
-Then set users, seconds and voice users in the admin panel and
+Set users, seconds and voice users in the admin panel and
 press Start load test. Counts update while it runs: signed up,
 logged in, messages, failures, voice frames sent and heard,
 errors, message p95 latency. Over 1000 users asks to confirm

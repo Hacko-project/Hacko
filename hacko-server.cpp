@@ -1049,6 +1049,10 @@ static pid_t g_loadtestPid = 0;
 static std::string g_loadtestRunId, g_loadtestStartedBy;
 static long long g_loadtestStartedAt = 0;
 static Json g_loadtestParams;
+static bool g_loadtestBuilding = false;
+static bool g_loadtestBuildCancelled = false;
+static pid_t g_loadtestBuildPid = 0;
+static std::string g_loadtestBuildError;
 static int g_listenPort = 3000;
 static bool loadtestOk(const std::string& socketIp,
                        const std::string& given) {
@@ -1075,6 +1079,215 @@ static std::string loadtestBin() {
     if (access(bin.c_str(), X_OK) == 0) return bin;
   return "";
 }
+// Fixed compiler list, fixed arguments, no user input in the
+// build command. An admin pressing Start builds the tester
+// once if the binary is missing.
+static std::string loadtestCompiler() {
+  const char* pathEnv = std::getenv("PATH");
+  if (!pathEnv) return "";
+  std::string path = pathEnv;
+  const char* names[] = {"g++", "c++", "clang++"};
+  size_t start = 0;
+  std::vector<std::string> dirs;
+  while (start <= path.size()) {
+    size_t colon = path.find(':', start);
+    if (colon == std::string::npos) colon = path.size();
+    if (colon > start) dirs.push_back(path.substr(start, colon - start));
+    start = colon + 1;
+  }
+  for (const char* name : names)
+    for (const std::string& dir : dirs) {
+      std::string full = dir + "/" + name;
+      if (access(full.c_str(), X_OK) == 0) return full;
+    }
+  return "";
+}
+static std::string loadtestBinaryState() {
+  {
+    std::lock_guard<std::mutex> lock(g_loadtestMutex);
+    if (g_loadtestBuilding) return "building";
+  }
+  if (!loadtestBin().empty()) return "ready";
+  return loadtestCompiler().empty() ? "no-compiler" : "will-build";
+}
+struct LoadtestParams {
+  long long users = 100, duration = 60, voice = 24, ramp = 50;
+  double msgRate = 2;
+};
+static bool loadtestLaunch(const std::string& bin,
+                           const std::string& username,
+                           const std::string& ip,
+                           const LoadtestParams& prm) {
+  std::string runId = randomHex(3);
+  std::string token = randomHex(32);
+  unlink(".loadtest-stop");
+  unlink(".loadtest-status.json");
+  std::string url = "http://127.0.0.1:" +
+      std::to_string(g_listenPort);
+  std::string usersS = std::to_string(prm.users);
+  std::string durationS = std::to_string(prm.duration);
+  std::string rampS = std::to_string(prm.ramp);
+  std::string voiceS = std::to_string(prm.voice);
+  std::string msgRateS = std::to_string(prm.msgRate);
+  pid_t pid = fork();
+  if (pid < 0) return false;
+  if (pid == 0) {
+    setenv("HACKO_LOADTEST_TOKEN", token.c_str(), 1);
+    execl(bin.c_str(), bin.c_str(), "--url", url.c_str(),
+          "--users", usersS.c_str(), "--duration", durationS.c_str(),
+          "--ramp", rampS.c_str(), "--msg-rate", msgRateS.c_str(),
+          "--voice", voiceS.c_str(), "--run-id", runId.c_str(),
+          "--status-file", ".loadtest-status.json",
+          "--stop-file", ".loadtest-stop",
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_loadtestMutex);
+    g_loadtestPid = pid;
+    g_loadtestTokenHash = toHex(sha256(token));
+    g_loadtestExpires = nowMs() +
+        (prm.duration + prm.users / prm.ramp + 300) * 1000;
+    g_loadtestRunId = runId;
+    g_loadtestStartedBy = username;
+    g_loadtestStartedAt = nowMs();
+    Json params = Json::object();
+    params.set("users", Json::number(prm.users));
+    params.set("duration", Json::number(prm.duration));
+    params.set("voice", Json::number(prm.voice));
+    params.set("ramp", Json::number(prm.ramp));
+    params.set("msgRate", Json::number(prm.msgRate));
+    g_loadtestParams = params;
+  }
+  audit("loadtest_started", ip, username);
+  return true;
+}
+// Returns an error string, or empty when building or running.
+static std::string loadtestStart(const std::string& username,
+                                 const std::string& ip,
+                                 const LoadtestParams& prm) {
+  {
+    std::lock_guard<std::mutex> lock(g_loadtestMutex);
+    if (g_loadtestBuilding)
+      return "Load tester is already building.";
+    if (g_loadtestPid > 0) {
+      int status = 0;
+      if (waitpid(g_loadtestPid, &status, WNOHANG) == 0)
+        return "A load test is already running.";
+      g_loadtestPid = 0;
+      g_loadtestTokenHash.clear();
+      g_loadtestExpires = 0;
+    }
+  }
+  std::string bin = loadtestBin();
+  if (!bin.empty()) {
+    if (!loadtestLaunch(bin, username, ip, prm))
+      return "Could not start load test.";
+    return "";
+  }
+  if (access("tools/hacko-loadtest.cpp", R_OK) != 0)
+    return "Load tester source is missing: tools/hacko-loadtest.cpp";
+  std::string compiler = loadtestCompiler();
+  if (compiler.empty())
+    return "No C++ compiler on this server, so the load tester "
+           "cannot build. Install g++, then press Start again.";
+  {
+    std::lock_guard<std::mutex> lock(g_loadtestMutex);
+    if (g_loadtestBuilding)
+      return "Load tester is already building.";
+    g_loadtestBuilding = true;
+    g_loadtestBuildCancelled = false;
+    g_loadtestBuildError.clear();
+    g_loadtestStartedBy = username;
+    g_loadtestStartedAt = nowMs();
+    Json params = Json::object();
+    params.set("users", Json::number(prm.users));
+    params.set("duration", Json::number(prm.duration));
+    params.set("voice", Json::number(prm.voice));
+    params.set("ramp", Json::number(prm.ramp));
+    params.set("msgRate", Json::number(prm.msgRate));
+    g_loadtestParams = params;
+  }
+  audit("loadtest_build_started", ip, username);
+  std::thread([compiler, username, ip, prm]() {
+    std::string tmpOut = "tools/hacko-loadtest.building-" +
+        std::to_string(getpid());
+    pid_t pid = fork();
+    int code = 127;
+    if (pid == 0) {
+      int fd = open(".loadtest-build.log",
+                    O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
+      execl(compiler.c_str(), compiler.c_str(), "-O2",
+            "-std=c++17", "-pthread", "-o", tmpOut.c_str(),
+            "tools/hacko-loadtest.cpp",
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+    if (pid > 0) {
+      {
+        std::lock_guard<std::mutex> lock(g_loadtestMutex);
+        g_loadtestBuildPid = pid;
+      }
+      long long deadline = nowMs() + 120000;
+      while (true) {
+        int status = 0;
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) {
+          code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+          break;
+        }
+        if (nowMs() > deadline) {
+          kill(pid, SIGKILL);
+          waitpid(pid, &status, 0);
+          code = 124;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+    }
+    bool cancelled = false;
+    {
+      std::lock_guard<std::mutex> lock(g_loadtestMutex);
+      cancelled = g_loadtestBuildCancelled;
+      g_loadtestBuilding = false;
+      g_loadtestBuildPid = 0;
+    }
+    if (cancelled) {
+      unlink(tmpOut.c_str());
+      audit("loadtest_build_stopped", ip, username);
+      return;
+    }
+    if (code != 0) {
+      unlink(tmpOut.c_str());
+      std::string log;
+      std::ifstream in(".loadtest-build.log");
+      if (in) log.assign(std::istreambuf_iterator<char>(in),
+                         std::istreambuf_iterator<char>());
+      if (code == 124) log += "\nBuild timed out after 120 seconds.";
+      if (log.size() > 4000) log = log.substr(log.size() - 4000);
+      if (log.empty())
+        log = "Build failed with code " + std::to_string(code) + ".";
+      {
+        std::lock_guard<std::mutex> lock(g_loadtestMutex);
+        g_loadtestBuildError = log;
+      }
+      audit("loadtest_build_failed", ip, username);
+      return;
+    }
+    if (rename(tmpOut.c_str(), "tools/hacko-loadtest") != 0) {
+      std::lock_guard<std::mutex> lock(g_loadtestMutex);
+      g_loadtestBuildError =
+          "Built, but could not save tools/hacko-loadtest.";
+      audit("loadtest_build_failed", ip, username);
+      return;
+    }
+    chmod("tools/hacko-loadtest", 0755);
+    audit("loadtest_built", ip, username);
+    loadtestLaunch("tools/hacko-loadtest", username, ip, prm);
+  }).detach();
+  return "";
+}
 static Json loadtestStatusJson() {
   Json root = Json::object();
   bool running = false;
@@ -1090,6 +1303,10 @@ static Json loadtestStatusJson() {
       } else running = true;
     }
     root.set("running", Json::boolean(running));
+    root.set("building", Json::boolean(g_loadtestBuilding));
+    root.set("phase", Json::string(g_loadtestBuilding
+        ? "building" : running ? "running" : "idle"));
+    root.set("buildError", Json::string(g_loadtestBuildError));
     root.set("runId", Json::string(g_loadtestRunId));
     root.set("startedBy", Json::string(g_loadtestStartedBy));
     root.set("startedAt", Json::number(
@@ -1106,6 +1323,12 @@ static Json loadtestStatusJson() {
     if (parser.parse(status)) root.set("status", status);
   }
   root.set("binaryReady", Json::boolean(!loadtestBin().empty()));
+  std::string state = loadtestBinaryState();
+  root.set("binaryState", Json::string(state));
+  std::string compiler = loadtestCompiler();
+  root.set("compiler", Json::string(state == "no-compiler"
+      ? "" : compiler.substr(compiler.rfind('/') == std::string::npos
+          ? 0 : compiler.rfind('/') + 1)));
   root.set("buildCommand", Json::string(
       "g++ -O2 -std=c++17 -pthread -o tools/hacko-loadtest "
       "tools/hacko-loadtest.cpp"));
@@ -17540,70 +17763,32 @@ static Response handleApi(const Request& req) {
         return errorResponse(400, "Message rate must be up to 60.");
       if (users > 1000 && !body.getBool("confirm"))
         return errorResponse(400, "Confirm the big run first.");
-      std::string bin = loadtestBin();
-      if (bin.empty())
-        return errorResponse(400,
-          "Load tester is not built yet. Build it on the server: "
-          "g++ -O2 -std=c++17 -pthread -o tools/hacko-loadtest "
-          "tools/hacko-loadtest.cpp");
-      std::string runId = randomHex(3);
-      std::string token = randomHex(32);
-      {
-        std::lock_guard<std::mutex> lock(g_loadtestMutex);
-        if (g_loadtestPid > 0) {
-          int status = 0;
-          if (waitpid(g_loadtestPid, &status, WNOHANG) == 0)
-            return errorResponse(409, "A load test is already running.");
-          g_loadtestPid = 0;
-        }
-      }
-      unlink(".loadtest-stop");
-      unlink(".loadtest-status.json");
-      std::string url = "http://127.0.0.1:" +
-          std::to_string(g_listenPort);
-      std::string usersS = std::to_string(users);
-      std::string durationS = std::to_string(duration);
-      std::string rampS = std::to_string(ramp);
-      std::string voiceS = std::to_string(voice);
-      std::string msgRateS = std::to_string(msgRate);
-      pid_t pid = fork();
-      if (pid < 0) return errorResponse(500, "Could not start load test.");
-      if (pid == 0) {
-        setenv("HACKO_LOADTEST_TOKEN", token.c_str(), 1);
-        execl(bin.c_str(), bin.c_str(), "--url", url.c_str(),
-              "--users", usersS.c_str(), "--duration", durationS.c_str(),
-              "--ramp", rampS.c_str(), "--msg-rate", msgRateS.c_str(),
-              "--voice", voiceS.c_str(), "--run-id", runId.c_str(),
-              "--status-file", ".loadtest-status.json",
-              "--stop-file", ".loadtest-stop",
-              static_cast<char*>(nullptr));
-        _exit(127);
-      }
-      {
-        std::lock_guard<std::mutex> lock(g_loadtestMutex);
-        g_loadtestPid = pid;
-        g_loadtestTokenHash = toHex(sha256(token));
-        g_loadtestExpires = nowMs() +
-            (duration + users / ramp + 300) * 1000;
-        g_loadtestRunId = runId;
-        g_loadtestStartedBy = user.username;
-        g_loadtestStartedAt = nowMs();
-        Json params = Json::object();
-        params.set("users", Json::number(users));
-        params.set("duration", Json::number(duration));
-        params.set("voice", Json::number(voice));
-        params.set("ramp", Json::number(ramp));
-        params.set("msgRate", Json::number(msgRate));
-        g_loadtestParams = params;
-      }
-      audit("loadtest_started", req.ip, user.username);
+      LoadtestParams prm;
+      prm.users = users; prm.duration = duration;
+      prm.voice = voice; prm.ramp = ramp; prm.msgRate = msgRate;
+      std::string startError =
+          loadtestStart(user.username, req.ip, prm);
+      if (!startError.empty())
+        return errorResponse(
+            startError.find("already") != std::string::npos
+                ? 409 : 400, startError);
       return jsonResponse(200, loadtestStatusJson());
     }
     if (route == "/api/admin/loadtest/stop" && method == "POST") {
       pid_t pid = 0;
+      pid_t buildPid = 0;
       {
         std::lock_guard<std::mutex> lock(g_loadtestMutex);
         pid = g_loadtestPid;
+        if (g_loadtestBuilding) {
+          g_loadtestBuildCancelled = true;
+          buildPid = g_loadtestBuildPid;
+        }
+      }
+      if (buildPid > 0) {
+        kill(buildPid, SIGTERM);
+        audit("loadtest_build_stop", req.ip, user.username);
+        return jsonResponse(200, okJson);
       }
       if (pid <= 0)
         return errorResponse(409, "No load test is running.");
@@ -17621,8 +17806,11 @@ static Response handleApi(const Request& req) {
       }
       {
         std::lock_guard<std::mutex> lock(g_loadtestMutex);
-        if (g_loadtestPid > 0 &&
+        if ((g_loadtestPid > 0 || g_loadtestBuilding) &&
             (runId.empty() || runId == g_loadtestRunId)) {
+          if (g_loadtestBuilding)
+            return errorResponse(409,
+              "Stop the load test before cleaning up.");
           int status = 0;
           if (waitpid(g_loadtestPid, &status, WNOHANG) == 0)
             return errorResponse(409,

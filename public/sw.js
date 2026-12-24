@@ -1,5 +1,5 @@
 'use strict';
-var CACHE = 'hacko-shell-v14';
+var CACHE = 'hacko-shell-v15';
 // Only the login shell is precached. Heavy app files are cached when
 // they load after login, so the login screen stays light.
 // Bump the version with the links in index.html and app.js.
@@ -8,7 +8,7 @@ var SHELL = [
   '/css/base.css?v=4', '/css/themes.css?v=2', '/css/layout.css?v=4', '/css/messages.css?v=3',
   '/css/modals.css?v=3', '/css/panels.css?v=5', '/css/slack.css?v=3',
   '/css/memory.css?v=3',
-  '/js/api.js?v=13', '/js/state.js?v=13', '/js/auth.js?v=13', '/js/app.js?v=13'
+  '/js/api.js?v=14', '/js/state.js?v=14', '/js/auth.js?v=14', '/js/app.js?v=14'
 ];
 
 function isStatic(url) {
